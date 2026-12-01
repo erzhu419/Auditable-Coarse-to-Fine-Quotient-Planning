@@ -1,0 +1,627 @@
+""" shared post-seal interval oracle verification, baseline wrappers, and JSON/SHA-256 helpers
+for the Operations Research Supplementary Experiment Suite (`learned_portal_phase3.or_supplementary`).
+
+Strictly read-only consumer of frozen `green_response`, `quotient_phase2`, `learned_portal_phase3`,
+`learned_portal_phase3.row_confidence_study`, and `learned_portal_phase3.kriging_green_certificates`.
+"""
+from __future__ import annotations
+
+import os
+for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ[_k] = "1"
+
+from collections import Counter
+from contextlib import contextmanager
+from fractions import Fraction
+import hashlib
+import json
+import math
+from pathlib import Path
+import tempfile
+import time
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import numpy as np
+import scipy.sparse as sp
+
+from learned_portal_phase3 import compute_phase3_manifest
+from learned_portal_phase3.baselines_and_contracts import (
+    PlugInCEFullGraphPlanner,
+    UncompressedSpectralSchurPACPlanner,
+)
+from learned_portal_phase3.kriging_green_certificates import (
+    KrigingGreenSPQLPlanner,
+    certify_true_optimal_value_interval,
+    certify_true_policy_value_interval,
+    deserialize_policy_csr,
+    serialize_policy_csr,
+    verify_finite_feature_cost_contract,
+)
+from learned_portal_phase3.kriging_green_certificates.kriging_transition_certificate import (
+    _post_seal_transition_witness,
+)
+from learned_portal_phase3.kriging_green_certificates.multistep_certificates_and_spql import (
+    _outward_float_interval,
+    _reachable_policy_rows,
+)
+from learned_portal_phase3.kriging_green_certificates import run_option_b_confirmation as _conf_mod
+from learned_portal_phase3.row_confidence_study.row_kl_certificates import (
+    build_row_kl_confidence_table,
+)
+from learned_portal_phase3.row_confidence_study.row_robust_planner import (
+    solve_row_robust_policy,
+)
+from learned_portal_phase3.row_confidence_study.run_fixed_data_row_confidence_study import (
+    EXPECTED_P3_TOPLEVEL_SHA256,
+    same_event_value_lower_bound,
+    verify_all_baselines_untouched,
+)
+from learned_portal_phase3.spql_core import (
+    EmpiricalTrajectoryDataset,
+    UnknownDiscreteKLEnv,
+)
+
+ROOT = Path(__file__).resolve().parents[2]
+
+PASS = "PASS"
+VIOLATION = "VIOLATION"
+UNDECIDED = "UNDECIDED"
+
+
+def verify_frozen_packages_untouched() -> Dict[str, Any]:
+    """Verify all frozen Phase-I, Phase-II, Phase-III, Option A, and Option B sources & ledgers."""
+    p3_manifest = compute_phase3_manifest()
+    p3_sha = str(p3_manifest["phase3_package_py_sha256"])
+    if p3_sha != EXPECTED_P3_TOPLEVEL_SHA256:
+        raise RuntimeError(
+            f"Top-level learned_portal_phase3 modified: {p3_sha} != {EXPECTED_P3_TOPLEVEL_SHA256}"
+        )
+    baselines = verify_all_baselines_untouched()
+    conf = _conf_mod._configuration()
+    return {
+        "phase3_package_py_sha256": p3_sha,
+        "phase1_py_sha256": str(p3_manifest["phase1_py_sha256"]),
+        "phase2_py_sha256": str(p3_manifest["phase2_py_sha256"]),
+        "baselines_untouched": baselines,
+        "option_b_confirmation_source_count": len(conf["source_sha256"]),
+        "option_b_confirmation_config_keys": len(conf),
+        "option_b_source_sha256": dict(conf["source_sha256"]),
+    }
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def canonical_json_bytes(obj: Any) -> bytes:
+    return (json.dumps(obj, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
+
+
+@contextmanager
+def atomic_write_bytes(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+        try:
+            yield tmp
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            tmp.close()
+            os.replace(tmp_path, path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+
+def write_strict_json(path: Path, payload: Any) -> str:
+    raw = canonical_json_bytes(payload)
+    with atomic_write_bytes(path) as f:
+        f.write(raw)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def write_text_atomic(path: Path, text: str) -> str:
+    raw = text.encode("utf-8")
+    with atomic_write_bytes(path) as f:
+        f.write(raw)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def sanitize_for_json(value: Any) -> Any:
+    """Convert numpy scalars and represent +inf/-inf cleanly without NaN."""
+    if isinstance(value, dict):
+        return {str(k): sanitize_for_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [sanitize_for_json(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return [sanitize_for_json(v) for v in value.tolist()]
+    if isinstance(value, np.generic):
+        return sanitize_for_json(value.item())
+    if isinstance(value, float):
+        if math.isnan(value):
+            raise ValueError("NaN encountered in strict JSON serialization.")
+        if not math.isfinite(value):
+            return "+inf" if value > 0 else "-inf"
+        return float(value)
+    return value
+
+
+def finite_or_none(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
+def escalation_endpoints(endpoints: Iterable[float], direction: float) -> set:
+    """Probe half a ULP inward from claimed endpoints to trigger exact mpmath.iv disambiguation."""
+    probes = {float(v) for v in endpoints if v is not None and math.isfinite(float(v))}
+    for value in tuple(probes):
+        neighbor = math.nextafter(value, direction)
+        if math.isfinite(neighbor):
+            probes.add((Fraction(value) + Fraction(neighbor)) / 2)
+    return probes
+
+
+def lower_interval_check(lower: float, interval: Tuple[Any, Any]) -> str:
+    if not math.isfinite(lower):
+        return VIOLATION
+    lo, hi = interval
+    if lower <= lo:
+        return PASS
+    return VIOLATION if lower > hi else UNDECIDED
+
+
+def upper_interval_check(interval: Tuple[Any, Any], upper: float) -> str:
+    if not math.isfinite(upper):
+        return VIOLATION
+    lo, hi = interval
+    if hi <= upper:
+        return PASS
+    return VIOLATION if lo > upper else UNDECIDED
+
+
+def midpoint_float(interval: Tuple[Any, Any]) -> float:
+    return 0.5 * float(interval[0]) + 0.5 * float(interval[1])
+
+
+def exact_width_ratio(widths_num: Sequence[float], widths_den: Sequence[float]) -> Optional[float]:
+    """Exact rational mean-width ratio matching verify_option_b_confirmation._compare_widths."""
+    if len(widths_num) == 0 or len(widths_num) != len(widths_den):
+        return None
+    if not all(math.isfinite(float(w)) for w in (*widths_num, *widths_den)):
+        return None
+    den = sum(Fraction(float(w)) for w in widths_den)
+    if den <= 0:
+        return None
+    num = sum(Fraction(float(w)) for w in widths_num)
+    return float(num / den)
+
+
+def post_seal_structural_witnesses(env: UnknownDiscreteKLEnv, planner: KrigingGreenSPQLPlanner) -> Dict[str, Any]:
+    """Evaluate post-seal finite-feature cost and transition contracts on ground truth."""
+    cost_witness = None
+    if planner.spatial_cost_basis is not None and planner.cost_cert is not None:
+        if np.all(np.isfinite(planner.spatial_cost_basis.nystrom_tail_sd)):
+            cw = verify_finite_feature_cost_contract(
+                env.q_true,
+                planner.cost_cert.q_mid,
+                planner.spatial_cost_basis.Psi,
+                planner.spatial_cost_basis.nystrom_tail_sd,
+                planner.cost_cert.B_q,
+                planner.cost_cert.eps_trunc_q,
+            )
+            cost_witness = sanitize_for_json(cw)
+        else:
+            cost_witness = {"passed": False, "reason": "unverified_nystrom_basis"}
+
+    trans_witness = None
+    if planner.trans_cert is not None:
+        tw = _post_seal_transition_witness(env.P_true, planner.trans_cert, planner.effective_config)
+        trans_witness = sanitize_for_json(tw)
+
+    return {
+        "cost_contract": cost_witness,
+        "transition_contract": trans_witness,
+    }
+
+
+def verify_planner_mode_result_zero_slack(
+    env: UnknownDiscreteKLEnv,
+    true_support_csr: sp.csr_matrix,
+    s0: int,
+    gm: np.ndarray,
+    res: Dict[str, Any],
+    phi_goal: float = 0.0,
+    v_star_cache: Optional[Dict[int, Tuple[Any, Any]]] = None,
+    cache_key: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Seal candidate policies and run exact zero-slack interval oracle checks on a KrigingGreenSPQLPlanner result."""
+    counts: Counter = Counter()
+    lowers = {
+        "L": float(res["L"]),
+        "L_direct": float(res["L_direct"]),
+        "L_row": float(res["L_row"]),
+    }
+    esc_lo = escalation_endpoints(lowers.values(), -math.inf)
+
+    v_iv = None if (v_star_cache is None or cache_key is None) else v_star_cache.get(cache_key)
+    if v_iv is None or any(v_iv[0] < lv <= v_iv[1] for lv in lowers.values() if math.isfinite(lv)):
+        v_iv = certify_true_optimal_value_interval(env, gm, phi_goal, s0, endpoints=esc_lo)
+        if v_star_cache is not None and cache_key is not None:
+            v_star_cache[cache_key] = v_iv
+
+    lower_checks = {k: lower_interval_check(v, v_iv) for k, v in lowers.items()}
+    counts.update(lower_checks.values())
+
+    # Seal and deserialize every candidate policy before oracle evaluation
+    role_specs = [
+        ("deployed", res.get("Pi_ext_csr"), res.get("policy_sha256"), {
+            "U": res.get("U"),
+            "U_global": res.get("U_global"),
+            "U_tabular_row": res.get("U_tabular_row"),
+            "U_struct_row": res.get("U_struct_row"),
+        }),
+        ("row", res.get("Pi_row_csr"), res.get("row_policy_sha256"), {
+            "U_row": res.get("U_row"),
+        }),
+    ]
+    if res.get("row_cand_available"):
+        info_r = res.get("info_row", {})
+        role_specs.append(("row_cand", res.get("Pi_row_cand_csr"), res.get("row_cand_policy_sha256"), {
+            "U_row_cand": res.get("U_row_cand"),
+            "U_row": info_r.get("U_row"),
+            "U_global": info_r.get("U_global"),
+            "U_tabular_row": info_r.get("U_tabular_row"),
+        }))
+    if res.get("map_available"):
+        info_m = res.get("info_map", {})
+        role_specs.append(("map_cand", res.get("Pi_map_csr"), res.get("map_policy_sha256"), {
+            "U_map_cand": res.get("U_map_cand"),
+            "U_row": info_m.get("U_row"),
+            "U_global": info_m.get("U_global"),
+            "U_tabular_row": info_m.get("U_tabular_row"),
+        }))
+
+    sealed_by_sha: Dict[str, dict] = {}
+    endpoints_by_sha: Dict[str, set] = {}
+    for _, pi_mat, sha, uppers in role_specs:
+        if pi_mat is None:
+            if not bool(gm[s0]):
+                counts[VIOLATION] += 1
+            continue
+        sealed = serialize_policy_csr(pi_mat)
+        if sha and sealed["sha256"] != sha:
+            raise AssertionError("Policy digest mismatch before sealing.")
+        digest = sealed["sha256"]
+        sealed_by_sha[digest] = sealed
+        fin_u = [float(u) for u in uppers.values() if u is not None and math.isfinite(float(u))]
+        endpoints_by_sha.setdefault(digest, set()).update(fin_u)
+
+    j_iv_by_sha: Dict[str, Tuple[Any, Any]] = {}
+    admissible_by_sha: Dict[str, bool] = {}
+    for digest, sealed in sealed_by_sha.items():
+        pi_chk = deserialize_policy_csr(sealed)
+        adm = _reachable_policy_rows(pi_chk, true_support_csr, gm, s0) is not None
+        admissible_by_sha[digest] = adm
+        if not adm:
+            counts[VIOLATION] += 1
+            continue
+        counts[PASS] += 1
+        esc_hi = escalation_endpoints(endpoints_by_sha[digest], math.inf)
+        j_iv_by_sha[digest] = certify_true_policy_value_interval(
+            env, pi_chk, gm, phi_goal, s0, endpoints=esc_hi
+        )
+
+    upper_checks_by_role: Dict[str, Dict[str, str]] = {}
+    for role, pi_mat, _, uppers in role_specs:
+        if pi_mat is None:
+            continue
+        digest = serialize_policy_csr(pi_mat)["sha256"]
+        if not admissible_by_sha.get(digest, False):
+            continue
+        j_iv = j_iv_by_sha[digest]
+        if j_iv == (-math.inf, math.inf):
+            counts[UNDECIDED] += 1
+            continue
+        opt_status = PASS if v_iv[0] <= j_iv[1] else VIOLATION
+        counts[opt_status] += 1
+        uchk = {}
+        for uk, uv in uppers.items():
+            if uv is not None and math.isfinite(float(uv)):
+                st = upper_interval_check(j_iv, float(uv))
+                uchk[uk] = st
+                counts[st] += 1
+        upper_checks_by_role[role] = uchk
+
+    dep_sha = res.get("policy_sha256", "")
+    if bool(gm[s0]):
+        j_dep_iv: Tuple[Any, Any] = (float(phi_goal), float(phi_goal))
+    elif dep_sha in j_iv_by_sha:
+        j_dep_iv = j_iv_by_sha[dep_sha]
+    else:
+        j_dep_iv = (math.inf, math.inf)
+        counts[VIOLATION] += 1
+
+    vs_mid = midpoint_float(v_iv)
+    j_mid = midpoint_float(j_dep_iv) if all(math.isfinite(float(x)) for x in j_dep_iv) else float("inf")
+    u_val = float(res["U"])
+    l_val = float(res["L"])
+    w_val = float(Fraction(u_val) - Fraction(l_val)) if (math.isfinite(u_val) and math.isfinite(l_val)) else float("inf")
+
+    map_sha = res.get("map_policy_sha256", "")
+    rc_sha = res.get("row_cand_policy_sha256", "")
+    j_map_mid = midpoint_float(j_iv_by_sha[map_sha]) if map_sha in j_iv_by_sha else None
+    j_rc_mid = midpoint_float(j_iv_by_sha[rc_sha]) if rc_sha in j_iv_by_sha else None
+
+    selected_info = res["info_map"] if res.get("selected_candidate") == "map" else res.get("info_row", {})
+    return {
+        "s0": int(s0),
+        "V_star": vs_mid,
+        "V_star_interval": list(_outward_float_interval(v_iv)),
+        "J": j_mid,
+        "J_interval": list(_outward_float_interval(j_dep_iv)) if all(math.isfinite(float(x)) for x in j_dep_iv) else ["+inf", "+inf"],
+        "regret": j_mid - vs_mid if math.isfinite(j_mid) else float("inf"),
+        "L": l_val,
+        "L_direct": float(res["L_direct"]),
+        "L_row": float(res["L_row"]),
+        "U": u_val,
+        "U_global": finite_or_none(res.get("U_global")),
+        "U_row": float(res["U_row"]),
+        "U_tabular_row": finite_or_none(res.get("U_tabular_row")),
+        "U_struct_row": finite_or_none(res.get("U_struct_row")),
+        "U_row_cand": finite_or_none(res.get("U_row_cand")),
+        "U_map_cand": finite_or_none(res.get("U_map_cand")),
+        "J_row_cand": j_rc_mid,
+        "J_map_cand": j_map_mid,
+        "U_minus_J": u_val - j_mid if (math.isfinite(u_val) and math.isfinite(j_mid)) else float("inf"),
+        "W": w_val,
+        "selected_candidate": str(res.get("selected_candidate", "")),
+        "map_available": bool(res.get("map_available", False)),
+        "row_cand_available": bool(res.get("row_cand_available", False)),
+        "occupancy_unobs_kl_hi": finite_or_none(selected_info.get("unobs_kl_hi")),
+        "one_step_lower_fallback": bool(res.get("solver_status") == "same_event_1step_fallback"),
+        "global_upper_fallback": not math.isfinite(float(res.get("U_global", math.inf))),
+        "lower_bound_ms": float(res.get("lower_bound_ms", 0.0)),
+        "policy_solve_ms": float(res.get("policy_solve_ms", 0.0)),
+        "single_query_ms": float(res.get("single_query_ms", 0.0)),
+        "amortized_query_ms": float(res.get("amortized_query_ms", 0.0)),
+        "lower_checks": lower_checks,
+        "upper_checks": upper_checks_by_role,
+        "oracle_pass_count": int(counts[PASS]),
+        "zero_slack_violations": int(counts[VIOLATION]),
+        "undecided_checks": int(counts[UNDECIDED]),
+    }
+
+
+def evaluate_option_a_row_kl_baseline(
+    env: UnknownDiscreteKLEnv,
+    true_support_csr: sp.csr_matrix,
+    dataset: EmpiricalTrajectoryDataset,
+    tasks: Sequence[Tuple[int, np.ndarray]],
+    delta: float = 0.05,
+    max_degree_bound: int = 8,
+    max_rooms: int = 10,
+    v_star_cache: Optional[Dict[int, Tuple[Any, Any]]] = None,
+) -> Dict[str, Any]:
+    """Run frozen s-rectangular Option A Row-KL + Clopper-Pearson + KT-cost baseline read-only."""
+    t0 = time.perf_counter()
+    table = build_row_kl_confidence_table(
+        dataset,
+        delta=delta,
+        alpha0=0.5,
+        max_degree_bound=max_degree_bound,
+        intersect_clopper_pearson=True,
+        cost_bound_mode="continuous_kt",
+    )
+    anchor_planner = UncompressedSpectralSchurPACPlanner(
+        dataset, delta=delta, max_rooms=max_rooms, max_degree_bound=max_degree_bound
+    )
+    offline_init_ms = 1000.0 * (time.perf_counter() - t0)
+
+    records: List[Dict[str, Any]] = []
+    for idx, (s0, gm) in enumerate(tasks):
+        counts: Counter = Counter()
+        t_lo = time.perf_counter()
+        low = float(same_event_value_lower_bound(table, gm, s0, anchor_planner.lam))
+        lower_ms = 1000.0 * (time.perf_counter() - t_lo)
+
+        t_anc = time.perf_counter()
+        anc_res = anchor_planner.solve_unseen_goal(s0, gm, materialize_policy=True)
+        anchor_ms = 1000.0 * (time.perf_counter() - t_anc)
+        anchor_pi = anc_res["Pi_ext_csr"]
+        row_res = solve_row_robust_policy(table, anchor_pi, gm, s0, anchor_planner.lam)
+        sel_pi = row_res["Pi_ext_csr"]
+        solve_ms = anchor_ms + float(row_res["query_ms"])
+
+        esc_lo = escalation_endpoints([low], -math.inf)
+        v_iv = None if v_star_cache is None else v_star_cache.get(idx)
+        if v_iv is None or (v_iv[0] < low <= v_iv[1]):
+            v_iv = certify_true_optimal_value_interval(env, gm, 0.0, s0, endpoints=esc_lo)
+            if v_star_cache is not None:
+                v_star_cache[idx] = v_iv
+
+        counts[lower_interval_check(low, v_iv)] += 1
+
+        u_sel = float(row_res["hi"])
+        u_anc = float(row_res["anchor_hi"])
+        j_mid = float("inf")
+        j_iv: Tuple[Any, Any] = (math.inf, math.inf)
+        for role_pi, u_claim in (("selected", sel_pi, u_sel), ("anchor", anchor_pi, u_anc)) if False else []:
+            _ = (role_pi, u_claim)
+
+        for is_dep, pi_mat, u_claim in ((True, sel_pi, u_sel), (False, anchor_pi, u_anc)):
+            if pi_mat is None or not math.isfinite(u_claim):
+                counts[VIOLATION] += 1
+                continue
+            sealed = serialize_policy_csr(pi_mat)
+            pi_chk = deserialize_policy_csr(sealed)
+            adm = _reachable_policy_rows(pi_chk, true_support_csr, gm, s0) is not None
+            if not adm:
+                counts[VIOLATION] += 1
+                continue
+            counts[PASS] += 1
+            esc_hi = escalation_endpoints([u_claim], math.inf)
+            iv_cur = certify_true_policy_value_interval(env, pi_chk, gm, 0.0, s0, endpoints=esc_hi)
+            if iv_cur == (-math.inf, math.inf):
+                counts[UNDECIDED] += 1
+                continue
+            counts[PASS if v_iv[0] <= iv_cur[1] else VIOLATION] += 1
+            counts[upper_interval_check(iv_cur, u_claim)] += 1
+            if is_dep:
+                j_iv = iv_cur
+                j_mid = midpoint_float(iv_cur)
+
+        vs_mid = midpoint_float(v_iv)
+        w_val = float(Fraction(u_sel) - Fraction(low)) if (math.isfinite(u_sel) and math.isfinite(low)) else float("inf")
+        records.append({
+            "task_index": int(idx),
+            "s0": int(s0),
+            "V_star": vs_mid,
+            "J": j_mid,
+            "J_interval": list(_outward_float_interval(j_iv)) if all(math.isfinite(float(x)) for x in j_iv) else ["+inf", "+inf"],
+            "regret": j_mid - vs_mid if math.isfinite(j_mid) else float("inf"),
+            "L": low,
+            "L_row": low,
+            "U": u_sel,
+            "anchor_U": u_anc,
+            "U_minus_J": u_sel - j_mid if (math.isfinite(u_sel) and math.isfinite(j_mid)) else float("inf"),
+            "W": w_val,
+            "lower_bound_ms": lower_ms,
+            "policy_solve_ms": solve_ms,
+            "single_query_ms": lower_ms + solve_ms,
+            "amortized_query_ms": lower_ms + solve_ms,
+            "oracle_pass_count": int(counts[PASS]),
+            "zero_slack_violations": int(counts[VIOLATION]),
+            "undecided_checks": int(counts[UNDECIDED]),
+        })
+
+    return {
+        "offline_init_ms": offline_init_ms,
+        "tasks": records,
+        "summary": summarize_verified_task_records(records),
+    }
+
+
+def evaluate_plugin_ce_baseline(
+    env: UnknownDiscreteKLEnv,
+    true_support_csr: sp.csr_matrix,
+    dataset: EmpiricalTrajectoryDataset,
+    tasks: Sequence[Tuple[int, np.ndarray]],
+    v_star_cache: Optional[Dict[int, Tuple[Any, Any]]] = None,
+) -> Dict[str, Any]:
+    """Run uncertified PlugIn_CE baseline on the identical interaction log and post-seal oracle."""
+    t0 = time.perf_counter()
+    planner = PlugInCEFullGraphPlanner(dataset)
+    offline_init_ms = 1000.0 * (time.perf_counter() - t0)
+
+    records: List[Dict[str, Any]] = []
+    for idx, (s0, gm) in enumerate(tasks):
+        res = planner.solve_unseen_goal(s0, gm, materialize_policy=True)
+        pi_mat = res["Pi_ext_csr"]
+        v_iv = None if v_star_cache is None else v_star_cache.get(idx)
+        if v_iv is None:
+            v_iv = certify_true_optimal_value_interval(env, gm, 0.0, s0)
+            if v_star_cache is not None:
+                v_star_cache[idx] = v_iv
+        vs_mid = midpoint_float(v_iv)
+
+        admissible = False
+        j_mid = float("inf")
+        if pi_mat is not None:
+            sealed = serialize_policy_csr(pi_mat)
+            pi_chk = deserialize_policy_csr(sealed)
+            admissible = _reachable_policy_rows(pi_chk, true_support_csr, gm, s0) is not None
+            if admissible:
+                j_iv = certify_true_policy_value_interval(env, pi_chk, gm, 0.0, s0)
+                if j_iv != (-math.inf, math.inf):
+                    j_mid = midpoint_float(j_iv)
+
+        q_ms = float(res["query_ms"])
+        records.append({
+            "task_index": int(idx),
+            "s0": int(s0),
+            "V_star": vs_mid,
+            "J": j_mid,
+            "regret": j_mid - vs_mid if math.isfinite(j_mid) else float("inf"),
+            "admissible_proper": bool(admissible),
+            "policy_solve_ms": q_ms,
+            "single_query_ms": q_ms,
+            "amortized_query_ms": q_ms,
+        })
+
+    fin_j = [r["J"] for r in records if math.isfinite(r["J"])]
+    fin_reg = [r["regret"] for r in records if math.isfinite(r["regret"])]
+    return {
+        "offline_init_ms": offline_init_ms,
+        "tasks": records,
+        "summary": {
+            "n_tasks": len(records),
+            "n_proper_deployments": sum(1 for r in records if r["admissible_proper"]),
+            "improper_deployments": sum(1 for r in records if not r["admissible_proper"]),
+            "mean_V_star": float(np.mean([r["V_star"] for r in records])) if records else None,
+            "mean_J": float(np.mean(fin_j)) if len(fin_j) == len(records) and records else "+inf",
+            "mean_regret": float(np.mean(fin_reg)) if len(fin_reg) == len(records) and records else "+inf",
+            "mean_Proper_J": float(np.mean(fin_j)) if fin_j else None,
+            "mean_Proper_regret": float(np.mean(fin_reg)) if fin_reg else None,
+            "mean_single_query_ms": float(np.mean([r["single_query_ms"] for r in records])) if records else 0.0,
+        },
+    }
+
+
+def summarize_verified_task_records(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Aggregate verified task records with exact zero-slack counts and attribution means."""
+    n = len(records)
+    if n == 0:
+        return {"n_tasks": 0, "zero_slack_violations": 0, "undecided_checks": 0}
+
+    def _mean_if_all_finite(key: str):
+        vals = [r.get(key) for r in records]
+        if any(v is None or isinstance(v, str) or not math.isfinite(float(v)) for v in vals):
+            return None
+        return float(np.mean([float(v) for v in vals]))
+
+    w_vals = [r["W"] for r in records if isinstance(r.get("W"), (int, float)) and math.isfinite(float(r["W"]))]
+    unobs_vals = [float(r["occupancy_unobs_kl_hi"]) for r in records if r.get("occupancy_unobs_kl_hi") is not None]
+    map_avail = sum(1 for r in records if r.get("map_available"))
+    map_sel = sum(1 for r in records if r.get("selected_candidate") == "map")
+
+    one_step_fb = sum(1 for r in records if r.get("one_step_lower_fallback"))
+    glob_fb = sum(1 for r in records if r.get("global_upper_fallback"))
+
+    return {
+        "n_tasks": n,
+        "oracle_pass_count": int(sum(int(r.get("oracle_pass_count", 0)) for r in records)),
+        "zero_slack_violations": int(sum(int(r.get("zero_slack_violations", 0)) for r in records)),
+        "undecided_checks": int(sum(int(r.get("undecided_checks", 0)) for r in records)),
+        "mean_V_star": _mean_if_all_finite("V_star"),
+        "mean_L": _mean_if_all_finite("L"),
+        "mean_L_direct": _mean_if_all_finite("L_direct"),
+        "mean_L_row": _mean_if_all_finite("L_row"),
+        "mean_J": _mean_if_all_finite("J"),
+        "mean_regret": _mean_if_all_finite("regret"),
+        "mean_U": _mean_if_all_finite("U"),
+        "mean_U_global": _mean_if_all_finite("U_global"),
+        "mean_U_row": _mean_if_all_finite("U_row"),
+        "mean_U_tabular_row": _mean_if_all_finite("U_tabular_row"),
+        "mean_U_struct_row": _mean_if_all_finite("U_struct_row"),
+        "mean_U_minus_J": _mean_if_all_finite("U_minus_J"),
+        "mean_W": float(sum(Fraction(float(w)) for w in w_vals) / n) if len(w_vals) == n else None,
+        "median_W": float(np.median(w_vals)) if w_vals else None,
+        "max_W": float(np.max(w_vals)) if len(w_vals) == n else None,
+        "map_available_count": map_avail,
+        "map_selected_count": map_sel,
+        "map_selection_rate": float(map_sel / n),
+        "mean_occupancy_unobs_kl_hi": float(np.mean(unobs_vals)) if unobs_vals else None,
+        "max_occupancy_unobs_kl_hi": float(np.max(unobs_vals)) if unobs_vals else None,
+        "one_step_lower_fallback_count": one_step_fb,
+        "global_upper_fallback_count": glob_fb,
+        "task_fallback_count": one_step_fb + glob_fb,
+        "mean_lower_bound_ms": float(np.mean([float(r.get("lower_bound_ms", 0.0)) for r in records])),
+        "mean_policy_solve_ms": float(np.mean([float(r.get("policy_solve_ms", 0.0)) for r in records])),
+        "mean_single_query_ms": float(np.mean([float(r.get("single_query_ms", 0.0)) for r in records])),
+        "mean_amortized_query_ms": float(np.mean([float(r.get("amortized_query_ms", 0.0)) for r in records])),
+    }
