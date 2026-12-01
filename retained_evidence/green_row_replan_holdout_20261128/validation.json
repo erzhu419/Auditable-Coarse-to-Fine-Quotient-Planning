@@ -1,0 +1,44 @@
+{
+  "valid": true,
+  "scientific_gate": {
+    "status": "PASS",
+    "full_roster_valid": true,
+    "upper_ci_below_zero": true,
+    "development_relative_saving": 0.27149021618652613,
+    "holdout_relative_saving": 0.27188812572596743,
+    "fraction_of_development_saving": 1.0014656496467185
+  },
+  "protocol_sha256": "4ff882bf3557d5fc25646991046c5a6b46e685672c3b8b6a0af11fdc701f54bc",
+  "summary_sha256": "2531d2049d2500f3ab07ac27bf1239755228933b40c0c910c2f8d225a303e7db",
+  "verifier_sha256": "b64c9c1df0e3b43d2879f31a3af6f73b8e0a0fecec2dfbd42ffe2a2550c1758c",
+  "maps_checked": 8,
+  "tasks_checked": 192,
+  "complete_task_failures": [],
+  "incomplete_maps": [],
+  "distinct_streams": true,
+  "primary_paired_J": {
+    "mean_difference": -17.45341559353173,
+    "map_means": [
+      -17.32439622597901,
+      -17.831429789214276,
+      -18.839786869271233,
+      -15.517075630018494,
+      -17.998846561117567,
+      -18.19124957820877,
+      -16.443951140975354,
+      -17.480588953469127
+    ],
+    "paired_map_t95": [
+      -18.32982196910092,
+      -16.57700921796254
+    ],
+    "maps_lower": 8,
+    "tasks_lower": 192
+  },
+  "historical_geometry_hashes_compared": 16,
+  "historical_geometries_repeated": 0,
+  "oracle_replay": true,
+  "trajectories_rebuilt": 8,
+  "policy_hashes_replayed": 768,
+  "true_costs_replayed": 768
+}

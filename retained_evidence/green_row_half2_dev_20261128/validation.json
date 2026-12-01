@@ -1,0 +1,86 @@
+{
+  "valid": true,
+  "maps": 8,
+  "tasks": 192,
+  "replayed": {
+    "policies": 1152,
+    "true_costs": 1152,
+    "mixture_uppers": 384,
+    "interior_mixtures": 384
+  },
+  "decision": {
+    "valid_panel": true
+  },
+  "failed_tasks": [],
+  "effects": {
+    "mean_gain_row2mix": 5.696355754067845,
+    "mean_gain_row4mix": 6.548461327711387,
+    "gain_retention": 0.8698769785754629,
+    "ce_gap_closed": 0.6261097509789277,
+    "time_saved_ms": 6087.192006069621,
+    "time_saved_fraction": 0.36666669008630737,
+    "time_speedup": 1.5789474268079706,
+    "paired_J_new_minus_original": {
+      "map_means": [
+        -5.420203426749529,
+        -5.618414672607768,
+        -5.459413155506463,
+        -6.754017713921484,
+        -4.731761659339608,
+        -5.430981701056415,
+        -5.815847100526298,
+        -6.340206602835207
+      ],
+      "mean_difference": -5.696355754067847,
+      "paired_map_t95": [
+        -6.214304551825689,
+        -5.178406956310004
+      ],
+      "maps_lower": 8,
+      "tasks_lower": 192
+    },
+    "paired_J_new_minus_four_mix": {
+      "map_means": [
+        0.7614075858112707,
+        0.8010499789703132,
+        0.8075755150991664,
+        0.9992234827458101,
+        0.9727062079741383,
+        1.00289742346024,
+        0.680597893621289,
+        0.7913865014661284
+      ],
+      "mean_difference": 0.8521055736435444,
+      "paired_map_t95": [
+        0.7497905332962806,
+        0.9544206139908082
+      ],
+      "maps_lower": 0,
+      "tasks_lower": 2
+    },
+    "paired_ms_new_minus_four_mix": {
+      "map_means": [
+        -5952.045329060638,
+        -6078.394147877892,
+        -6014.709055404333,
+        -6130.544042825932,
+        -5978.782680390094,
+        -6258.154708280925,
+        -5989.448979079798,
+        -6295.4571056373725
+      ],
+      "mean_difference": -6087.192006069623,
+      "paired_map_t95": [
+        -6196.3715657810735,
+        -5978.012446358172
+      ],
+      "maps_lower": 8,
+      "tasks_lower": 192
+    }
+  },
+  "maximum_occupancy_weighted_policy_L1_error": 3.3413941294908845e-16,
+  "maximum_absolute_true_cost_entropy_identity_error": 2.2737367544323206e-13,
+  "protocol_sha256": "94517dcd2f08e37b775a7edb230cdfbb9747527fc71d574e42c09af181f383f1",
+  "summary_sha256": "43c2e66656d2b4e8164853b70b66509397e249f43fa9bb7cf25851d7cbf48e07",
+  "verifier_sha256": "53e18e1fb210b34aeffd44f712cd2d1def730e4e6ddfba9a1433dfec9905e84f"
+}

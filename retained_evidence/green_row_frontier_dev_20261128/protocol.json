@@ -1,0 +1,153 @@
+{
+  "study": "Development: CE occupancy mixtures at fixed certificate budgets",
+  "seeds": [
+    5000,
+    5001,
+    5002,
+    5003,
+    5004,
+    5005,
+    5006,
+    5007
+  ],
+  "workers": 8,
+  "tasks_per_seed": 24,
+  "steps_per_map": 460000,
+  "methods": [
+    "CE",
+    "Full_PAC",
+    "Coarse_SPQL",
+    "Row_replan",
+    "Row4",
+    "KeepAll",
+    "KeepHalf"
+  ],
+  "panel": "Previously observed E2 maps and sampled trajectories",
+  "frozen_two_step_method": "Run twice, starting with Full_PAC -> Row_replan -> Row4.",
+  "controls": {
+    "reference": "Row_replan",
+    "extra_steps_only": "Row4",
+    "mixture_endpoints": [
+      "Row4",
+      "CE"
+    ]
+  },
+  "budget_spec": {
+    "KeepAll": "U_Row_replan",
+    "KeepHalf": "(U_Row_replan + U_Full_PAC)/2"
+  },
+  "primary": "KeepAll J minus Row_replan J. Two-sided paired t 95% interval on 8 map means, upper < 0.",
+  "validity": "All 192 original tasks and seven policies finite. L <= V_star <= J (1e-10 oracle tolerance) and J <= U. Check both per-task budgets, Row4 upper vs Row_replan, and original policy identities.",
+  "selection": "Propose from a conditional-entropy-adjusted occupancy envelope, at most two direct candidate certificate evaluations per budget. A 1/32 strict probe is allowed if no positive weight is obtained from the envelope. Accept only an actual policy certified on the same confidence table. Retain a feasible endpoint on failure. No oracle input in selection.",
+  "secondary": [
+    "J versus Row4 and CE",
+    "fraction of Row_replan-to-CE true-cost gap closed",
+    "upper bound vs Row_replan and Full_PAC",
+    "wall time charged per deployable arm",
+    "width <= 0.15"
+  ],
+  "development_summary_sha256": "54f09f263853508aea822fe5a020da6d31361cc438827d913af71734391f02a5",
+  "development_protocol_sha256": "19d5ccbc0085316abd0ae2509f720fec004faa0013999214b9f83668cd9df6f9",
+  "reference_map_sha256": {
+    "map_5000.json": "da5ad99e1a36cc68ffa80845fb70a8340c48f17822efb29d3efcdeb0d240c9b4",
+    "map_5001.json": "2c12a12aec6cf044069f80bf0f9e9b14bf6e8cb6de204f47d09c644bcf00e99c",
+    "map_5002.json": "7c0370a77f68213b3f785e9e85faf173a532bcd049283511b114b3cd39748d90",
+    "map_5003.json": "4fb2d5cae3bbdf18d34e79679bf35bb23c99f60feca0c3ce40df9b7b448b82e2",
+    "map_5004.json": "25f5b2ad87e9bc35d71ad0a7e6e504003e271801001655304c961ece14bf6709",
+    "map_5005.json": "6175937bec8b73f3fb090b433a17dcdde8839027f7f30fdc6240e25013b0ade3",
+    "map_5006.json": "a7b9aa21a8402b3a023a505e5c793b8b581100c25e4f16c8dda4e38c7188af47",
+    "map_5007.json": "c442a6ce3e7cc6dfd4fd27bc01619a66422c0af688734bb12e57afc0e17c4c33"
+  },
+  "source_sha256": {
+    "learned_portal_phase3/row_confidence_study/run_row_replanning.py": "198bec94bbcd9360f329daec849eeba7bbafe1b0ce7c31edb6a1d70fc47b0498",
+    "learned_portal_phase3/row_confidence_study/row_robust_planner.py": "23db36756aa3963619dc2e0c841de046d4bf6570ee2a535f3c9423507c106b39",
+    "learned_portal_phase3/row_confidence_study/row_kl_certificates.py": "933d98fe3524b4a4d70ab7dc2b1b4a1e5b5f31987c25135a221342077e2d8b0f",
+    "learned_portal_phase3/row_confidence_study/run_fixed_data_row_confidence_study.py": "4e8c5b9347836ccc96a043737a7fd7fe55f5158f8554f70cac55a4aa556989ef",
+    "learned_portal_phase3/row_confidence_study/run_frontier.py": "c5aaa356660c9a1f2406d48c8881d03b055cec129deb334756dec87dee1bb9c2",
+    "learned_portal_phase3/row_confidence_study/frontier_map.py": "4ab81564bd8c5bb8ade4933ce4eb39dd807a193500719a0c066fd71824958b58",
+    "learned_portal_phase3/row_confidence_study/upper_budget_policy.py": "35b635e694e1b8a418b0e2da5c2d85f04754aba5e38214c4cfb1e8f8aa49f36f",
+    "learned_portal_phase3/row_confidence_study/holdout_map.py": "0bfbf92b43347d463b6eb8fe2c0a2159dd7dcedef33fda420450e2e3fa9dfc8b"
+  },
+  "frozen_inputs": {
+    "phase1_py_sha256": "271ac8df9caaa8af8aaa5af9d35d76578632b554d5071fe8fe74065ca0dc0c2d",
+    "phase2_py_sha256": "e6ea565b8a4e87e7298c93bf01351ee5c2787fed3a91fc6a7caebcfe4b44e9c6",
+    "phase3_package_py_sha256": "ea0a30102cec70ee198581aed882cad634b73a12579de5a64ef73c6c03a5ec04",
+    "frozen_47_roster_sha256": "388f57c5e253d1144b6c4f12192cf488b861bc846e9ea74708a2be678b655c69",
+    "r7a_reproduction_sha256": "e83bba45fd4a86521235aaf9a33ca3f46e3f7393cce00671159ae9fd692f5bf8",
+    "p3_v1": "0e2c76ea204ba7ad66341d243ee0d992e23158d16573a430d0ab602d6f98e161",
+    "p3_v2": "6167bd5f3e27218d7d7d0bb8f0986a79f020765daaeabf4adb8a18c9ab7d0dd3",
+    "p3_v3": "0ffd1d3a0a22a25c6c1a9a70413c64ed267864905e7c78a478cb7f85b77847a8",
+    "p3_v4": "798a9e2b300a1d3898b55a91f00b771f4d3487c9b5322abfbddb61417cbd6580"
+  },
+  "delta_per_map": 0.05,
+  "eps": 0.15,
+  "frozen_at_utc": "2026-11-28T12:57:38.475401+00:00",
+  "runtime": {
+    "git_head_sha": "50d131d8e154fe13c5c3f732f87532d4afe8a285",
+    "git_dirty_green_response": false,
+    "package_py_sha256": "271ac8df9caaa8af8aaa5af9d35d76578632b554d5071fe8fe74065ca0dc0c2d",
+    "source_manifest": {
+      "git_head_sha": "50d131d8e154fe13c5c3f732f87532d4afe8a285",
+      "git_dirty_green_response": false,
+      "package_py_sha256": "271ac8df9caaa8af8aaa5af9d35d76578632b554d5071fe8fe74065ca0dc0c2d",
+      "per_file_sha256": {
+        "__init__.py": "34ff5edb886ae35d08fc9b82b6f2550c9358df120187f4c794a161c783d256da",
+        "core.py": "84934080da10a046b55e6b9e1672c2c49190f076487821b4e941ffd04c07c5d0",
+        "exp1_3d_and_macro_tours.py": "ae079e2d1b0ba44f283c85ebb54c290b7f18253fc11de38e72a8d0de80599bf2",
+        "exp2_nonlmdp_kkt.py": "3187b5ff1be8a3e637974029fb56d401b74c0c86f468c68bc662bfbf69ad9405",
+        "exp3_highd_and_kinetic.py": "4d6588d5fec9408c4dfe9ae9d2df6a1a7bd375d1b373d7f4e7e063c16fe6d401",
+        "exp4_fidelity_and_continual.py": "a6e76501e02e31ba5f441b191bdd679dda1bec1c50f9b1c44476640cc7f70cf2",
+        "exp5_response_subspace_diagnostic.py": "2ec4b5ca376f6a6d0432bcb368b90f11d9f73e4e4a4c220459f05b7ddc86676c",
+        "highd_solvers.py": "b2860c83e59dc4b6060c0e8726f64755a97f4cb9edbca2d4acbdf6242dee4542",
+        "macro_planning.py": "d14ab828ce4ee61510a09918164f89acf74654a20b880b6906334353492ffc0e",
+        "port_solvers.py": "35e598894f1013db0732561bcd85a9b81097fc7eddbbc5d929192296d194f914",
+        "verify_audit_closure.py": "3fa99a517a768a185bd361be2e0642d3935b0c466d1f63a3d6d05e52b4b661fd"
+      }
+    },
+    "python_version": "3.10.12",
+    "platform": "Linux-6.18.33.2-microsoft-standard-WSL2-x86_64-with-glibc2.35",
+    "processor": "x86_64",
+    "cpu_count": 32,
+    "configured_parallel_workers": 1,
+    "numpy_version": "2.2.6",
+    "scipy_version": "1.15.3",
+    "sklearn_version": "1.7.2",
+    "thread_env": {
+      "OMP_NUM_THREADS": "1",
+      "OPENBLAS_NUM_THREADS": "1",
+      "MKL_NUM_THREADS": "1",
+      "VECLIB_MAXIMUM_THREADS": "1",
+      "NUMEXPR_NUM_THREADS": "1"
+    },
+    "active_threadpools": [
+      {
+        "user_api": "blas",
+        "internal_api": "openblas",
+        "num_threads": 1,
+        "prefix": "libscipy_openblas",
+        "filepath": "/home/erzhu419/.local/lib/python3.10/site-packages/numpy.libs/libscipy_openblas64_-56d6093b.so",
+        "version": "0.3.29",
+        "threading_layer": "pthreads",
+        "architecture": "SkylakeX"
+      },
+      {
+        "user_api": "blas",
+        "internal_api": "openblas",
+        "num_threads": 1,
+        "prefix": "libscipy_openblas",
+        "filepath": "/home/erzhu419/.local/lib/python3.10/site-packages/scipy.libs/libscipy_openblas-68440149.so",
+        "version": "0.3.28",
+        "threading_layer": "pthreads",
+        "architecture": "SkylakeX"
+      },
+      {
+        "user_api": "openmp",
+        "internal_api": "openmp",
+        "num_threads": 1,
+        "prefix": "libgomp",
+        "filepath": "/home/erzhu419/.local/lib/python3.10/site-packages/scikit_learn.libs/libgomp-a34b3233.so.1.0.0",
+        "version": null
+      }
+    ]
+  }
+}
