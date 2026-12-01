@@ -108,6 +108,7 @@ def run_or_supplementary_suite(
 
     offset = int(seed_offset)
     results: Dict[str, Any] = {}
+    generated_files: Dict[str, str] = {}
     md_sections: List[str] = [
         "# Operations Research Supplementary Experiment Suite — Summary Report",
         "",
@@ -115,38 +116,40 @@ def run_or_supplementary_suite(
         "",
     ]
 
+    def record_experiment(key: str, result: Dict[str, Any], report: str) -> None:
+        results[key] = result
+        md_sections.append(report)
+        json_path = out_path / f"{result['experiment']}.json"
+        md_path = json_path.with_suffix(".md")
+        generated_files[json_path.name] = write_strict_json(json_path, result)
+        generated_files[md_path.name] = write_text_atomic(md_path, report)
+
     if "exp1" in selected:
         s1 = (5000 + offset,) if smoke else tuple(s + offset for s in EXP1_DEFAULT_SEEDS)
         r1 = run_exp1_radius_false_positives(
-            smoke=smoke, max_workers=max_workers, output_dir=out_path, seeds=s1
+            smoke=smoke, max_workers=max_workers, seeds=s1
         )
-        results["exp1"] = r1
-        md_sections.append(format_exp1_markdown(r1))
+        record_experiment("exp1", r1, format_exp1_markdown(r1))
 
     if "exp2" in selected:
         s2 = (7000 + offset,) if smoke else tuple(s + offset for s in EXP2_DEFAULT_SEEDS)
         r2 = run_exp2_or_fulfillment_network(
-            smoke=smoke, max_workers=max_workers, output_dir=out_path, seeds=s2
+            smoke=smoke, max_workers=max_workers, seeds=s2
         )
-        results["exp2"] = r2
-        md_sections.append(format_exp2_markdown(r2))
+        record_experiment("exp2", r2, format_exp2_markdown(r2))
 
     if "exp3" in selected:
         s3 = (5000 + offset,) if smoke else tuple(s + offset for s in EXP3_DEFAULT_SEEDS)
         r3 = run_exp3_conservatism_and_gap(
-            smoke=smoke, max_workers=max_workers, output_dir=out_path, seeds=s3
+            smoke=smoke, max_workers=max_workers, seeds=s3
         )
-        results["exp3"] = r3
-        md_sections.append(format_exp3_markdown(r3))
+        record_experiment("exp3", r3, format_exp3_markdown(r3))
 
     if "exp4" in selected:
         if offset != 0:
             raise ValueError("exp4 uses fixed canonical benchmark seeds (5000 and 9100); require --seed-offset 0.")
-        r4 = run_exp4_prior_misspecification(
-            smoke=smoke, max_workers=max_workers, output_dir=out_path
-        )
-        results["exp4"] = r4
-        md_sections.append(format_exp4_markdown(r4))
+        r4 = run_exp4_prior_misspecification(smoke=smoke, max_workers=max_workers)
+        record_experiment("exp4", r4, format_exp4_markdown(r4))
 
     post_frozen = verify_frozen_packages_untouched()
     if pre_frozen["option_b_source_sha256"] != post_frozen["option_b_source_sha256"]:
@@ -195,13 +198,8 @@ def run_or_supplementary_suite(
         3,
         f"- **Aggregate Zero-Slack Oracle**: **`{tot_viols}`** violations, **`{tot_undec}`** undecided (`{tot_passes}` checks passed) in `{elapsed_s:.2f}s`",
     )
-    write_strict_json(summary_json_path, suite_summary)
-    write_text_atomic(report_md_path, "\n".join(md_sections))
-
-    generated_files: Dict[str, str] = {}
-    for fp in sorted(out_path.iterdir()):
-        if fp.is_file() and fp.name != manifest_path.name and not fp.name.startswith("."):
-            generated_files[fp.name] = sha256_file(fp)
+    generated_files[summary_json_path.name] = write_strict_json(summary_json_path, suite_summary)
+    generated_files[report_md_path.name] = write_text_atomic(report_md_path, "\n".join(md_sections))
 
     manifest_payload = {
         "suite": "or_supplementary_experiments_v1",

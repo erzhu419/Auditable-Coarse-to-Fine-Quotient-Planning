@@ -58,6 +58,12 @@ DEFAULT_SEEDS: Tuple[int, ...] = (5000, 5001, 5002, 5003)
 RADIUS_MULTS: Tuple[float, ...] = (1.05, 1.50)
 TABULAR_RADIUS = "regime_0_tabular_multistep_radius"
 TRACK_2B = "regime_b2_track2b"
+TRACK_2B_ESCAPE_PROTOCOL = (
+    "Track 2B runs the frozen 7a103e9 build_kriging_transition_certificate, which intersects "
+    "suffix Clopper–Pearson (delta_unobs/2) with full-log Row-KL/Clopper–Pearson "
+    "(delta_row_kl and delta_cp). Each uses its own time-uniform budget. "
+    "suffix_escape_rate reports the raw suffix escape rate against the prefix support."
+)
 
 
 def _escape_bound_stats(trans_cert) -> Dict[str, Any]:
@@ -65,18 +71,29 @@ def _escape_bound_stats(trans_cert) -> Dict[str, Any]:
     if trans_cert is None:
         return {}
     rho_tab = np.asarray(trans_cert.rho_unobs_hi, dtype=float)
-    r_kl_un = (
-        np.asarray(trans_cert.r_unobs_kl_hi, dtype=float)
-        if trans_cert.r_unobs_kl_hi is not None
-        else np.zeros_like(rho_tab)
-    )
-    fin_r = r_kl_un[np.isfinite(r_kl_un)]
-    rho_o1 = np.where(np.isfinite(r_kl_un), -np.expm1(-np.minimum(r_kl_un, 700.0)), 1.0)
-    return {
+    stats = {
         "rho_unobs_full_mean": float(np.mean(rho_tab)),
         "rho_unobs_full_median": float(np.median(rho_tab)),
         "rho_unobs_full_p90": float(np.percentile(rho_tab, 90.0)),
         "rho_unobs_full_max": float(np.max(rho_tab)),
+        "r_unobs_kl_available": trans_cert.r_unobs_kl_hi is not None,
+    }
+    if trans_cert.r_unobs_kl_hi is None:
+        return {
+            **stats,
+            "rho_escape_o1_mean": None,
+            "rho_escape_o1_median": None,
+            "rho_escape_o1_p90": None,
+            "rho_escape_o1_max": None,
+            "r_unobs_kl_finite_states": None,
+            "r_unobs_kl_median_finite": None,
+            "r_unobs_kl_p90_finite": None,
+        }
+    r_kl_un = np.asarray(trans_cert.r_unobs_kl_hi, dtype=float)
+    fin_r = r_kl_un[np.isfinite(r_kl_un)]
+    rho_o1 = np.where(np.isfinite(r_kl_un), -np.expm1(-np.minimum(r_kl_un, 700.0)), 1.0)
+    return {
+        **stats,
         "rho_escape_o1_mean": float(np.mean(rho_o1)),
         "rho_escape_o1_median": float(np.median(rho_o1)),
         "rho_escape_o1_p90": float(np.percentile(rho_o1, 90.0)),
@@ -351,6 +368,7 @@ def run_exp1_radius_false_positives(
         "gn": gn,
         "steps_per_map": steps,
         "prefix_split": "50/50",
+        "track_2b_escape_protocol": TRACK_2B_ESCAPE_PROTOCOL,
         "tasks_per_map": n_tasks,
         "total_tasks": len(eff_seeds) * n_tasks,
         "oracle_pass_count": total_passes,

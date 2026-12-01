@@ -54,6 +54,7 @@ from .oracle_and_utils import (
     exact_width_ratio,
     post_seal_structural_witnesses,
     sanitize_for_json,
+    summarize_plugin_ce_records,
     summarize_verified_task_records,
     verify_frozen_packages_untouched,
     verify_planner_mode_result_zero_slack,
@@ -619,8 +620,8 @@ def run_exp2_or_fulfillment_network(
     total_passes = 0
 
     ce_tasks = [t for nr in net_results for t in nr["methods"][PLUGIN_CE]["tasks"]]
-    ce_fin_j = [t["J"] for t in ce_tasks if isinstance(t["J"], (int, float)) and math.isfinite(float(t["J"]))]
-    ce_fin_reg = [t["regret"] for t in ce_tasks if isinstance(t["regret"], (int, float)) and math.isfinite(float(t["regret"]))]
+    ce_sum = summarize_plugin_ce_records(ce_tasks)
+    total_undecided += ce_sum["undecided_checks"]
 
     oa_tasks = [t for nr in net_results for t in nr["methods"][ROWKL_OPTION_A]["tasks"]]
     oa_sum = summarize_verified_task_records(oa_tasks)
@@ -631,13 +632,7 @@ def run_exp2_or_fulfillment_network(
     pooled_methods: Dict[str, Any] = {
         PLUGIN_CE: {
             "mean_offline_init_ms": float(np.mean([nr["methods"][PLUGIN_CE]["offline_init_ms"] for nr in net_results])),
-            "n_tasks": len(ce_tasks),
-            "n_proper_deployments": sum(1 for t in ce_tasks if t["admissible_proper"]),
-            "mean_J": float(np.mean(ce_fin_j)) if len(ce_fin_j) == len(ce_tasks) else "+inf",
-            "mean_regret": float(np.mean(ce_fin_reg)) if len(ce_fin_reg) == len(ce_tasks) else "+inf",
-            "mean_Proper_J": float(np.mean(ce_fin_j)) if ce_fin_j else None,
-            "mean_Proper_regret": float(np.mean(ce_fin_reg)) if ce_fin_reg else None,
-            "mean_single_query_ms": float(np.mean([t["single_query_ms"] for t in ce_tasks])),
+            **ce_sum,
         },
         ROWKL_OPTION_A: {
             "mean_offline_init_ms": float(np.mean([nr["methods"][ROWKL_OPTION_A]["offline_init_ms"] for nr in net_results])),
@@ -734,8 +729,11 @@ def format_exp2_markdown(summary: Dict[str, Any]) -> str:
     pr = summary["pooled_ratios"]
     ce = pm[PLUGIN_CE]
     oa = pm[ROWKL_OPTION_A]["summary"]
-    ce_j_str = ce["mean_J"] if isinstance(ce["mean_J"], str) else f"{ce['mean_J']:.3f}"
-    ce_reg_str = ce["mean_regret"] if isinstance(ce["mean_regret"], str) else f"{ce['mean_regret']:.3f}"
+    ce_j_str, ce_reg_str = ce["mean_J"], ce["mean_regret"]
+    if ce_j_str is None:
+        ce_j_str = ce_reg_str = "unresolved"
+    elif isinstance(ce_j_str, float):
+        ce_j_str, ce_reg_str = f"{ce_j_str:.3f}", f"{ce_reg_str:.3f}"
     lines = [
         "# Experiment 2 — Multi-Hub Stochastic Fulfillment & Consolidation Routing SSP (`Non-Spatial OR Domain`)",
         "",

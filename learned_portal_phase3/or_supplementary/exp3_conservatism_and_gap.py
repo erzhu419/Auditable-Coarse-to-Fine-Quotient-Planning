@@ -25,6 +25,7 @@ for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -33,6 +34,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import scipy.sparse as sp
+from scipy.sparse.linalg import splu
 
 from green_response.core import enforce_single_thread_env
 from learned_portal_phase3.kriging_green_certificates import (
@@ -47,14 +49,21 @@ from learned_portal_phase3.kriging_green_certificates import (
 from learned_portal_phase3.kriging_green_certificates.basis_and_priors import (
     collect_chronological_split_passive,
 )
+from learned_portal_phase3.kriging_green_certificates.kriging_cost_certificate import (
+    KrigingCostCertificate,
+    _nonnegative_dot_hi,
+)
 from learned_portal_phase3.kriging_green_certificates.multistep_certificates_and_spql import (
+    _coupled_cost_functional_hi,
     _dataset_sha256,
+    _nonnegative_csr_action_bounds,
     _outward_float_interval,
     _positive_row_mass_bounds,
     _reachable_policy_rows,
 )
 from learned_portal_phase3.row_confidence_study.row_kl_certificates import (
     RowKLConfidenceTable,
+    _log_enclosure,
 )
 from learned_portal_phase3.spql_core import (
     ETA_SUB_F64,
@@ -74,7 +83,6 @@ from .oracle_and_utils import (
     midpoint_float,
     post_seal_structural_witnesses,
     sanitize_for_json,
-    sha256_file,
     summarize_verified_task_records,
     upper_interval_check,
     verify_frozen_packages_untouched,
@@ -91,60 +99,116 @@ AMORTIZATION_KS: Tuple[int, ...] = (1, 5, 10, 24, 50, 100, 250, 500)
 SEALED_CONFIRMATION_SUMMARY_PATH = (
     ROOT / "retained_evidence" / "green_kriging_option_b_e2_confirmation_fresh8" / "summary_verified.json"
 )
+SEALED_CONFIRMATION_SUMMARY_SHA256 = "d012f963a689303eac91d2dabaaeb5f88e45f18fbc9ee0c009f8c4a1f02c2bb6"
 
 
 def _build_exact_true_transition_structures(
     env: UnknownDiscreteKLEnv,
-    q_lo: np.ndarray,
-    q_hi: np.ndarray,
-    delta: float,
-    max_degree_bound: int,
-) -> Tuple[sp.csr_matrix, sp.csr_matrix, sp.csr_matrix, RowKLConfidenceTable]:
-    """Construct exact outward-rounded enclosures `(S_true, P_star_lo_csr, P_star_hi_csr, exact_P_table)`
-    around `env.P_true` (`kl_radii == 0.0`) for counterfactual cost-only oracle bounds.
-    """
+) -> Tuple[sp.csr_matrix, sp.csr_matrix, sp.csr_matrix]:
+    """Enclose the exact normalized passive probabilities in an outward-rounded box."""
     N = env.n_states
     P = env.P_true.tocsr(copy=True).astype(np.float64)
     P.sort_indices()
     P.eliminate_zeros()
     deg = np.diff(P.indptr)
     row_ids = np.repeat(np.arange(N, dtype=np.int64), deg)
-    mass, mass_lo, mass_hi = _positive_row_mass_bounds(P)
-
-    prob_nom = P.data / mass[row_ids]
+    _, mass_lo, mass_hi = _positive_row_mass_bounds(P)
     prob_lo = np.nextafter(P.data / mass_hi[row_ids], 0.0)
     prob_hi = np.minimum(1.0, np.nextafter(P.data / mass_lo[row_ids], np.inf))
-
-    # Floor for _verified_step_kl with r_kl == 0.0 (enclosing normalized ph in float64)
-    deg_e = deg[row_ids].astype(float)
-    floor_step_kl = np.minimum(
-        prob_lo,
-        np.nextafter(prob_nom * (1.0 - (16.0 + 8.0 * deg_e) * U_MACH_F64), 0.0),
-    )
 
     S_true = sp.csr_matrix((np.ones_like(P.data), P.indices.copy(), P.indptr.copy()), shape=(N, N))
     P_lo_csr = sp.csr_matrix((prob_lo, P.indices.copy(), P.indptr.copy()), shape=(N, N))
     P_hi_csr = sp.csr_matrix((prob_hi, P.indices.copy(), P.indptr.copy()), shape=(N, N))
-    P_nom_csr = sp.csr_matrix((prob_nom, P.indices.copy(), P.indptr.copy()), shape=(N, N))
-    P_floor_csr = sp.csr_matrix((floor_step_kl, P.indices.copy(), P.indptr.copy()), shape=(N, N))
+    return S_true, P_lo_csr, P_hi_csr
 
-    exact_P_table = RowKLConfidenceTable(
-        n_states=N,
-        delta=float(delta),
-        alpha0=0.5,
-        max_degree_bound=max(int(max_degree_bound), int(np.max(deg))),
-        known_observed_support=True,
-        intersect_clopper_pearson=True,
-        P_hat_csr=P_nom_csr,
-        P_lo_csr=P_floor_csr,
-        visit_counts=np.ones(N, dtype=np.int64),
-        kl_radii=np.zeros(N, dtype=float),
-        kl_radii_hi=np.zeros(N, dtype=float),
-        q_lo=np.asarray(q_lo, dtype=float).copy(),
-        q_hi=np.asarray(q_hi, dtype=float).copy(),
-        offline_build_ms=0.0,
+
+@np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore")
+def _cost_only_policy_upper_bound(
+    states: np.ndarray,
+    rows: sp.csr_matrix,
+    passive_lo: sp.csr_matrix,
+    cost_cert: Optional[KrigingCostCertificate],
+    q_hi: np.ndarray,
+    s0: int,
+    lam: float,
+) -> float:
+    """Bound the coupled cost and exact true-kernel KL penalty for a proper policy."""
+    n = len(states)
+    if n == 0:
+        return 0.0
+    degree = np.diff(rows.indptr)
+    row_ids = np.repeat(np.arange(n), degree)
+    mass, mass_lo, mass_hi = _positive_row_mass_bounds(rows)
+    ref_lo = np.asarray(passive_lo[states[row_ids], rows.indices]).ravel()
+    if np.any(ref_lo <= 0.0) or np.any(mass_lo <= 0.0) or np.any(~np.isfinite(mass_hi)):
+        return math.inf
+    prob_lo = np.nextafter(rows.data / mass_hi[row_ids], 0.0)
+    prob_hi = np.minimum(1.0, np.nextafter(rows.data / mass_lo[row_ids], np.inf))
+
+    # Signed log-ratio terms use the probability endpoint that maximizes each product.
+    log_ratio_hi = np.nextafter(_log_enclosure(prob_hi)[1] - _log_enclosure(ref_lo)[0], np.inf)
+    term_hi = np.nextafter(np.where(log_ratio_hi >= 0.0, prob_hi, prob_lo) * log_ratio_hi, np.inf)
+    starts = rows.indptr[:-1]
+    abs_sum_hi = _nonnegative_dot_hi(np.add.reduceat(np.abs(term_hi), starts), degree)
+    pad = np.nextafter((2.0 * degree + 4.0) * U_MACH_F64 * abs_sum_hi + degree * ETA_SUB_F64, np.inf)
+    kl_hi = np.maximum(0.0, np.nextafter(np.add.reduceat(term_hi, starts) + pad, np.inf))
+
+    def transient(probabilities):
+        return sp.csr_matrix((probabilities, rows.indices, rows.indptr), shape=rows.shape)[:, states].tocsr()
+
+    matrix = transient(rows.data / mass[row_ids])
+    matrix_lo = transient(prob_lo)
+    matrix_hi = transient(prob_hi)
+    off_diag = matrix.copy()
+    off_diag.setdiag(0.0)
+    off_diag.eliminate_zeros()
+    # Sum exit mass directly to avoid cancellation when the self-loop is near one.
+    off_self = rows.indices != states[row_ids]
+    exit_mass = np.add.reduceat(np.where(off_self, rows.data, 0.0), starts) / mass
+    e_start = np.zeros(n)
+    e_start[np.searchsorted(states, s0)] = 1.0
+    try:
+        lu = splu((sp.diags(exit_mass, format="csr") - off_diag).tocsc())
+        time_hat = lu.solve(np.ones(n))
+        nu_hat = np.maximum(0.0, lu.solve(e_start, trans="T"))
+    except (RuntimeError, ValueError):
+        return math.inf
+    if not np.all(np.isfinite(time_hat) & (time_hat > 0.0)) or not np.all(np.isfinite(nu_hat)):
+        return math.inf
+
+    # (I-Pi_rr)^(-1) is nonnegative. The verified time supersolution
+    # bounds the row sums of this inverse, hence the L1 occupancy error.
+    _, pt_hi = _nonnegative_csr_action_bounds(matrix, matrix_lo.data, matrix_hi.data, time_hat)
+    kappa_lo = float(np.min(np.nextafter(time_hat - pt_hi, -np.inf)))
+    if not math.isfinite(kappa_lo) or kappa_lo <= 0.0:
+        return math.inf
+    matrix_t = matrix.T.tocsr()
+    pt_nu_lo, pt_nu_hi = _nonnegative_csr_action_bounds(
+        matrix_t, matrix_lo.T.tocsr().data, matrix_hi.T.tocsr().data, nu_hat
     )
-    return S_true, P_lo_csr, P_hi_csr, exact_P_table
+    res_lo = np.nextafter(np.nextafter(e_start + pt_nu_lo, -np.inf) - nu_hat, -np.inf)
+    res_hi = np.nextafter(np.nextafter(e_start + pt_nu_hi, np.inf) - nu_hat, np.inf)
+    res_abs = np.maximum(np.abs(res_lo), np.abs(res_hi))
+    delta_nu = np.nextafter(_nonnegative_dot_hi(res_abs @ time_hat, n) / kappa_lo, np.inf)
+    if not math.isfinite(delta_nu) or not np.all(np.isfinite(kl_hi)):
+        return math.inf
+
+    if cost_cert is not None:
+        cost_hi = _coupled_cost_functional_hi(cost_cert, states, nu_hat, delta_nu)
+    else:
+        q_box = q_hi[states]
+        dot_pad = _nonnegative_dot_hi(nu_hat @ np.abs(q_box), n)
+        cost_hi = np.nextafter(
+            nu_hat @ q_box + np.nextafter(
+                (2.0 * n + 4.0) * U_MACH_F64 * dot_pad
+                + np.nextafter(delta_nu * np.max(np.abs(q_box)), np.inf)
+                + n * ETA_SUB_F64, np.inf
+            ), np.inf
+        )
+    kl_pad = np.nextafter(delta_nu * np.max(kl_hi), np.inf)
+    kl_total_hi = np.nextafter(_nonnegative_dot_hi(nu_hat @ kl_hi, n) + kl_pad, np.inf)
+    upper = np.nextafter(cost_hi + np.nextafter(lam * kl_total_hi, np.inf), np.inf)
+    return float(upper) if math.isfinite(upper) else math.inf
 
 
 def _compute_counterfactual_lower_trans_only(
@@ -224,7 +288,7 @@ def _compute_counterfactual_lower_trans_only(
 def compute_task_gap_attribution(
     env: UnknownDiscreteKLEnv,
     pl: KrigingGreenSPQLPlanner,
-    exact_p_bundle: Tuple[sp.csr_matrix, sp.csr_matrix, sp.csr_matrix, RowKLConfidenceTable],
+    exact_p_bundle: Tuple[sp.csr_matrix, sp.csr_matrix, sp.csr_matrix],
     tab_qstar: RowKLConfidenceTable,
     trans_qstar,
     s0: int,
@@ -235,58 +299,48 @@ def compute_task_gap_attribution(
     deployed_res: Dict[str, Any],
 ) -> Dict[str, Any]:
     """Compute and zero-slack-verify counterfactual gap attribution for a deployed policy `pi`."""
-    S_true, _, _, exact_P_table = exact_p_bundle
+    S_true, P_star_lo, _ = exact_p_bundle
     sealed = serialize_policy_csr(deployed_res["Pi_ext_csr"])
     pi_chk = deserialize_policy_csr(sealed)
 
     u_joint = float(deployed_res["U"])
-    u_cost_only, info_uc = evaluate_global_coupled_policy_upper_bound(
-        exact_P_table, pl.cost_cert, None, pi_chk, gm, 0.0, s0, env.lam
+    reached = _reachable_policy_rows(pi_chk, S_true, gm, s0)
+    adm = reached is not None
+    u_cost_only = (
+        _cost_only_policy_upper_bound(*reached, P_star_lo, pl.cost_cert, pl.q_hi, s0, env.lam)
+        if adm else math.inf
     )
     u_trans_only, info_ut = evaluate_global_coupled_policy_upper_bound(
         tab_qstar, None, trans_qstar, pi_chk, gm, 0.0, s0, env.lam
     )
-    u_cost_only = float(u_cost_only)
     u_trans_only = float(u_trans_only)
 
     esc_lo = escalation_endpoints([lo_joint_val, lo_cost_only, lo_trans_only], -math.inf)
     v_star_iv = certify_true_optimal_value_interval(env, gm, 0.0, s0, endpoints=esc_lo)
 
-    adm = _reachable_policy_rows(pi_chk, S_true, gm, s0) is not None
     esc_hi = escalation_endpoints([u_cost_only, u_trans_only, u_joint], math.inf)
     v_pi_iv = (
         certify_true_policy_value_interval(env, pi_chk, gm, 0.0, s0, endpoints=esc_hi)
         if adm else (math.inf, math.inf)
     )
 
-    counts: Counter = Counter()
+    oracle_checks = Counter(
+        lower_interval_check(lower, v_star_iv) for lower in (lo_joint_val, lo_cost_only, lo_trans_only)
+    )
+    if adm:
+        oracle_checks.update(upper_interval_check(v_pi_iv, upper) for upper in (u_cost_only, u_trans_only, u_joint))
+
+    counts = oracle_checks.copy()
     counts[PASS if adm else VIOLATION] += 1
-
-    # Chain check 1: L_joint <= min(L_cost_only, L_trans_only)
-    min_l_cf = min(lo_cost_only, lo_trans_only)
-    counts[PASS if lo_joint_val <= min_l_cf else VIOLATION] += 1
-
-    # Chain check 2: L_cost_only <= V* and L_trans_only <= V* (hence min(L_cost, L_trans) <= V*)
-    counts[lower_interval_check(lo_joint_val, v_star_iv)] += 1
-    counts[lower_interval_check(lo_cost_only, v_star_iv)] += 1
-    counts[lower_interval_check(lo_trans_only, v_star_iv)] += 1
-
-    # Chain check 3: V* <= V^pi
-    if v_pi_iv == (-math.inf, math.inf):
-        counts[UNDECIDED] += 1
-    else:
-        counts[PASS if v_star_iv[0] <= v_pi_iv[1] else VIOLATION] += 1
-
-    # Chain check 4: V^pi <= U_cost_only and V^pi <= U_trans_only (hence V^pi <= min(U_cost, U_trans))
-    counts[upper_interval_check(v_pi_iv, u_cost_only)] += 1
-    counts[upper_interval_check(v_pi_iv, u_trans_only)] += 1
-    counts[upper_interval_check(v_pi_iv, u_joint)] += 1
-
-    # Chain check 5: min(U_cost_only, U_trans_only) <= U_joint AND max(U_cost_only, U_trans_only) <= U_joint
-    min_u_cf = min(u_cost_only, u_trans_only)
-    max_u_cf = max(u_cost_only, u_trans_only)
-    counts[PASS if min_u_cf <= u_joint else VIOLATION] += 1
-    counts[PASS if max_u_cf <= u_joint else VIOLATION] += 1
+    if adm:
+        if not all(math.isfinite(endpoint) for endpoint in v_pi_iv):
+            counts[UNDECIDED] += 1
+        else:
+            counts[PASS if v_star_iv[0] <= v_pi_iv[1] else VIOLATION] += 1
+    ordering = {
+        "lower_order_holds": lo_joint_val <= min(lo_cost_only, lo_trans_only),
+        "upper_order_holds": max(u_cost_only, u_trans_only) <= u_joint,
+    }
 
     v_star_mid = midpoint_float(v_star_iv)
     v_pi_mid = midpoint_float(v_pi_iv)
@@ -310,7 +364,7 @@ def compute_task_gap_attribution(
         "V_pi": v_pi_mid,
         "V_pi_interval": list(_outward_float_interval(v_pi_iv)),
         "U_cost_only": u_cost_only,
-        "U_cost_only_global": float(info_uc["U_global"]) if math.isfinite(float(info_uc["U_global"])) else None,
+        "U_cost_only_global": u_cost_only if math.isfinite(u_cost_only) else None,
         "U_trans_only": u_trans_only,
         "U_trans_only_global": float(info_ut["U_global"]) if math.isfinite(float(info_ut["U_global"])) else None,
         "U_joint": u_joint,
@@ -324,7 +378,9 @@ def compute_task_gap_attribution(
         "lower_cost_only_gap": l_cost_gap,
         "lower_trans_only_gap": l_trans_gap,
         "lower_joint_interaction": l_interaction,
-        "chain_inequality_holds": int(counts[VIOLATION]) == 0 and int(counts[UNDECIDED]) == 0,
+        "chain_inequality_holds": counts[VIOLATION] == 0 and counts[UNDECIDED] == 0 and all(ordering.values()),
+        "relaxation_ordering_diagnostics": ordering,
+        "oracle_soundness_violations": int(oracle_checks[VIOLATION]),
         "oracle_pass_count": int(counts[PASS]),
         "zero_slack_violations": int(counts[VIOLATION]),
         "undecided_checks": int(counts[UNDECIDED]),
@@ -364,10 +420,8 @@ def _evaluate_exp3_seed(job: Dict[str, Any]) -> Dict[str, Any]:
     )
 
     # Prebuild counterfactual structures once per map for Part 3B
-    exact_p_bundle = _build_exact_true_transition_structures(
-        env, pl.q_lo, pl.q_hi, delta=delta, max_degree_bound=8
-    )
-    S_true, P_star_lo_csr, P_star_hi_csr, _ = exact_p_bundle
+    exact_p_bundle = _build_exact_true_transition_structures(env)
+    S_true, P_star_lo_csr, P_star_hi_csr = exact_p_bundle
     q_true_arr = np.asarray(env.q_true, dtype=float).copy()
     q_min_true = min(float(env.q_min), float(np.min(q_true_arr)))
     tab_qstar = replace(pl.tabular_table, q_lo=q_true_arr, q_hi=q_true_arr)
@@ -474,6 +528,11 @@ def _summarize_gap_attribution(records: Sequence[Dict[str, Any]]) -> Dict[str, A
         "n_tasks": n,
         "all_chain_inequalities_hold": all(bool(r["chain_inequality_holds"]) for r in records),
         "chain_satisfied_count": int(sum(1 for r in records if r["chain_inequality_holds"])),
+        "relaxation_ordering_diagnostics": {
+            "lower_order_violations": sum(not r["relaxation_ordering_diagnostics"]["lower_order_holds"] for r in records),
+            "upper_order_violations": sum(not r["relaxation_ordering_diagnostics"]["upper_order_holds"] for r in records),
+        },
+        "oracle_soundness_violations": sum(r["oracle_soundness_violations"] for r in records),
         "oracle_pass_count": int(sum(int(r["oracle_pass_count"]) for r in records)),
         "zero_slack_violations": int(sum(int(r["zero_slack_violations"]) for r in records)),
         "undecided_checks": int(sum(int(r["undecided_checks"]) for r in records)),
@@ -516,15 +575,27 @@ def _amortization_curve(init_s: float, single_query_s: float, policy_solve_s: fl
 def compute_multi_query_amortization_tables(
     dev_pareto_summary: Dict[str, Any],
     dev_mean_init_s: float,
-    confirmation_path: Path = SEALED_CONFIRMATION_SUMMARY_PATH,
+    confirmation_path: Optional[Path] = None,
+    *,
+    allow_missing_fresh8: bool = False,
 ) -> Dict[str, Any]:
     """Compute Part 3C multi-query amortization across K in {1, 5, 10, 24, 50, 100, 250, 500}
     from BOTH sealed fresh-8 confirmation (`summary_verified.json`) AND measured dev timings.
     """
+    confirmation_path = SEALED_CONFIRMATION_SUMMARY_PATH if confirmation_path is None else confirmation_path
+    try:
+        conf_raw = confirmation_path.read_bytes()
+    except FileNotFoundError:
+        if not allow_missing_fresh8:
+            raise
+        conf_raw = None
+
     sealed_out: Dict[str, Any] = {}
-    if confirmation_path.is_file():
-        conf_sha = sha256_file(confirmation_path)
-        conf_data = json.loads(confirmation_path.read_text(encoding="utf-8"))
+    if conf_raw is not None:
+        conf_sha = hashlib.sha256(conf_raw).hexdigest()
+        if conf_sha != SEALED_CONFIRMATION_SUMMARY_SHA256:
+            raise ValueError(f"Fresh-8 summary SHA-256 mismatch for {confirmation_path}: {conf_sha}")
+        conf_data = json.loads(conf_raw)
         init_map = conf_data["pooled_map_diagnostics"]["methods"]
         pooled = conf_data["pooled"]
         curves: Dict[str, Any] = {}
@@ -556,25 +627,30 @@ def compute_multi_query_amortization_tables(
                 for k in AMORTIZATION_KS
             }
         sealed_out = {
-            "source_file": str(confirmation_path.relative_to(ROOT)).replace("\\", "/"),
+            "source_file": (
+                confirmation_path.relative_to(ROOT) if confirmation_path.is_relative_to(ROOT) else confirmation_path
+            ).as_posix(),
             "source_sha256": conf_sha,
             "n_maps": int(conf_data["primary_endpoint"]["n_maps"]),
             "curves": curves,
             "coarse_vs_full_speedups": speedups,
         }
 
-    dev_curves: Dict[str, Any] = {}
-    for arm_key, arm_sum in dev_pareto_summary.items():
-        dev_curves[arm_key] = _amortization_curve(
-            dev_mean_init_s,
-            float(arm_sum["mean_single_query_ms"]) / 1000.0,
-            float(arm_sum["mean_policy_solve_ms"]) / 1000.0,
-        )
-
     return {
         "K_grid": list(AMORTIZATION_KS),
         "sealed_fresh8_confirmation": sealed_out,
-        "measured_dev_track2a": dev_curves,
+        "measured_dev_track2a": _measured_dev_amortization(dev_pareto_summary, dev_mean_init_s),
+    }
+
+
+def _measured_dev_amortization(pareto_summary: Dict[str, Any], mean_init_s: float) -> Dict[str, Any]:
+    return {
+        arm: _amortization_curve(
+            mean_init_s,
+            float(stats["mean_single_query_ms"]) / 1000.0,
+            float(stats["mean_policy_solve_ms"]) / 1000.0,
+        )
+        for arm, stats in pareto_summary.items()
     }
 
 
@@ -584,9 +660,11 @@ def run_exp3_conservatism_and_gap(
     max_workers: int = 4,
     output_dir: Optional[Path] = None,
     seeds: Optional[Sequence[int]] = None,
+    allow_missing_fresh8: bool = False,
 ) -> Dict[str, Any]:
     """Execute Experiment 3 (3A Pareto, 3B Remaining-Gap Attribution, 3C Multi-Query Amortization)."""
     t0 = time.perf_counter()
+    amortization = compute_multi_query_amortization_tables({}, 0.0, allow_missing_fresh8=allow_missing_fresh8)
     pre_manifest = verify_frozen_packages_untouched()
 
     eff_seeds = tuple(seeds) if seeds is not None else ((5000,) if smoke else DEFAULT_SEEDS)
@@ -649,7 +727,7 @@ def run_exp3_conservatism_and_gap(
     total_passes += gap_coarse_sum["oracle_pass_count"] + gap_full_sum["oracle_pass_count"]
 
     mean_init_s = float(np.mean([sr["offline_init_ms"] for sr in seed_results])) / 1000.0
-    amortization = compute_multi_query_amortization_tables(pareto_summary, mean_init_s)
+    amortization["measured_dev_track2a"] = _measured_dev_amortization(pareto_summary, mean_init_s)
 
     post_manifest = verify_frozen_packages_untouched()
     if pre_manifest["option_b_source_sha256"] != post_manifest["option_b_source_sha256"]:
@@ -692,7 +770,7 @@ def format_exp3_markdown(summary: Dict[str, Any]) -> str:
         "# Experiment 3 — Price-of-Conservatism Pareto, Remaining-Gap Attribution & Multi-Query Amortization",
         "",
         f"- **Mode**: `{'smoke' if summary['smoke'] else 'full'}` | **Maps**: `{summary['seeds']}` | **Tasks**: `{summary['total_tasks']}`",
-        f"- **Zero-Slack Oracle (3A + 3B Counterfactual Chain)**: **`{summary['zero_slack_violations']}`** violations, **`{summary['undecided_checks']}`** undecided (`{summary['oracle_pass_count']}` checks passed)",
+        f"- **Zero-Slack Oracle (3A + 3B)**: **`{summary['zero_slack_violations']}`** violations, **`{summary['undecided_checks']}`** undecided (`{summary['oracle_pass_count']}` checks passed)",
         "",
         "## 3A. Price-of-Conservatism & Candidate Selection Pareto (`Track 2A`)",
         "",
@@ -708,19 +786,20 @@ def format_exp3_markdown(summary: Dict[str, Any]) -> str:
 
     lines.extend([
         "",
-        "## 3B. Counterfactual Remaining-Gap Attribution (`L_joint <= min(L_cost, L_trans) <= V* <= V^pi <= min(U_cost, U_trans) <= U_joint`)",
+        "## 3B. Counterfactual Remaining-Gap Attribution",
         "",
-        "| Mode | `L_joint` | `L_cost` | `L_trans` | `V*` | `V^pi` | `U_cost` | `U_trans` | `U_joint` | Upper Cost / Trans Share | Chain OK |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |",
+        "| Mode | `L_joint` | `L_cost` | `L_trans` | `V*` | `V^pi` | `U_cost` | `U_trans` | `U_joint` | Upper Cost / Trans Share | Oracle Soundness Violations | Lower / Upper Ordering Violations |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | :---: |",
     ])
     for m_lbl, mk in (("Coarse-SPQL", "coarse_spql"), ("Full-Res", "full_res")):
         gb = p3b[mk]
+        ordering = gb["relaxation_ordering_diagnostics"]
         share_str = f"{100.0 * gb['upper_cost_share_of_excess']:.1f}% / {100.0 * gb['upper_trans_share_of_excess']:.1f}%"
         lines.append(
             f"| {m_lbl} | {gb['mean_L_joint']:.3f} | {gb['mean_L_cost_only']:.3f} | {gb['mean_L_trans_only']:.3f} | "
             f"{gb['mean_V_star']:.3f} | {gb['mean_V_pi']:.3f} | {gb['mean_U_cost_only']:.3f} | "
             f"{gb['mean_U_trans_only']:.3f} | {gb['mean_U_joint']:.3f} | {share_str} | "
-            f"`{gb['chain_satisfied_count']}/{gb['n_tasks']}` |"
+            f"{gb['oracle_soundness_violations']} | {ordering['lower_order_violations']} / {ordering['upper_order_violations']} |"
         )
 
     sealed = p3c.get("sealed_fresh8_confirmation", {})
