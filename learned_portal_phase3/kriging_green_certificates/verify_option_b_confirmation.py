@@ -11,11 +11,8 @@ from pathlib import Path
 import statistics
 
 import numpy as np
-from scipy import sparse
-from scipy.sparse.csgraph import breadth_first_order
 
 from learned_portal_phase3.spql_core import (
-    backward_reachable_mask,
     build_curved_3d_cave_env,
     sample_unseen_goal_tasks,
 )
@@ -26,19 +23,23 @@ from .basis_and_priors import (
     build_spatial_kriging_basis,
 )
 from .kriging_cost_certificate import verify_finite_feature_cost_contract
+from .kriging_transition_certificate import _post_seal_transition_witness
 from .multistep_certificates_and_spql import (
+    KrigingGreenSPQLPlanner,
     _canonical_policy_sha256,
+    _outward_float_interval,
+    _reachable_policy_rows,
     certify_true_optimal_value_interval,
     certify_true_policy_value_interval,
     deserialize_policy_csr,
 )
 from .run_option_b_confirmation import (
-    CANDIDATES, CE, COARSE, FULL, KNOWN, LOWERS, METHOD_MODES, OPTION_A, RADIUS,
+    CANDIDATES, CE, COARSE, FULL, GATE_DIGEST, GATE_RECEIPT, GIT_FIELDS, KNOWN, LOWERS, METHOD_MODES, OPTION_A, RADIUS,
     TASKS, TIMINGS, TRACK_2A, TRACK_2B, UPPERS,
     _artifact_names, _atomic_file, _bytes_sha, _ce_config, _configuration, _directory_lock,
-    _json_bytes, _json_sha256, _load_protocol, _map_fingerprints, _option_a_config,
+    _is_hex_digest, _json_bytes, _json_sha256, _load_protocol, _map_fingerprints, _option_a_config,
     _parallel_maps, _public_radius, _read_json, _read_json_bytes, _require, _seal_value, _sha,
-    _split_diagnostics, _write,
+    _split_diagnostics, _validate_gate_receipt, _write,
 )
 
 PASS, VIOLATION, UNDECIDED = "PASS", "VIOLATION", "UNDECIDED"
@@ -49,6 +50,11 @@ METHOD_TIMINGS = (*TIMINGS, "anchor_ms", "row_replan_ms", "certificate_ms",
                   "policy_evaluation_ms", "greedy_ms")
 SUMMARY_METRICS = ("J", "regret", "U_minus_J", "L_direct", "L_row", "U", "W")
 FALLBACK_FIELDS = ("one_step_lower_fallback", "global_upper_fallback", "fallback_used")
+SHARED_LOWER_FIELDS = (*LOWERS, "cache_key_sha256", "lower_bound_ms", "one_step_lower_fallback")
+PRIMARY_REPLAY_FIELDS = (
+    *LOWERS, "U", "U_row_cand", "U_map_cand", "U_global", "U_struct_row", "U_tabular_row",
+    "selected_candidate", "cache_key_sha256", "width", "effective_polish_rounds",
+)
 
 
 def _number(value):
@@ -70,7 +76,7 @@ def _upper_check(interval, upper):
 
 
 def _checked_interval(interval, *, allow_unresolved=False):
-    lo, hi = map(float, interval)
+    lo, hi = interval
     if allow_unresolved and (lo, hi) == (-math.inf, math.inf):
         return lo, hi
     _require(math.isfinite(lo) and math.isfinite(hi) and lo <= hi,
@@ -79,11 +85,28 @@ def _checked_interval(interval, *, allow_unresolved=False):
 
 
 def _midpoint(interval):
-    return 0.5 * interval[0] + 0.5 * interval[1]
+    return 0.5 * float(interval[0]) + 0.5 * float(interval[1])
+
+
+def _record_interval(record, field, interval):
+    rounded = _outward_float_interval(interval)
+    record[field] = list(rounded)
+    if rounded != interval:
+        # Binary64 can hide strict separation from an adjacent endpoint.
+        # Retain the exact dyadic endpoints as signed integers times powers of two.
+        dyadics = []
+        for value in interval:
+            if hasattr(value, "_mpf_"):
+                sign, significand, exponent, _ = value._mpf_
+            else:
+                num, den = float(value).as_integer_ratio()
+                sign, significand, exponent = num < 0, abs(num), 1 - den.bit_length()
+            dyadics.append({"significand": str(-significand if sign else significand), "exponent": exponent})
+        record[f"{field}_dyadic"] = dyadics
 
 
 def _escalation_endpoints(endpoints, direction):
-    # The frozen oracle escalates for an endpoint strictly inside its enclosure.
+    # The oracle escalates when a claim meets its enclosure.
     # Probe half a ULP inward for equality at the undecided side of an interval.
     probes = set(endpoints)
     for value in tuple(probes):
@@ -139,6 +162,32 @@ def _cost_witness(env, config):
         env.q_true, 0.5 * env.q_min + 0.5 * env.q_max, basis.Psi, basis.nystrom_tail_sd,
         config["B_q"], config["eps_trunc_q"],
     ))
+
+
+def _replay_planner(name, split, coords, support, fixed):
+    track2b = name == TRACK_2B
+    return KrigingGreenSPQLPlanner(
+        split.inference_dataset if track2b else split.full_dataset, regime=name,
+        coords=None if name == KNOWN else coords, known_support_csr=None if track2b else support,
+        r_max=_public_radius(fixed) if track2b else None, split_dataset=split if track2b else None,
+        delta=fixed["delta_per_map"], eps_tol=fixed["eps_tol"], max_degree_bound=fixed["max_degree_bound"],
+    )
+
+
+def _check_primary_replay(planner, entry, s0, gm, fixed):
+    lower = planner.certify_lower_bounds_pair(s0, gm, include_row_kl_bound=True)
+    replay = planner.solve_coarse_spql_policy(
+        s0, gm, precomputed_lower=lower, include_row_kl_lower=True,
+        polish_rounds=fixed["coarse_polish_rounds"],
+    )
+    actual = {key: _seal_value(replay[key]) for key in PRIMARY_REPLAY_FIELDS}
+    claimed = {key: entry[key] for key in PRIMARY_REPLAY_FIELDS}
+    for role in ("deployed", "row_cand", "map_cand"):
+        _, key = CANDIDATES[role]
+        actual[key] = replay[key] or None
+        claimed[key] = entry["policy_sha256s"][role]
+    mismatches = [key for key in actual if _json_bytes(actual[key]) != _json_bytes(claimed[key])]
+    _require(not mismatches, f"Primary Coarse replay mismatch for {', '.join(mismatches)}")
 
 
 def _task_claims(name, mode, entry, method, task_spec, fixed):
@@ -237,21 +286,7 @@ def _upper_order(value):
 
 
 def _policy_admissible(pi, support, gm, s0):
-    ext = np.flatnonzero(~gm)
-    if not (pi.shape == (len(ext), len(gm)) and pi.has_canonical_format
-            and np.all(np.isfinite(pi.data)) and np.all(pi.data >= 0.0)):
-        return False
-    positive = pi.astype(bool).tocsr()
-    positive.eliminate_zeros()
-    row_ids = np.repeat(ext, np.diff(positive.indptr))
-    graph = sparse.csr_matrix((positive.data, (row_ids, positive.indices)), shape=support.shape)
-    if (graph != graph.multiply(support)).nnz:
-        return False
-    reached = breadth_first_order(graph, s0, directed=True, return_predecessors=False)
-    if not np.all(backward_reachable_mask(graph, gm)[reached]):
-        return False
-    rows = np.searchsorted(ext, reached[~gm[reached]])
-    return bool(np.all(np.abs(np.asarray(pi[rows].sum(axis=1)).ravel() - 1.0) <= 1e-11))
+    return _reachable_policy_rows(pi, support, gm, s0) is not None
 
 
 def _audit_task(env, true_support, task_spec, gm, records, archive, errors, counts):
@@ -296,7 +331,7 @@ def _audit_task(env, true_support, task_spec, gm, records, archive, errors, coun
 
     for record in records:
         entry = record["verified"]
-        entry["V_star_interval"] = list(optimum)
+        _record_interval(entry, "V_star_interval", optimum)
         entry["lower_checks"] = check = {
             key: _lower_check(value, optimum) for key, value in record["lowers"].items()
         }
@@ -323,8 +358,11 @@ def _audit_task(env, true_support, task_spec, gm, records, archive, errors, coun
                             for key, value in record["uppers"][role].items() if value is not None}
             counts[optimality] += 1
             counts.update(upper_checks.values())
-            verified_policy.update(J_interval=[None, None] if unresolved else list(interval),
-                                   optimality=optimality, upper_checks=upper_checks)
+            verified_policy.update(optimality=optimality, upper_checks=upper_checks)
+            if unresolved:
+                verified_policy["J_interval"] = [None, None]
+            else:
+                _record_interval(verified_policy, "J_interval", interval)
             if role == record["deployment"]:
                 if "U" in entry:
                     entry["W"] = entry["U"] - entry["L"]
@@ -342,6 +380,7 @@ def _verify_map(spec, *, output, protocol, protocol_sha256, file_hashes):
     errors = []
     counts = Counter()
     result = {**spec, "integrity_error_details": errors, "methods": {}, "cost_witnesses": {},
+              "post_seal_finite_feature_transition_contract": {},
               "sealed_artifact_sha256": {name: file_hashes[name] for name in (receipt_name, archive_name)}}
     try:
         raw = (output / receipt_name).read_bytes()
@@ -390,6 +429,7 @@ def _verify_map(spec, *, output, protocol, protocol_sha256, file_hashes):
             method = receipt["methods"][name]
             verified_method = {mode: [] for mode in modes}
             result["methods"][name] = verified_method
+            replay_planner = None
             try:
                 _require(not method["errors"], f"Learner method failed: {method['errors']}")
                 config = method["effective_config"]
@@ -409,6 +449,10 @@ def _verify_map(spec, *, output, protocol, protocol_sha256, file_hashes):
                              "Invalid GoF diagnostics")
                 verified_method.update({key: value for key, value in method.items()
                                         if key not in modes and key != "errors"})
+                if name in (KNOWN, TRACK_2A):
+                    replay_planner = _replay_planner(name, split, coords, true_support, fixed)
+                    _require(_json_bytes(replay_planner.effective_config) == _json_bytes(config),
+                             "Independent planner configuration mismatch")
                 if name in (TRACK_2A, TRACK_2B):
                     witness = _cost_witness(env, config)
                     result["cost_witnesses"][name] = witness
@@ -418,6 +462,33 @@ def _verify_map(spec, *, output, protocol, protocol_sha256, file_hashes):
                         errors.append(f"{name}: finite-feature cost contract was not verified")
             except AUDIT_ERRORS as exc:
                 errors.append(f"{name}: {exc}")
+
+            if name in (TRACK_2A, TRACK_2B):
+                try:
+                    if name == TRACK_2B:
+                        replay_planner = _replay_planner(name, split, coords, true_support, fixed)
+                    witness = _post_seal_transition_witness(
+                        env.P_true, replay_planner.trans_cert, replay_planner.effective_config,
+                    )
+                    witness = _seal_value(witness)
+                except AUDIT_ERRORS as exc:
+                    witness = {"passed": False, "reason": f"{type(exc).__name__}: {exc}"}
+                result["post_seal_finite_feature_transition_contract"][name] = witness
+
+            if modes == (FULL, COARSE):
+                for index, (s0, gm) in enumerate(tasks):
+                    try:
+                        left, right = method[FULL][index], method[COARSE][index]
+                        differences = [key for key in SHARED_LOWER_FIELDS
+                                       if _json_bytes(left[key]) != _json_bytes(right[key])]
+                        _require(not differences, f"Full/Coarse shared lower mismatch for {', '.join(differences)}")
+                    except AUDIT_ERRORS as exc:
+                        errors.append(f"{name}/task {index}: {exc}")
+                    if name in (KNOWN, TRACK_2A) and replay_planner is not None:
+                        try:
+                            _check_primary_replay(replay_planner, method[COARSE][index], s0, gm, fixed)
+                        except AUDIT_ERRORS as exc:
+                            errors.append(f"{name}/{COARSE}/task {index}: {exc}")
 
             for mode in modes:
                 entries = method[mode]
@@ -591,6 +662,7 @@ def _aggregate(protocol, maps, errors, protocol_sha256, file_hashes, min_wins):
             "primary_win": None if ratio is None else ratio < Fraction(1, 2),
             "track2a_vs_option_a": a_comparisons, "track2b_vs_radius": b_comparisons,
             "methods": table, "post_seal_finite_feature_cost_contract": result["cost_witnesses"],
+            "post_seal_finite_feature_transition_contract": result["post_seal_finite_feature_transition_contract"],
             "acquisition_ms": result.get("acquisition_ms"),
         })
 
@@ -749,7 +821,8 @@ def _report(summary):
     return "\n".join(lines)
 
 
-def _verify(output, max_workers=8, *, configuration=_configuration, min_wins=7):
+def _verify(output, max_workers=8, *, configuration=_configuration, min_wins=7,
+            expected_protocol_sha256=None, expected_sealed_manifest_sha256=None):
     with _directory_lock(output):
         manifest_path = output / "sealed_manifest.json"
         if not manifest_path.exists() and not (output / "summary_verified.json").exists():
@@ -757,20 +830,37 @@ def _verify(output, max_workers=8, *, configuration=_configuration, min_wins=7):
         protocol_sha256, file_hashes, maps, errors = None, {}, [], []
         protocol = None
         manifest_sha = None
+        gate_binding = {}
         try:
             protocol, protocol_sha256 = _load_protocol(output, configuration)
             raw = manifest_path.read_bytes()
             manifest_sha = _bytes_sha(raw)
+            for name, expected, actual in (
+                ("protocol", expected_protocol_sha256, protocol_sha256),
+                ("sealed manifest", expected_sealed_manifest_sha256, manifest_sha),
+            ):
+                if expected is not None:
+                    _require(_is_hex_digest(expected, 64) and expected == actual,
+                             f"Expected {name} SHA-256 mismatch")
             manifest = _read_json_bytes(raw)
+            gate_path = output / GATE_RECEIPT
+            if configuration is _configuration or GATE_DIGEST in manifest or gate_path.exists():
+                gate_raw = gate_path.read_bytes()
+                gate_binding[GATE_DIGEST] = _bytes_sha(gate_raw)
+                _require(manifest.get(GATE_DIGEST) == gate_binding[GATE_DIGEST],
+                         "Confirmation gate receipt SHA-256 mismatch")
+                _validate_gate_receipt(_read_json_bytes(gate_raw), protocol)
             names = [name for spec in protocol["map_specs"] for name in _artifact_names(spec)]
             file_hashes = {name: _sha(output / name) for name in names}
-            _require(manifest == {"protocol_sha256": protocol_sha256, "files": file_hashes},
+            _require(manifest == {"protocol_sha256": protocol_sha256, "files": file_hashes, **gate_binding},
                      "Sealed manifest or artifact SHA-256 mismatch")
             worker = partial(_verify_map, output=output, protocol=protocol,
                              protocol_sha256=protocol_sha256, file_hashes=file_hashes)
             maps = _parallel_maps(worker, protocol["map_specs"], max_workers)
-            _require(_bytes_sha(_json_bytes(configuration(protocol["entropy_hex"]))) == protocol_sha256
+            current = {**configuration(protocol["entropy_hex"]), **{key: protocol[key] for key in GIT_FIELDS}}
+            _require(_bytes_sha(_json_bytes(current)) == protocol_sha256
                      and _sha(output / "protocol.json") == protocol_sha256 and _sha(manifest_path) == manifest_sha
+                     and (not gate_binding or _sha(gate_path) == gate_binding[GATE_DIGEST])
                      and all(_sha(output / name) == digest for name, digest in file_hashes.items()),
                      "Protocol, manifest, or sealed artifacts changed during verification")
         except AUDIT_ERRORS as exc:
@@ -784,6 +874,9 @@ def _verify(output, max_workers=8, *, configuration=_configuration, min_wins=7):
             }
         summary = _aggregate(protocol, maps, errors, protocol_sha256, file_hashes, min_wins)
         summary["sealed_manifest_sha256"] = manifest_sha
+        summary["expected_protocol_sha256"] = expected_protocol_sha256
+        summary["expected_sealed_manifest_sha256"] = expected_sealed_manifest_sha256
+        summary.update(gate_binding)
         summary["verified_map_sha256"] = {
             name: _sha(output / name)
             for result in maps for name in [f"map_{result['map_seed']}_verified.json"]
@@ -802,11 +895,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--max-workers", type=int, default=8)
+    parser.add_argument("--expected-protocol-sha256")
+    parser.add_argument("--expected-sealed-manifest-sha256")
     args = parser.parse_args()
     if args.max_workers < 1:
         parser.error("--max-workers must be positive")
     try:
-        summary = _verify(args.output, args.max_workers)
+        summary = _verify(
+            args.output, args.max_workers, expected_protocol_sha256=args.expected_protocol_sha256,
+            expected_sealed_manifest_sha256=args.expected_sealed_manifest_sha256,
+        )
     except OSError as exc:
         parser.exit(1, f"{exc}\n")
     print(summary["confirmation"]["status"])

@@ -127,6 +127,92 @@ class KrigingTransitionCertificate:
     r_unobs_kl_hi: Optional[np.ndarray] = None
 
 
+def verify_finite_feature_transition_contract(
+    P_true_csr, model_support_csr, edge_table, B_theta, eps_logit_inf,
+    prior_sigma0, prior_sigma0_self,
+):
+    """Check a post-seal witness in the same prior-whitened norm as the certificate."""
+    support = model_support_csr.tocsr(copy=True)
+    support.eliminate_zeros()
+    support.sort_indices()
+    degree = np.diff(support.indptr)
+    source = np.repeat(np.arange(support.shape[0]), degree)
+    if (support.shape != P_true_csr.shape or not support.has_canonical_format
+            or not np.array_equal(source, edge_table.row_ids)
+            or not np.array_equal(support.indices, edge_table.col_ids)):
+        raise ValueError("Transition witness support and edge features are misaligned.")
+    if (not all(math.isfinite(v) for v in (B_theta, eps_logit_inf, prior_sigma0, prior_sigma0_self))
+            or min(B_theta, eps_logit_inf) < 0.0 or min(prior_sigma0, prior_sigma0_self) <= 0.0):
+        raise ValueError("Invalid transition witness radii or prior scales.")
+
+    weights = np.asarray(P_true_csr[source, support.indices]).ravel() if source.size else np.empty(0)
+    multi = np.flatnonzero(degree >= 2)
+    missing = np.bincount(source, weights=(~np.isfinite(weights) | (weights <= 0.0)),
+                          minlength=len(degree)) > 0
+    checked = multi[~missing[multi]]
+    keep = (degree >= 2)[source] & ~missing[source]
+    n_edges = int(np.count_nonzero(keep))
+    norm_hi = residual_hi = 0.0
+    if n_edges:
+        counts = degree[checked]
+        starts = np.r_[0, np.cumsum(counts[:-1])]
+        base = edge_table.base_logits[keep]
+        features = edge_table.Phi_edges[keep]
+        prior = np.full(edge_table.p_total, prior_sigma0, dtype=float)
+        prior[edge_table.dim * edge_table.p_drift:] = prior_sigma0_self
+
+        def center(values):
+            sums = np.add.reduceat(values, starts, axis=0)
+            means = sums / (counts[:, None] if values.ndim == 2 else counts)
+            return values - np.repeat(means, counts, axis=0)
+
+        # The exact row normalizer adds a common shift to log P*, so raw
+        # log weights have the same centered targets and residual ranges.
+        log_weights = np.log(weights[keep])
+        whitened, *_ = la.lstsq(center(features * prior), center(log_weights - base))
+        norm_hi = float(_scaled_l2_bounds(whitened)[1])
+        if norm_hi > B_theta:
+            # Leave rounding slack for the projected products and norm check.
+            slack = (4.0 * edge_table.p_total + 32.0) * U_MACH_F64
+            whitened *= math.nextafter((B_theta / norm_hi) * (1.0 - slack), 0.0)
+            norm_hi = float(_scaled_l2_bounds(whitened)[1])
+
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            log_lo, log_hi = _log_enclosure(weights[keep])
+            residual_lo = np.nextafter(log_lo - base, -np.inf)
+            residual_upper = np.nextafter(log_hi - base, np.inf)
+            # Audit the proposed vector with directed products and sums.
+            theta = whitened * prior
+            theta_lo, theta_hi = np.nextafter(theta, -np.inf), np.nextafter(theta, np.inf)
+            for column, lo, hi in zip(features.T, theta_lo, theta_hi):
+                low_term = np.nextafter(column * np.where(column >= 0.0, lo, hi), -np.inf)
+                high_term = np.nextafter(column * np.where(column >= 0.0, hi, lo), np.inf)
+                residual_lo = np.nextafter(residual_lo - high_term, -np.inf)
+                residual_upper = np.nextafter(residual_upper - low_term, np.inf)
+            span = np.nextafter(np.maximum.reduceat(residual_upper, starts)
+                                - np.minimum.reduceat(residual_lo, starts), np.inf)
+            residual_hi = float(np.nextafter(0.5 * np.max(span), np.inf))
+        if not math.isfinite(residual_hi):
+            residual_hi = math.inf
+    ratio = (residual_hi / eps_logit_inf if eps_logit_inf > 0.0
+             else (math.inf if residual_hi > 0.0 else 0.0))
+    return {
+        "passed": len(checked) == len(multi) and norm_hi <= B_theta and residual_hi <= eps_logit_inf,
+        "whitened_norm_hi": norm_hi, "B_theta": float(B_theta),
+        "max_abs_logit_residual_hi": residual_hi, "eps_logit_inf": float(eps_logit_inf),
+        "residual_ratio": ratio, "n_checked_rows": len(checked), "n_checked_edges": n_edges,
+    }
+
+
+def _post_seal_transition_witness(P_true_csr, certificate, config):
+    if certificate is None or certificate.edge_table is None:
+        return {"passed": False, "reason": "transition_features_unavailable"}
+    return verify_finite_feature_transition_contract(
+        P_true_csr, certificate.model_support_csr, certificate.edge_table,
+        config["B_theta"], config["eps_logit_inf"], config["prior_sigma0"], config["prior_sigma0_self"],
+    )
+
+
 def certify_lower_triangular_min_sv(L_mat: np.ndarray) -> float:
     """Lower-bound the singular value via scaled reconstruction and SVD factor defects."""
     L = np.asarray(L_mat, dtype=float)

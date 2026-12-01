@@ -10,7 +10,7 @@ Evaluates across:
   6. `track2b_radius_1p50_ablation`: Conservative diagonal-inclusive step radius `r_max = 1.50 * h_grid` on E1 `2000` Active & E2 `5000`
 
 Saves strict JSON (`allow_nan=False`) `summary.json` and `REPORT_OPTION_B_DEV.md` in
-`retained_evidence/green_kriging_option_b_dev_round2/`.
+`retained_evidence/green_kriging_option_b_dev_round3/`.
 """
 from __future__ import annotations
 
@@ -47,7 +47,18 @@ from learned_portal_phase3.kriging_green_certificates import (
     select_public_entry_states,
 )
 from learned_portal_phase3.kriging_green_certificates.basis_and_priors import _collect_passive_splits
-from learned_portal_phase3.kriging_green_certificates.multistep_certificates_and_spql import _dataset_sha256
+from learned_portal_phase3.kriging_green_certificates.kriging_transition_certificate import (
+    _post_seal_transition_witness,
+)
+from learned_portal_phase3.kriging_green_certificates.multistep_certificates_and_spql import (
+    _dataset_sha256,
+    _outward_float_interval,
+)
+from learned_portal_phase3.kriging_green_certificates.run_option_b_confirmation import (
+    DEV_ROUND_DIR,
+    DEV_ROUND_ID,
+    _source_paths,
+)
 from learned_portal_phase3.row_confidence_study.run_fixed_data_row_confidence_study import (
     EXPECTED_P3_TOPLEVEL_SHA256,
     same_event_value_lower_bound,
@@ -62,7 +73,7 @@ from learned_portal_phase3.spql_core import (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
-OUT_DIR = ROOT / "retained_evidence" / "green_kriging_option_b_dev_round2"
+OUT_DIR = DEV_ROUND_DIR
 
 REGIMES = (
     "regime_0_tabular",
@@ -263,7 +274,7 @@ def _evaluate_single_seed_job(job: dict) -> dict:
             if v_interval is None or any(v_interval[0] < lower <= v_interval[1] for lower in lowers):
                 v_interval = certify_true_optimal_value_interval(env, gm, 0.0, s0, endpoints=lowers)
                 v_intervals[task_idx] = v_interval
-            vs = 0.5 * v_interval[0] + 0.5 * v_interval[1]
+            vs = 0.5 * float(v_interval[0]) + 0.5 * float(v_interval[1])
             verified = {}
 
             def verify_policy(digest, *endpoints):
@@ -294,7 +305,7 @@ def _evaluate_single_seed_job(job: dict) -> dict:
                                          *[res["info_map"].get(k, np.inf) for k in ("U_row", "U_global", "U_tabular_row")])
 
                 def midpoint(interval):
-                    return 0.5 * interval[0] + 0.5 * interval[1]
+                    return 0.5 * float(interval[0]) + 0.5 * float(interval[1])
 
                 checks = [
                     (j_dep_iv, (res["U"], res["U_struct_row"], res["U_global"], res["U_tabular_row"])),
@@ -306,7 +317,9 @@ def _evaluate_single_seed_job(job: dict) -> dict:
                 ):
                     if available:
                         checks.append((interval, (upper, info["U_row"], info["U_global"], info["U_tabular_row"])))
-                primary_finite = np.all(np.isfinite([*lowers, *v_interval, *j_dep_iv, *j_row_iv, res["U"], res["U_row"]]))
+                primary_finite = all(map(math.isfinite, (
+                    *lowers, *v_interval, *j_dep_iv, *j_row_iv, res["U"], res["U_row"],
+                )))
                 # Optimality supplies V* <= J for an admissible policy. The
                 # interval test also rejects any discrepancy between the solvers.
                 violated = (not primary_finite or max(lowers) > v_interval[0] or any(
@@ -327,11 +340,11 @@ def _evaluate_single_seed_job(job: dict) -> dict:
                 }
                 mode_list.append({
                     "task_index": int(task_idx), "s0": int(s0), "V_star": _finite_float_or_str(vs),
-                    "V_star_interval": [_finite_float_or_str(value) for value in v_interval],
-                    "J_interval": [_finite_float_or_str(value) for value in j_dep_iv],
-                    "J_row_interval": [_finite_float_or_str(value) for value in j_row_iv],
-                    "J_row_cand_interval": [_finite_float_or_str(value) for value in j_rc_iv] if res["row_cand_available"] else None,
-                    "J_map_interval": [_finite_float_or_str(value) for value in j_map_iv] if res["map_available"] else None,
+                    "V_star_interval": [_finite_float_or_str(value) for value in _outward_float_interval(v_interval)],
+                    "J_interval": [_finite_float_or_str(value) for value in _outward_float_interval(j_dep_iv)],
+                    "J_row_interval": [_finite_float_or_str(value) for value in _outward_float_interval(j_row_iv)],
+                    "J_row_cand_interval": [_finite_float_or_str(value) for value in _outward_float_interval(j_rc_iv)] if res["row_cand_available"] else None,
+                    "J_map_interval": [_finite_float_or_str(value) for value in _outward_float_interval(j_map_iv)] if res["map_available"] else None,
                     "L": _finite_float_or_str(res["L"]), "L_direct": _finite_float_or_str(res["L_direct"]), "L_row": _finite_float_or_str(res["L_row"]),
                     "L_1step_tabular": float(lo_1), "L_tab_multistep": matched_lower,
                     "J": _finite_float_or_str(midpoint(j_dep_iv)), "J_row": _finite_float_or_str(midpoint(j_row_iv)),
@@ -372,6 +385,11 @@ def _evaluate_single_seed_job(job: dict) -> dict:
             audit = {key: _finite_float_or_str(value) if isinstance(value, float) else value for key, value in audit.items()}
         elif pl.spatial_cost_basis is not None:
             audit = {"passed": False, "reason": "unverified_nystrom_basis"}
+        transition_audit = None
+        if reg in ("regime_b2_track2a", "regime_b2_track2b"):
+            witness = _post_seal_transition_witness(env.P_true, pl.trans_cert, pl.effective_config)
+            transition_audit = {key: _finite_float_or_str(value) if isinstance(value, float) else value
+                                for key, value in witness.items()}
         o1_mask = ds_warm.trans_counts.astype(bool).tocsr()
         o1_mask.eliminate_zeros()
         row_deg_warm = np.diff(o1_mask.indptr)
@@ -392,6 +410,7 @@ def _evaluate_single_seed_job(job: dict) -> dict:
             "effective_config": pl.effective_config, "config_sha256": pl.config_sha256,
             "dataset_sha256": pl.dataset_sha256,
             "post_seal_finite_feature_cost_contract": audit,
+            "post_seal_finite_feature_transition_contract": transition_audit,
             "median_prefix_visits": float(np.median(ds_warm.visit_counts)),
             "median_prefix_degree": float(np.median(row_deg_warm)),
             "raw_o1_hits": raw_o1_hits,
@@ -433,7 +452,8 @@ def _evaluate_single_seed_job(job: dict) -> dict:
         "r_max_mult": r_max_mult,
         "j_plugin_ce": j_ce_list,
         "j_frozen_spql": j_sp_froz_list,
-        "v_stars": [0.5 * lo + 0.5 * hi for lo, hi in (v_intervals[i] for i in range(len(tasks)))],
+        "v_stars": [0.5 * float(lo) + 0.5 * float(hi)
+                    for lo, hi in (v_intervals[i] for i in range(len(tasks)))],
         "task_specs": task_specs,
         "full_log_sha256": _dataset_sha256(ds_full),
         "sealed_policy_csr_by_sha256": policies,
@@ -556,6 +576,7 @@ def _aggregate_panel(panel_name: str, seed_results: List[dict], regimes=None) ->
                 str(rs["seed"]): {
                     **{field: rs[field] for field in (*SPLIT_FIELDS, "offline_init_ms", "effective_config",
                        "config_sha256", "dataset_sha256", "post_seal_finite_feature_cost_contract",
+                       "post_seal_finite_feature_transition_contract",
                        "median_prefix_visits", "effective_conditional_hits", "suffix_escape_rate",
                        "cost_gof_fallback", "trans_gof_fallback")},
                     "full_resolution_summary": _aggregate_mode_records(rs["full_res_tasks"]),
@@ -584,7 +605,7 @@ def _aggregate_panel(panel_name: str, seed_results: List[dict], regimes=None) ->
 
 def _compute_option_b_source_manifest() -> Dict[str, str]:
     pkg_dir = ROOT / "learned_portal_phase3" / "kriging_green_certificates"
-    files = sorted(pkg_dir.glob("*.py")) + [pkg_dir / "README.md", ROOT / "tests" / "test_kriging_green_certificates.py"]
+    files = _source_paths() + [pkg_dir / "README.md", ROOT / "tests" / "test_kriging_green_certificates.py"]
     out = {}
     for fp in files:
         if fp.is_file():
@@ -824,7 +845,7 @@ def run_benchmark(max_workers: int = 0) -> dict:
     sealed_archive_sha256 = hashlib.sha256(sealed_path.read_bytes()).hexdigest()
 
     summary = {
-        "benchmark_id": "green_kriging_option_b_dev_round2",
+        "benchmark_id": DEV_ROUND_ID,
         "delta_total": 0.05,
         "warmup_prefix_frac": WARMUP_PREFIX_FRAC,
         "eps_tol_reference": 0.15,

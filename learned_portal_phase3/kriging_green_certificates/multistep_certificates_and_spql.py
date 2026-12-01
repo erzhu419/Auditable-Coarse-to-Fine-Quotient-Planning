@@ -41,6 +41,7 @@ for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB
 
 from collections import deque
 from dataclasses import replace
+from fractions import Fraction
 import base64
 import hashlib
 import json
@@ -83,8 +84,10 @@ from learned_portal_phase3.spql_core import (
 )
 from .basis_and_priors import (
     ChronologicalSplitDataset,
+    _dyadic_cumulative_weights,
     _exp_neg_bounds,
     _require_independent_datasets,
+    _ratio_float_bounds,
     _scaled_l2_bounds,
     build_graph_green_basis,
     build_local_radius_support_csr,
@@ -1019,7 +1022,7 @@ def _true_value_inputs(env, goal_mask, phi_goal, s0):
     if gm.shape != (env.n_states,) or not 0 <= s0 < env.n_states or not math.isfinite(phi_goal):
         raise ValueError("Invalid truth-verifier query.")
     q = np.asarray(env.q_true, dtype=float)
-    P = env.P_true.tocsr(copy=True)
+    P = env.P_true.tocsr(copy=True).astype(np.float64, copy=False)
     P.sort_indices()
     P.eliminate_zeros()
     if (P.shape != (env.n_states, env.n_states) or not P.has_canonical_format
@@ -1027,6 +1030,54 @@ def _true_value_inputs(env, goal_mask, phi_goal, s0):
             or q.shape != gm.shape or np.any(~np.isfinite(q)) or not 0.0 < env.lam < np.inf):
         raise ValueError("Invalid true KL-LMDP.")
     return gm, P, q
+
+
+def _reachable_policy_rows(pi, support, gm, s0):
+    """Return sorted reachable non-goal states and their positive policy rows."""
+    ext = np.flatnonzero(~gm)
+    if pi is None or pi.shape != (len(ext), len(gm)):
+        return None
+    policy = pi.tocsr(copy=True).astype(np.float64, copy=False)
+    policy.sort_indices()
+    if (not policy.has_canonical_format or np.any(~np.isfinite(policy.data))
+            or np.any(policy.data < 0.0)):
+        return None
+    policy.eliminate_zeros()
+    if gm[s0]:
+        return ext[:0], policy[:0]
+
+    row_ids = np.repeat(ext, np.diff(policy.indptr))
+    # Goal states have no outgoing edges, so BFS stops at their first visit.
+    graph = sp.csr_matrix((np.ones(policy.nnz, dtype=bool), (row_ids, policy.indices)),
+                          shape=support.shape)
+    reached = breadth_first_order(graph, s0, directed=True, return_predecessors=False)
+    states = np.sort(reached[~gm[reached]])
+    rows = policy[np.searchsorted(ext, states)].tocsr()
+    if np.any(np.diff(rows.indptr) == 0):
+        return None
+    source = np.repeat(states, np.diff(rows.indptr))
+    if not np.all(np.asarray(support[source, rows.indices]).ravel() > 0):
+        return None
+    if not np.all(backward_reachable_mask(graph, gm)[states]):
+        return None
+    return states, rows
+
+
+def _positive_row_mass_bounds(rows):
+    degree = np.diff(rows.indptr)
+    mass = np.add.reduceat(rows.data, rows.indptr[:-1])
+    margin = (2.0 * degree + 4.0) * U_MACH_F64
+    return (mass, np.nextafter(mass * (1.0 - margin), 0.0),
+            np.nextafter(mass * (1.0 + margin), np.inf))
+
+
+def _exact_step_interval(cost, phi):
+    value = Fraction(float(cost)) + Fraction(float(phi))
+    try:
+        return _ratio_float_bounds(value.numerator, value.denominator)
+    except OverflowError:
+        limit = float(np.finfo(np.float64).max)
+        return (limit, np.inf) if value > 0 else (-np.inf, -limit)
 
 
 def _nonnegative_csr_action_bounds(matrix, matrix_lo, matrix_hi, vector):
@@ -1087,14 +1138,33 @@ def _needs_precision(interval, endpoints):
     lo, hi = interval
     return (not math.isfinite(lo) or not math.isfinite(hi)
             or hi - lo > 1e-7 * max(1.0, abs(lo), abs(hi))
-            or any(lo < endpoint < hi for endpoint in endpoints))
+            or (lo < hi and any(lo <= endpoint <= hi for endpoint in endpoints)))
 
 
-def _mp_true_value_interval(rows, states, gm, q, lam, phi, start, optimal, reference=None):
+def _outward_float_interval(interval):
+    """Enclose binary64 or higher-precision endpoints in binary64 for reporting."""
+    lo, hi = interval
+    flo, fhi = float(lo), float(hi)
+    return (math.nextafter(flo, -math.inf) if flo > lo else flo,
+            math.nextafter(fhi, math.inf) if fhi < hi else fhi)
+
+
+def _intersect_true_value_interval(interval, refined, endpoints):
+    precise = max(interval[0], refined[0]), min(interval[1], refined[1])
+    rounded = _outward_float_interval(precise)
+    # Keep sub-ULP endpoints when converting to binary64 would lose a decision.
+    for endpoint in endpoints:
+        if isinstance(endpoint, (int, float, np.integer, np.floating)):
+            claim = endpoint.item() if isinstance(endpoint, np.generic) else endpoint
+            if rounded[0] <= claim < precise[0] or precise[1] < claim <= rounded[1]:
+                return precise
+    return rounded
+
+
+def _mp_true_value_interval(rows, states, gm, q, lam, phi, start, optimal, passive_rows=None):
     """Verify a high-precision proposal using directed interval residuals."""
     from mpmath import mp
     from mpmath.ctx_iv import MPIntervalContext
-    from mpmath.libmp import from_float, mpf_cmp, round_ceiling, round_floor, to_float
 
     n = len(states)
     # Use sparse refinement for larger systems. The float64 factorization is
@@ -1107,22 +1177,32 @@ def _mp_true_value_interval(rows, states, gm, q, lam, phi, start, optimal, refer
     matrix_rows = []
     b = []
     exit_mass = []
+
+    def normalized_weights(weights):
+        # Binary64 weights have exact integer representations on a common
+        # dyadic denominator, which cancels in the normalized probabilities.
+        cumulative = _dyadic_cumulative_weights(weights)
+        total = iv.mpf(cumulative[-1])
+        return [iv.mpf(hi - lo) / total for lo, hi in zip((0, *cumulative), cumulative)]
+
     for i, state in enumerate(states):
         a, e = rows.indptr[i:i+2]
         cols = rows.indices[a:e]
-        probabilities = [iv.mpf(float(x)) for x in rows.data[a:e]]
+        probabilities = normalized_weights(rows.data[a:e])
         if optimal:
             gamma = iv.exp(-iv.mpf(float(q[state])) / iv_lam)
             coefficients = [gamma * p for p in probabilities]
             b.append(sum((p for p, j in zip(coefficients, cols) if gm[j]), iv.mpf(0)))
         else:
-            mass = sum(probabilities, iv.mpf(0))
-            coefficients = [p / mass for p in probabilities]
-            kl = sum((p * iv.ln(p / iv.mpf(float(base))) for p, base in zip(coefficients, reference[a:e])), iv.mpf(0))
+            coefficients = probabilities
+            p_a, p_e = passive_rows.indptr[i:i+2]
+            passive_prob = normalized_weights(passive_rows.data[p_a:p_e])
+            positions = np.searchsorted(passive_rows.indices[p_a:p_e], cols)
+            kl = sum((p * iv.ln(p / passive_prob[j]) for p, j in zip(coefficients, positions)), iv.mpf(0))
+            kl = iv.mpf([max(iv.mpf(0), kl.a), max(iv.mpf(0), kl.b)])
             b.append(iv.mpf(float(q[state])) + iv_lam * kl)
             if n > 64:
-                # Sum the exact non-self exit weights, including transitions to the goal.
-                exit_mass.append(sum((p for p, j in zip(probabilities, cols) if j != state), iv.mpf(0)) / mass)
+                exit_mass.append(sum((p for p, j in zip(probabilities, cols) if j != state), iv.mpf(0)))
         matrix_rows.append([(int(local[j]), p) for j, p in zip(cols, coefficients) if local[j] >= 0])
 
     with mp.workdps(100):
@@ -1180,20 +1260,7 @@ def _mp_true_value_interval(rows, states, gm, q, lam, phi, start, optimal, refer
                 return -np.inf, np.inf
             bound = -iv_lam * iv.ln(bound)
         bound += iv.mpf(float(phi))
-        def directed_float(raw, upward):
-            try:
-                result = to_float(raw, rnd=round_ceiling if upward else round_floor)
-            except OverflowError:
-                result = math.copysign(np.inf, -1.0 if raw[0] else 1.0)
-            # Check the conversion again at the binary64 subnormal boundary.
-            cmp = mpf_cmp(from_float(result), raw)
-            if upward and cmp < 0:
-                return math.nextafter(result, np.inf)
-            if not upward and cmp > 0:
-                return math.nextafter(result, -np.inf)
-            return result
-
-        return directed_float(bound._mpi_[0], False), directed_float(bound._mpi_[1], True)
+        return tuple(mp.make_mpf(raw) for raw in bound._mpi_)
 
 
 @np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore")
@@ -1202,52 +1269,48 @@ def certify_true_policy_value_interval(
 ) -> Tuple[float, float]:
     """Post-seal interval for the deployed policy, with exact row normalization."""
     gm, P, q = _true_value_inputs(env, goal_mask, phi_goal, s0)
+    reached = _reachable_policy_rows(Pi_ext_csr, P, gm, s0)
+    if reached is None:
+        return np.inf, np.inf
     if gm[s0]:
         return float(phi_goal), float(phi_goal)
-    ext = np.flatnonzero(~gm)
-    if Pi_ext_csr is None or Pi_ext_csr.shape != (len(ext), env.n_states):
-        return np.inf, np.inf
-    policy = Pi_ext_csr.tocsr(copy=True)
-    policy.sort_indices()
-    policy.eliminate_zeros()
-    if not policy.has_canonical_format:
-        raise ValueError("Sealed policy must have unique CSR entries.")
-    if np.any(~np.isfinite(policy.data)) or np.any(policy.data < 0.0):
-        return np.inf, np.inf
-    row_ids = np.repeat(ext, np.diff(policy.indptr))
-    support = sp.csr_matrix((np.ones(policy.nnz), (row_ids, policy.indices)), shape=P.shape)
-    if (support != support.multiply(P.astype(bool))).nnz:
-        return np.inf, np.inf
-    reached = breadth_first_order(support, s0, directed=True, return_predecessors=False)
-    states = np.sort(reached[~gm[reached]])
-    if not np.all(backward_reachable_mask(support, gm)[states]):
-        return np.inf, np.inf
-    rows = policy[np.searchsorted(ext, states)].tocsr()
+    states, rows = reached
+    passive_rows = P[states].tocsr()
+    if len(states) == 1 and np.all(gm[rows.indices]) and rows.nnz == passive_rows.nnz:
+        pi_weights = _dyadic_cumulative_weights(rows.data)
+        p_weights = _dyadic_cumulative_weights(passive_rows.data)
+        if all(a * p_weights[-1] == b * pi_weights[-1] for a, b in zip(pi_weights, p_weights)):
+            return _exact_step_interval(q[s0], phi_goal)
     row_r = np.repeat(np.arange(len(states)), np.diff(rows.indptr))
-    reference = np.asarray(P[states[row_r], rows.indices]).ravel()
+    reference = np.asarray(passive_rows[row_r, rows.indices]).ravel()
     start = int(np.searchsorted(states, s0))
     degree = np.diff(rows.indptr)
     starts = rows.indptr[:-1]
-    row_mass = np.add.reduceat(rows.data, starts)
-    if np.any(np.abs(row_mass - 1.0) > 1e-11):
-        return np.inf, np.inf
     margin = (2.0 * degree + 4.0) * U_MACH_F64
-    mass_lo = np.nextafter(row_mass * (1.0 - margin), 0.0)
-    mass_hi = np.nextafter(row_mass * (1.0 + margin), np.inf)
+    row_mass, mass_lo, mass_hi = _positive_row_mass_bounds(rows)
+    _, ref_mass_lo, ref_mass_hi = _positive_row_mass_bounds(passive_rows)
+    if (np.any(mass_lo <= 0.0) or np.any(ref_mass_lo <= 0.0)
+            or np.any(~np.isfinite(mass_hi)) or np.any(~np.isfinite(ref_mass_hi))):
+        refined = _mp_true_value_interval(rows, states, gm, q, env.lam, phi_goal, start, False, passive_rows)
+        return _intersect_true_value_interval((-np.inf, np.inf), refined, endpoints)
     prob_lo = np.nextafter(rows.data / mass_hi[row_r], 0.0)
     prob_hi = np.minimum(1.0, np.nextafter(rows.data / mass_lo[row_r], np.inf))
     prob = rows.data / row_mass[row_r]
     raw_log_lo, raw_log_hi = _log_enclosure(rows.data)
     mass_log_lo, mass_log_hi = _log_enclosure(mass_lo)[0], _log_enclosure(mass_hi)[1]
-    ref_log_lo, ref_log_hi = _log_enclosure(reference)
+    ref_raw_lo, ref_raw_hi = _log_enclosure(reference)
+    ref_log_lo = np.nextafter(ref_raw_lo - _log_enclosure(ref_mass_hi)[1][row_r], -np.inf)
+    ref_log_hi = np.minimum(0.0, np.nextafter(ref_raw_hi - _log_enclosure(ref_mass_lo)[0][row_r], np.inf))
     d_lo = np.nextafter(np.nextafter(raw_log_lo - mass_log_hi[row_r], -np.inf) - ref_log_hi, -np.inf)
     d_hi = np.nextafter(np.nextafter(raw_log_hi - mass_log_lo[row_r], np.inf) - ref_log_lo, np.inf)
     kl_lo = np.nextafter(np.where(d_lo < 0.0, prob_hi, prob_lo) * d_lo, -np.inf)
     kl_hi = np.nextafter(np.where(d_hi >= 0.0, prob_hi, prob_lo) * d_hi, np.inf)
     lo_pad = margin * np.add.reduceat(np.abs(kl_lo), starts) + degree * ETA_SUB_F64
     hi_pad = margin * np.add.reduceat(np.abs(kl_hi), starts) + degree * ETA_SUB_F64
-    b_lo = np.nextafter(q[states] + np.nextafter(env.lam * np.nextafter(np.add.reduceat(kl_lo, starts) - lo_pad, -np.inf), -np.inf), -np.inf)
-    b_hi = np.nextafter(q[states] + np.nextafter(env.lam * np.nextafter(np.add.reduceat(kl_hi, starts) + hi_pad, np.inf), np.inf), np.inf)
+    kl_sum_lo = np.maximum(0.0, np.nextafter(np.add.reduceat(kl_lo, starts) - lo_pad, -np.inf))
+    kl_sum_hi = np.maximum(0.0, np.nextafter(np.add.reduceat(kl_hi, starts) + hi_pad, np.inf))
+    b_lo = np.nextafter(q[states] + np.nextafter(env.lam * kl_sum_lo, -np.inf), -np.inf)
+    b_hi = np.nextafter(q[states] + np.nextafter(env.lam * kl_sum_hi, np.inf), np.inf)
     def transient(values):
         return sp.csr_matrix((values, rows.indices, rows.indptr), shape=rows.shape)[:, states].tocsr()
 
@@ -1256,8 +1319,8 @@ def certify_true_policy_value_interval(
                                       b_lo, b_hi, 0.5 * b_lo + 0.5 * b_hi, start)
     interval = _dn1(phi_goal + lo), _up1(phi_goal + hi)
     if _needs_precision(interval, endpoints):
-        hp_lo, hp_hi = _mp_true_value_interval(rows, states, gm, q, env.lam, phi_goal, start, False, reference)
-        interval = max(interval[0], hp_lo), min(interval[1], hp_hi)
+        refined = _mp_true_value_interval(rows, states, gm, q, env.lam, phi_goal, start, False, passive_rows)
+        interval = _intersect_true_value_interval(interval, refined, endpoints)
     return interval
 
 
@@ -1269,6 +1332,9 @@ def certify_true_optimal_value_interval(
     gm, P, q = _true_value_inputs(env, goal_mask, phi_goal, s0)
     if gm[s0]:
         return float(phi_goal), float(phi_goal)
+    begin, end = P.indptr[s0:s0 + 2]
+    if end > begin and np.all(gm[P.indices[begin:end]]):
+        return _exact_step_interval(q[s0], phi_goal)
     reachable = backward_reachable_mask(P, gm)
     if not reachable[s0]:
         return np.inf, np.inf
@@ -1281,17 +1347,20 @@ def certify_true_optimal_value_interval(
     gam_lo = _exp_nonpositive_enclosure(np.nextafter(exp_arg, -np.inf))[0]
     gam_hi = _exp_nonpositive_enclosure(np.minimum(0.0, np.nextafter(exp_arg, np.inf)))[1]
     row_ids = np.repeat(np.arange(len(states)), np.diff(rows.indptr))
-    m_lo = np.nextafter(gam_lo[row_ids] * rows.data, 0.0)
-    m_hi = np.nextafter(gam_hi[row_ids] * rows.data, np.inf)
+    mass, mass_lo, mass_hi = _positive_row_mass_bounds(rows)
+    if np.any(mass_lo <= 0.0) or np.any(~np.isfinite(mass_hi)):
+        refined = _mp_true_value_interval(rows, states, gm, q, env.lam, phi_goal, start, True)
+        return _intersect_true_value_interval((-np.inf, np.inf), refined, endpoints)
+    prob_lo = np.nextafter(rows.data / mass_hi[row_ids], 0.0)
+    prob_hi = np.minimum(1.0, np.nextafter(rows.data / mass_lo[row_ids], np.inf))
+    m_lo = np.nextafter(gam_lo[row_ids] * prob_lo, 0.0)
+    m_hi = np.nextafter(gam_hi[row_ids] * prob_hi, np.inf)
     b_lo, b_hi = _nonnegative_csr_action_bounds(rows, m_lo, m_hi, gm.astype(float))
-    # For exact stochastic rows this is at most exp(-q_min / lam).
-    # Enclose the actual stored row mass as well as the exponential.
-    _, discounted_mass_hi = _nonnegative_csr_action_bounds(rows, m_lo, m_hi, np.ones(len(gm)))
-    contraction_hi = float(np.max(discounted_mass_hi))
+    contraction_hi = float(np.max(gam_hi))
     def transient(values):
         return sp.csr_matrix((values, rows.indices, rows.indptr), shape=rows.shape)[:, states].tocsr()
 
-    matrix = transient(np.exp(exp_arg[row_ids]) * rows.data)
+    matrix = transient(np.exp(exp_arg[row_ids]) * (rows.data / mass[row_ids]))
     z_lo, z_hi = _linear_value_enclosure(matrix, transient(m_lo).data, transient(m_hi).data,
                                           b_lo, b_hi, 0.5 * b_lo + 0.5 * b_hi, start, contraction_hi=contraction_hi)
     interval = -np.inf, np.inf
@@ -1300,8 +1369,8 @@ def certify_true_optimal_value_interval(
         log_hi = float(_log_enclosure(z_hi)[1])
         interval = _dn1(phi_goal + _dn1(-env.lam * log_hi)), _up1(phi_goal + _up1(-env.lam * log_lo))
     if _needs_precision(interval, endpoints):
-        hp_lo, hp_hi = _mp_true_value_interval(rows, states, gm, q, env.lam, phi_goal, start, True)
-        interval = max(interval[0], hp_lo), min(interval[1], hp_hi)
+        refined = _mp_true_value_interval(rows, states, gm, q, env.lam, phi_goal, start, True)
+        interval = _intersect_true_value_interval(interval, refined, endpoints)
     return interval
 
 

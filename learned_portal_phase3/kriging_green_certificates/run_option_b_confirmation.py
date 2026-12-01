@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import fcntl
 from functools import partial
 import gzip
@@ -13,6 +14,7 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -20,7 +22,9 @@ import sys
 import tempfile
 import time
 
+import mpmath
 import numpy as np
+import scipy
 
 from green_response.core import enforce_single_thread_env
 from learned_portal_phase3 import compute_phase3_manifest
@@ -49,13 +53,18 @@ from .multistep_certificates_and_spql import (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
-DEV_DIR = ROOT / "retained_evidence/green_kriging_option_b_dev_round2"
-DEV_REFERENCE = {
-    "summary.json": "ff631745f388dd3809fce252eee6986319554baa9463f6ca1ccabb6467ebcb70",
-    "REPORT_OPTION_B_DEV.md": "70bc2a88f118f7646bcd5df7eb54dbb36c11bf0fc1bf71962b3bccd490097e5c",
-}
+DEV_ROUND_ID = "green_kriging_option_b_dev_round3"
+DEV_ROUND_DIR = ROOT / "retained_evidence" / DEV_ROUND_ID
 SEED_DOMAIN = "ACFQP/E2/option-b-kriging-green/fresh-confirmation/v1/"
-SEED_MASK = 2**31 - 1000
+SEED_MODULUS = 2**31 - 1000
+SEED_LIMIT = (2**64 // SEED_MODULUS) * SEED_MODULUS
+SEED_RULE = (
+    'int.from_bytes(digest[:8], "big") % SEED_MODULUS, with SEED_MODULUS = 2**31 - 1000. '
+    "Retry with :rN for draws in the incomplete final residue block, forbidden seeds, or collisions."
+)
+GATE_RECEIPT = "confirmation_gate_receipt.json"
+GATE_DIGEST = "confirmation_gate_receipt_sha256"
+GIT_FIELDS = ("git_head_sha", "git_tree_sha", "git_clean")
 STREAM_FIELDS = {"map": "map_seed", "acq": "acquisition_seed", "task": "task_seed"}
 
 TABULAR = "regime_0_tabular"
@@ -193,9 +202,16 @@ def _forbidden_streams():
     )
 
 
-def _derive_map_specs(entropy_hex=""):
-    _require(isinstance(entropy_hex, str) and re.fullmatch(r"(?:[0-9a-fA-F]{2})*", entropy_hex),
+def _canonical_entropy(entropy_hex):
+    _require(isinstance(entropy_hex, str), "Entropy must be a hex-encoded byte string")
+    norm = entropy_hex.strip().lower()
+    _require(re.fullmatch(r"(?:[0-9a-f]{2})*", norm),
              "Entropy must be a hex-encoded byte string")
+    return norm
+
+
+def _derive_map_specs(entropy_hex=""):
+    entropy_hex = _canonical_entropy(entropy_hex)
     domain = SEED_DOMAIN + (f"{entropy_hex}/" if entropy_hex else "")
     forbidden = _forbidden_streams()
     occupied = forbidden.copy()
@@ -208,8 +224,9 @@ def _derive_map_specs(entropy_hex=""):
             while True:
                 suffix = f":r{counter}" if counter else ""
                 digest = hashlib.sha256((name + suffix).encode("ascii")).digest()
-                seed = int.from_bytes(digest[:4], "big") & SEED_MASK
-                if seed not in occupied:
+                draw = int.from_bytes(digest[:8], "big")
+                seed = draw % SEED_MODULUS
+                if draw < SEED_LIMIT and seed not in occupied:
                     occupied.add(seed)
                     spec[field] = seed
                     break
@@ -220,34 +237,41 @@ def _derive_map_specs(entropy_hex=""):
     return roster
 
 
-def _configuration(entropy_hex=""):
-    roster = _derive_map_specs(entropy_hex)
-    dev_reference = {name: _sha(DEV_DIR / name) for name in DEV_REFERENCE}
-    _require(dev_reference == DEV_REFERENCE, "Retained Round 2 development reference changed")
-    dev = _load(DEV_DIR / "summary.json")
+def _source_paths():
     package = Path(__file__).resolve().parent
     option_a = package.parent / "row_confidence_study"
-    source_files = sorted(package.glob("*.py")) + [
+    return sorted(package.glob("*.py")) + [
         option_a / name for name in ("row_kl_certificates.py", "row_robust_planner.py",
                                      "run_fixed_data_row_confidence_study.py")
     ]
-    sources = {path.relative_to(ROOT).as_posix(): _sha(path) for path in source_files}
-    # Confirmation binds the repaired sources. The retained dev summary binds
-    # the versions that generated the development evidence.
-    repaired = {"kriging_cost_certificate.py", "kriging_transition_certificate.py",
-                "multistep_certificates_and_spql.py"}
-    for name, digest in dev["option_b_source_sha256"].items():
-        path = Path(name)
-        if path.suffix == ".py" and path.parent == package.relative_to(ROOT) and path.name not in repaired:
-            _require(sources.get(name) == digest, f"Round 2 certificate source changed: {name}")
+
+
+def _configuration(entropy_hex="", *, dev_dir=None):
+    entropy_hex = _canonical_entropy(entropy_hex)
+    roster = _derive_map_specs(entropy_hex)
+    dev_dir = DEV_ROUND_DIR if dev_dir is None else Path(dev_dir)
+    try:
+        summary_raw = (dev_dir / "summary.json").read_bytes()
+        dev_reference = {"summary.json": _bytes_sha(summary_raw),
+                         "REPORT_OPTION_B_DEV.md": _sha(dev_dir / "REPORT_OPTION_B_DEV.md")}
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Round 3 development summary and report are required in {dev_dir}") from exc
+    dev = _read_json_bytes(summary_raw)
+    _require(dev["benchmark_id"] == DEV_ROUND_ID, "Development reference is not Round 3")
+    package = Path(__file__).resolve().parent
+    sources = {path.relative_to(ROOT).as_posix(): _sha(path) for path in _source_paths()}
+    dev_extras = (package / "README.md", ROOT / "tests/test_kriging_green_certificates.py")
+    _require(dev["option_b_source_sha256"] == {
+        **sources, **{path.relative_to(ROOT).as_posix(): _sha(path) for path in dev_extras},
+    }, "Round 3 certificate source changed since development")
     frozen_inputs = {
         **verify_all_baselines_untouched(),
         "phase3_package_py_sha256": compute_phase3_manifest()["phase3_package_py_sha256"],
     }
-    _require(frozen_inputs == dev["frozen_manifest"], "Frozen inputs differ from Round 2 development")
+    _require(frozen_inputs == dev["frozen_manifest"], "Frozen inputs differ from Round 3 development")
     return {
         "study": "Option B Kriging-Green Cross-State Structural Certificates — Fresh Independent 8-Map E2 Confirmation",
-        "seed_domain": SEED_DOMAIN, "entropy_hex": entropy_hex, "map_specs": roster,
+        "seed_domain": SEED_DOMAIN, "seed_rule": SEED_RULE, "entropy_hex": entropy_hex, "map_specs": roster,
         "fixed_environment_and_sample": FIXED.copy(),
         "methods": list(METHODS),
         "method_declarations": {
@@ -277,23 +301,41 @@ def _configuration(entropy_hex=""):
             "deterministic certificate violation, ground-truth leakage, hash mismatch, non-finite "
             "deployment, undecided interval check or missing task blocks PASS."
         ),
-        "dev_round2_reference": dev_reference,
+        "dev_round3_reference": dev_reference,
         "source_sha256": sources, "frozen_inputs": frozen_inputs,
+        "runtime_versions": {"python": platform.python_version(), "numpy": np.__version__,
+                             "scipy": scipy.__version__, "mpmath": mpmath.__version__},
     }
+
+
+def _is_hex_digest(value, length):
+    return isinstance(value, str) and re.fullmatch(rf"[0-9a-f]{{{length}}}", value) is not None
+
+
+def _git_identity():
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=ROOT, text=True)
+
+    return {"git_head_sha": git("rev-parse", "HEAD").strip(),
+            "git_tree_sha": git("rev-parse", "HEAD^{tree}").strip(),
+            "git_clean": git("status", "--porcelain", "--untracked-files=all") == ""}
 
 
 def _load_protocol(output, configuration):
     path = output / "protocol.json"
     raw = path.read_bytes()
     protocol = _read_json_bytes(raw)
-    canonical = _json_bytes(configuration(protocol["entropy_hex"]))
+    git = {field: protocol[field] for field in GIT_FIELDS}
+    _require(all(_is_hex_digest(git[key], 40) for key in GIT_FIELDS[:2])
+             and type(git["git_clean"]) is bool, "Invalid frozen Git provenance")
+    canonical = _json_bytes({**configuration(protocol["entropy_hex"]), **git})
     _require(raw == canonical,
              "Frozen protocol does not match current configuration and canonical bytes")
     return protocol, _bytes_sha(raw)
 
 
 def freeze(output, entropy_hex=""):
-    protocol = _configuration(entropy_hex)
+    protocol = {**_configuration(entropy_hex), **_git_identity()}
     output.mkdir(parents=True, exist_ok=False)
     _write(output / "protocol.json", protocol)
     return _sha(output / "protocol.json")
@@ -403,7 +445,7 @@ def _policy_ref(policies, pi, expected=None):
 
 def _b_record(result, lower, policies):
     selected = result["info_map"] if result["selected_candidate"] == "map" else result["info_row"]
-    fields = (*LOWERS, *UPPERS, *TIMINGS, "selected_candidate", "row_cand_available", "map_available",
+    fields = (*LOWERS, *UPPERS, *TIMINGS, "width", "selected_candidate", "row_cand_available", "map_available",
               "cache_key_sha256", "effective_improvement_rounds", "effective_polish_rounds",
               "improvement_proposals_evaluated", "solver_status")
     record = _seal_value({
@@ -607,17 +649,23 @@ def _parallel_maps(fn, roster, max_workers):
         return list(pool.map(fn, roster))
 
 
-def _execute(output, max_workers, *, configuration=_configuration):
+_CONFIRMATION_CONFIGURATION = _configuration
+
+
+def _execute(output, max_workers, *, controller=None, configuration=_CONFIRMATION_CONFIGURATION):
     _require(max_workers >= 1, "max-workers must be positive")
     with _directory_lock(output):
         if (output / "summary_verified.json").exists():
             raise FileExistsError("A verification summary already exists")
         protocol, protocol_sha256 = _load_protocol(output, configuration)
+        gate_binding = {}
+        if configuration is _CONFIRMATION_CONFIGURATION or controller is not None:
+            gate_binding[GATE_DIGEST] = _check_confirmation_gate(controller, protocol, output)
         roster = protocol["map_specs"]
         manifest_path = output / "sealed_manifest.json"
         if manifest_path.exists():
             manifest = _load(manifest_path)
-            _require(manifest == {"protocol_sha256": protocol_sha256,
+            _require(manifest == {"protocol_sha256": protocol_sha256, **gate_binding,
                                   "files": _map_file_hashes(output, roster, protocol_sha256)},
                      "Existing sealed manifest mismatch")
             return manifest
@@ -633,26 +681,58 @@ def _execute(output, max_workers, *, configuration=_configuration):
         files = _map_file_hashes(output, roster, protocol_sha256)
         _require(all(files[name] == value for name, value in existing_files.items()),
                  "Existing map artifacts changed during resume")
-        manifest = {"protocol_sha256": protocol_sha256, "files": files}
+        if gate_binding:
+            _require(_sha(output / GATE_RECEIPT) == gate_binding[GATE_DIGEST],
+                     "Confirmation gate receipt changed during execution")
+        manifest = {"protocol_sha256": protocol_sha256, "files": files, **gate_binding}
         _write(manifest_path, manifest)
         return manifest
 
 
-def _check_confirmation_gate(controller):
+def _validate_gate_receipt(receipt, protocol):
+    result = receipt["controller_result"]
+    _require(result.get("allowed") is True and result.get("experiment_tier") == "confirmation"
+             and result.get("has_head_tier1_audit") is True and result.get("has_head_tier2_audit") is True,
+             "Confirmation gate must record both post-build audits on the frozen revision")
+    _require(_is_hex_digest(protocol["git_head_sha"], 40)
+             and receipt["actual_head_sha"] == protocol["git_head_sha"] == result.get("head_sha"),
+             "Confirmation gate HEAD SHA mismatch")
+    _require(_is_hex_digest(protocol["git_tree_sha"], 40)
+             and receipt["actual_tree_sha"] == protocol["git_tree_sha"], "Confirmation gate tree SHA mismatch")
+    _require(receipt["git_clean"] is True, "Confirmation execution requires a clean worktree")
+    _require(Path(receipt["controller_path"]).is_absolute() and _is_hex_digest(receipt["controller_sha256"], 64)
+             and datetime.fromisoformat(receipt["checked_at_utc"]).utcoffset() == timezone.utc.utcoffset(None),
+             "Invalid confirmation gate receipt provenance")
+
+
+def _check_confirmation_gate(controller, protocol, output_dir):
     controller = controller or shutil.which("loop_controller.py")
     _require(controller, "Provide the research relay loop_controller.py with --loop-controller")
+    controller = Path(controller).resolve()
+    controller_sha = _sha(controller)
     gate = subprocess.run(
-        [sys.executable, "-B", str(Path(controller).resolve()), "check-pre-experiment",
+        [sys.executable, "-B", str(controller), "check-pre-experiment",
          str(ROOT), "--experiment-tier", "confirmation"],
         check=False, capture_output=True, text=True,
     )
     if gate.returncode:
         raise ValueError(f"Confirmation gate denied execution: {gate.stdout or gate.stderr}")
-    result = json.loads(gate.stdout)
-    dual = (result.get("has_head_tier1_audit") is True and result.get("has_head_tier2_audit") is True)
-    _require(result.get("allowed") is True and result.get("experiment_tier") == "confirmation"
-             and result.get("head_sha") and dual,
-             "Confirmation gate must record both post-build audits on the frozen revision")
+    actual = _git_identity()
+    receipt = {
+        "controller_result": _read_json(StringIO(gate.stdout)), "controller_path": str(controller),
+        "controller_sha256": controller_sha, "actual_head_sha": actual["git_head_sha"],
+        "actual_tree_sha": actual["git_tree_sha"], "git_clean": actual["git_clean"],
+        "checked_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    _validate_gate_receipt(receipt, protocol)
+    _require(_sha(controller) == controller_sha, "Confirmation controller changed during the gate check")
+    path = output_dir / GATE_RECEIPT
+    if path.exists():
+        raw = path.read_bytes()
+        _validate_gate_receipt(_read_json_bytes(raw), protocol)
+        return _bytes_sha(raw)
+    _write(path, receipt)
+    return _sha(path)
 
 
 def main():
@@ -670,8 +750,7 @@ def main():
         if args.action == "freeze":
             print(freeze(args.output, args.entropy_hex))
         else:
-            _check_confirmation_gate(args.loop_controller)
-            print(json.dumps(_execute(args.output, args.max_workers), sort_keys=True))
+            print(json.dumps(_execute(args.output, args.max_workers, controller=args.loop_controller), sort_keys=True))
     except (OSError, ValueError, RuntimeError, KeyError) as exc:
         parser.exit(1, f"{exc}\n")
 

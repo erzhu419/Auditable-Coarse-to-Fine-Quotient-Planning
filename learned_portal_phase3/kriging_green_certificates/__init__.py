@@ -12,6 +12,8 @@ from .basis_and_priors import (
     GraphGreenBasis,
     SpatialKrigingBasis,
     TransitionEdgeFeatureTable,
+    _build_exact_categorical_table,
+    _sample_exact_categorical_index,
     build_graph_green_basis,
     build_local_radius_support_csr,
     build_spatial_kriging_basis,
@@ -22,6 +24,7 @@ from .basis_and_priors import (
     compute_median_observed_step,
     compute_support_reference_step,
     farthest_point_landmarks,
+    sample_exact_unbiased_bounded_cost,
     select_public_entry_states,
 )
 from .kriging_cost_certificate import (
@@ -36,6 +39,7 @@ from .kriging_transition_certificate import (
     compute_bohning_global_hessian_bound,
     compute_row_bohning_matrix,
     solve_whitened_with_residual_bound,
+    verify_finite_feature_transition_contract,
 )
 from .multistep_certificates_and_spql import (
     KrigingGreenSPQLPlanner,
@@ -54,6 +58,8 @@ __all__ = [
     "GraphGreenBasis",
     "SpatialKrigingBasis",
     "TransitionEdgeFeatureTable",
+    "_build_exact_categorical_table",
+    "_sample_exact_categorical_index",
     "build_graph_green_basis",
     "build_local_radius_support_csr",
     "build_spatial_kriging_basis",
@@ -64,10 +70,12 @@ __all__ = [
     "compute_median_observed_step",
     "compute_support_reference_step",
     "farthest_point_landmarks",
+    "sample_exact_unbiased_bounded_cost",
     "select_public_entry_states",
     "KrigingCostCertificate",
     "compute_kriging_cost_bounds",
     "verify_finite_feature_cost_contract",
+    "verify_finite_feature_transition_contract",
     "KrigingTransitionCertificate",
     "build_kriging_transition_certificate",
     "certify_lower_triangular_min_sv",

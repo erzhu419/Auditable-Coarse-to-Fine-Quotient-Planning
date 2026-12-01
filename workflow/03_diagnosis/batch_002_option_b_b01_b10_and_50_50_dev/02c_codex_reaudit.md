@@ -1,0 +1,22 @@
+**TIER1_VERDICT: PASS_CLEAN**
+
+Audited all six changed Python files in `0975c58..d634524`. Found **0 P0 and 0 P1 defects** within scope. The audit ran read-only and used only development and synthetic seeds.
+
+| Check | Verification result |
+|---|---|
+| B-02 · Extreme transition arithmetic | All four combinations of prior scales `1e100` and `1e154` with logits `-800` and `-1e4` used the tabular fallback under `-W error`. The finite probability boxes enclosed the reference transitions. [Transition certificate](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/learned_portal_phase3/kriging_green_certificates/kriging_transition_certificate.py:1069>) |
+| B-03 · Zero desirability | Both support modes completed under `-W error` and returned `L=0.20081752898923577 ≤ V*=0.6`. [Masked update](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/learned_portal_phase3/kriging_green_certificates/multistep_certificates_and_spql.py:1830>) |
+| B-04 · GoF scaling | Both `1e-295` and `1e-305` triggered fallback with the same diagnostic ratio, `13.861725983736612`. [GoF comparison](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/learned_portal_phase3/kriging_green_certificates/kriging_cost_certificate.py:642>) |
+| B-09 P1a · Lower-bound cache | Both planners rejected forged query digests and changes to the issued bounds, status, or timing. Both accepted an intact copy. [Cache validation](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/learned_portal_phase3/kriging_green_certificates/multistep_certificates_and_spql.py:2703>) |
+| B-09 P1b · Oracle and verifier | The 65-transient-state chain enclosed the independently computed value within **1 binary64 ULP**. An admissible unresolved interval produced `UNDECIDED`, zero integrity errors, and confirmation `FAIL`. [Exit mass](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/learned_portal_phase3/kriging_green_certificates/multistep_certificates_and_spql.py:1125>) · [Verifier](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/learned_portal_phase3/kriging_green_certificates/verify_option_b_confirmation.py:315>) |
+| B-10 · Shared proposal budget | Budgets `1` and `2` evaluated one and two proposals in both 2D and 3D Track 2A. The verifier rejected an excessive count and a mismatched effective budget. [Solver](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/learned_portal_phase3/kriging_green_certificates/multistep_certificates_and_spql.py:2281>) · [Verifier](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/learned_portal_phase3/kriging_green_certificates/verify_option_b_confirmation.py:183>) |
+| P2 · JSON snapshots | The protocol, receipt, and sealed manifest each used the same bytes for hashing and parsing. The synthetic replacement test passed. [Regression test](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/tests/test_kriging_green_certificates.py:1740>) |
+| Confirmation config | `_configuration()` passed. All **11** source SHA-256 values matched the corresponding `d634524` Git blobs, and all **9** frozen input digests matched. |
+| Certificate tests and frozen paths | **46 passed under `-W error`**. The sandbox blocked the standard invocation’s temporary files, so the successful run used an existing Matplotlib cache and in-memory file I/O for two tests. The frozen-path diff was empty, and the SISC check verified **2,304 events, 900 distinct tasks, and 792 policy checks**. |
+
+**E2 dev parity.** Seed `5000`, Task `0` reproduced the acquisition log and task fingerprints, and both Coarse-SPQL arms matched all four retained fields exactly. `W` below is the retained, outward-rounded `width` field. [Retained summary](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/retained_evidence/green_kriging_option_b_dev_round2/summary.json>)
+
+| Coarse-SPQL arm | `L` | `U` | `W` | `policy_sha256` |
+|---|---:|---:|---:|---|
+| Track 2A | 2.912216766652142 | 28.822838052831628 | 25.910621286179488 | `65037b03a1d26850d751fd80b745fe6035435931949d4e8544304c56dccd207e` |
+| Known-support tabular | 0.7222618842727533 | 128.95015803202574 | 128.22789614775303 | `4fd85e59c799b25f10da7f36356af59a4194e2ec3da1670028a4d6a907bc7864` |

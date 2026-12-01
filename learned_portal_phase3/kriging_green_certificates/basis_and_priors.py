@@ -32,6 +32,7 @@ for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB
     os.environ[_k] = "1"
 
 from dataclasses import dataclass, field
+from itertools import accumulate
 from fractions import Fraction
 import math
 import time
@@ -52,7 +53,6 @@ from learned_portal_phase3.spql_core import (
     _up2,
     build_pac_mmatrix_pair,
     discover_spectral_portals_from_trajectories,
-    sample_unbiased_bounded_cost,
 )
 
 
@@ -266,6 +266,122 @@ def combine_chronological_datasets(
     )
 
 
+_DYADIC_BITS = 53
+_DYADIC_SCALE = 1 << _DYADIC_BITS
+
+
+def _dyadic_cumulative_weights(weights):
+    ratios = [float(weight).as_integer_ratio() for weight in weights]
+    scale = max(den.bit_length() - 1 for _, den in ratios)
+    return tuple(accumulate(num << (scale - (den.bit_length() - 1)) for num, den in ratios))
+
+
+def _ratio_float_bounds(num, den):
+    nearest = num / den
+    near_num, near_den = nearest.as_integer_ratio()
+    comparison = near_num * den - num * near_den
+    lo = math.nextafter(nearest, -math.inf) if comparison > 0 else nearest
+    hi = math.nextafter(nearest, math.inf) if comparison < 0 else nearest
+    return lo, hi
+
+
+@dataclass(frozen=True)
+class _ExactCategoricalRow:
+    columns: np.ndarray
+    cumulative: Tuple[int, ...]
+    total: int
+    cdf_lo: np.ndarray
+    cdf_hi: np.ndarray
+
+
+def _build_exact_categorical_table(P_csr):
+    """Build exact row weights from the positive binary64 entries of a CSR kernel."""
+    if not P_csr.has_canonical_format:
+        P_csr = P_csr.sorted_indices()
+    if (not P_csr.has_canonical_format or np.any(~np.isfinite(P_csr.data))
+            or np.any(P_csr.data < 0.0)):
+        raise ValueError("Passive weights must be finite, nonnegative, and unique within rows.")
+    table = []
+    for a, b in zip(P_csr.indptr[:-1], P_csr.indptr[1:]):
+        weights = P_csr.data[a:b]
+        positive = weights > 0.0
+        if not np.any(positive):
+            raise ValueError("Every passive row must have positive mass.")
+        cumulative = _dyadic_cumulative_weights(weights[positive])
+        total = cumulative[-1]
+        lo, hi = zip(*(_ratio_float_bounds(c, total) for c in cumulative))
+        table.append(_ExactCategoricalRow(
+            P_csr.indices[a:b][positive], cumulative, total, np.array(lo), np.array(hi),
+        ))
+    return table
+
+
+def _refine_dyadic_index(cumulative, total, lo_int, rng):
+    shift = _DYADIC_BITS
+    while True:
+        lower, upper = lo_int * total, (lo_int + 1) * total
+        # Binary search for the first cumulative boundary strictly above lower.
+        left, right = 0, len(cumulative) - 1
+        while left < right:
+            mid = (left + right) // 2
+            if lower < cumulative[mid] << shift:
+                right = mid
+            else:
+                left = mid + 1
+        if upper <= cumulative[left] << shift:
+            return left
+        lo_int = (lo_int << _DYADIC_BITS) | int(rng.integers(0, _DYADIC_SCALE))
+        shift += _DYADIC_BITS
+
+
+def _sample_exact_categorical_index(row_spec, rng):
+    """Sample a bin by extending the uniform dyadic cell only at a boundary."""
+    u = float(rng.random())
+    k0 = int(u * _DYADIC_SCALE)
+    idx = int(row_spec.cdf_lo.searchsorted(u, side="right"))
+    if ((idx == 0 or u >= row_spec.cdf_hi[idx - 1])
+            and (idx == len(row_spec.cumulative) - 1
+                 or (k0 + 1) / _DYADIC_SCALE <= row_spec.cdf_lo[idx])):
+        return idx
+    return _refine_dyadic_index(row_spec.cumulative, row_spec.total, k0, rng)
+
+
+def _exact_cost_mixture(q_val, q_min, q_max, noise_std):
+    q_min, q_max = float(q_min), float(q_max)
+    qv = float(np.clip(q_val, q_min, q_max))
+    if noise_std <= 0.0 or q_max <= q_min or qv == q_min or qv == q_max:
+        return qv, qv, 0, 1
+    eta = min(1.0, 2.0 * float(noise_std) / (q_max - q_min))
+    v_lo = float(np.clip((1.0 - eta) * qv + eta * q_min, q_min, qv))
+    v_hi = float(np.clip((1.0 - eta) * qv + eta * q_max, qv, q_max))
+    if not q_min <= v_lo < qv < v_hi <= q_max:
+        v_lo, v_hi = q_min, q_max
+    p = (Fraction(qv) - Fraction(v_lo)) / (Fraction(v_hi) - Fraction(v_lo))
+    return v_lo, v_hi, p.numerator, p.denominator
+
+
+def _sample_cost_mixture(mixture, rng):
+    lo, hi, num, den = mixture
+    if num == 0:
+        return lo
+    k0 = int(float(rng.random()) * _DYADIC_SCALE)
+    lower, upper, threshold = k0 * den, (k0 + 1) * den, num << _DYADIC_BITS
+    if upper <= threshold:
+        return hi
+    if lower >= threshold:
+        return lo
+    return lo if _refine_dyadic_index((num, den), den, k0, rng) else hi
+
+
+def sample_exact_unbiased_bounded_cost(q_val, q_min, q_max, noise_std, rng):
+    """Return a bounded binary64 observation with exact mean equal to the clipped cost."""
+    return _sample_cost_mixture(_exact_cost_mixture(q_val, q_min, q_max, noise_std), rng)
+
+
+def _cost_mixtures(env):
+    return [_exact_cost_mixture(q, env.q_min, env.q_max, env.cost_noise_std) for q in env.q_true]
+
+
 def collect_chronological_split_passive(
     env: UnknownDiscreteKLEnv,
     total_steps: int,
@@ -275,7 +391,7 @@ def collect_chronological_split_passive(
     entry_states: Optional[np.ndarray] = None,
     ambient_reset_prob: float = 0.12,
 ) -> ChronologicalSplitDataset:
-    """Runs the exact passive trajectory generator of `collect_exploration_trajectories` for `total_steps`
+    """Runs Option B's exact passive trajectory generator for `total_steps`
     and partitions the single realized stream chronologically at `T_1 = int(round(prefix_frac * total_steps))`
     into `(warmup_dataset, inference_dataset, full_dataset)` with **ZERO** extra samples!
     """
@@ -303,10 +419,8 @@ def _collect_passive_splits(
 
     rng = np.random.default_rng(seed)
     N = env.n_states
-    P_csr = env.P_true
-    indptr, indices, data = P_csr.indptr, P_csr.indices, P_csr.data
-    row_cdfs = [np.cumsum(data[indptr[i] : indptr[i + 1]]) for i in range(N)]
-    row_cols = [indices[indptr[i] : indptr[i + 1]] for i in range(N)]
+    rows = _build_exact_categorical_table(env.P_true)
+    cost_mixtures = _cost_mixtures(env)
     entry_arr = np.asarray(entry_states, dtype=np.int64) if (entry_states is not None and len(entry_states) > 0) else None
 
     visits = np.zeros((len(cuts), 2, N), dtype=np.int64)
@@ -326,11 +440,9 @@ def _collect_passive_splits(
         if step % episode_len == 0:
             s = _sample_episode_start()
 
-        q_obs = sample_unbiased_bounded_cost(env.q_true[s], env.q_min, env.q_max, env.cost_noise_std, rng)
-        cols_s = row_cols[s]
-        u = float(rng.random())
-        idx_k = min(int(np.searchsorted(row_cdfs[s], u, side="right")), len(cols_s) - 1)
-        s_nxt = int(cols_s[idx_k])
+        q_obs = _sample_cost_mixture(cost_mixtures[s], rng)
+        row = rows[s]
+        s_nxt = int(row.columns[_sample_exact_categorical_index(row, rng)])
 
         vf[s] += 1
         cf[s] += q_obs
@@ -367,7 +479,7 @@ def collect_chronological_split_active(
     ambient_reset_prob: float = 0.12,
     warmup_frac: float = 0.34,
 ) -> ChronologicalSplitDataset:
-    """Runs the exact two-phase portal-directed active acquisition of `collect_portal_directed_active_trajectories`
+    """Runs two-phase portal-directed active acquisition with Option B's exact sensors
     for `total_steps`, returning the chronological Phase-1 passive warmup (`warmup_dataset`), Phase-2 active
     inference suffix (`inference_dataset`), and bit-identical combined `full_dataset` with **ZERO** extra samples!
     """
@@ -379,7 +491,7 @@ def collect_chronological_split_active(
             episode_len=episode_len, seed=seed, entry_states=entry_states, ambient_reset_prob=ambient_reset_prob,
         )
 
-    # Phase 1: exact passive warmup (identical RNG stream to collect_portal_directed_active_trajectories!)
+    # Phase 1: passive warmup with the same kernel and sensor as the suffix.
     split_p1 = collect_chronological_split_passive(
         env, total_steps=warm_steps, prefix_frac=0.5, episode_len=episode_len,
         seed=seed, entry_states=entry_states, ambient_reset_prob=ambient_reset_prob,
@@ -389,10 +501,8 @@ def collect_chronological_split_active(
 
     rng = np.random.default_rng(seed + 7919)
     N = env.n_states
-    P_csr = env.P_true
-    indptr, indices, data = P_csr.indptr, P_csr.indices, P_csr.data
-    row_cdfs = [np.cumsum(data[indptr[i] : indptr[i + 1]]) for i in range(N)]
-    row_cols = [indices[indptr[i] : indptr[i + 1]] for i in range(N)]
+    rows = _build_exact_categorical_table(env.P_true)
+    cost_mixtures = _cost_mixtures(env)
     entry_arr = np.asarray(entry_states, dtype=np.int64) if (entry_states is not None and len(entry_states) > 0) else None
 
     vf = ds_warm.visit_counts.copy()
@@ -473,10 +583,9 @@ def collect_chronological_split_active(
                             reached_target = True
                         continue
 
-                q_obs = sample_unbiased_bounded_cost(env.q_true[s], env.q_min, env.q_max, env.cost_noise_std, rng)
-                cols_s = row_cols[s]
-                idx_k = min(int(np.searchsorted(row_cdfs[s], float(rng.random()), side="right")), len(cols_s) - 1)
-                s_nxt = int(cols_s[idx_k])
+                q_obs = _sample_cost_mixture(cost_mixtures[s], rng)
+                row = rows[s]
+                s_nxt = int(row.columns[_sample_exact_categorical_index(row, rng)])
 
                 vf[s] += 1
                 cf[s] += q_obs

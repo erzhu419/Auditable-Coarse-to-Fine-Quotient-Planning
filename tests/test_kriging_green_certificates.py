@@ -5,6 +5,7 @@ for Option B (`tests/test_kriging_green_certificates.py`).
 from __future__ import annotations
 
 from dataclasses import replace
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -22,6 +23,8 @@ from learned_portal_phase3 import compute_phase3_manifest
 from learned_portal_phase3.kriging_green_certificates import (
     ChronologicalSplitDataset,
     KrigingGreenSPQLPlanner,
+    _build_exact_categorical_table,
+    _sample_exact_categorical_index,
     build_graph_green_basis,
     build_kriging_transition_certificate,
     build_local_radius_support_csr,
@@ -37,10 +40,13 @@ from learned_portal_phase3.kriging_green_certificates import (
     compute_kriging_cost_bounds,
     compute_median_observed_step,
     compute_row_bohning_matrix,
+    compute_support_reference_step,
     evaluate_global_coupled_policy_upper_bound,
     evaluate_kriging_green_policy_upper_bound,
     serialize_policy_csr,
+    sample_exact_unbiased_bounded_cost,
     verify_finite_feature_cost_contract,
+    verify_finite_feature_transition_contract,
     select_public_entry_states,
     solve_multistep_optimistic_lower_bound,
     solve_whitened_with_residual_bound,
@@ -1563,9 +1569,26 @@ def test_b10_explicit_budget_is_shared_by_track2a_tables(monkeypatch, dim):
         assert radii_used == expected
 
 
-def test_b08_confirmation_seed_roster_disjointness_and_protocol_schema(monkeypatch):
-    from types import SimpleNamespace
+@pytest.fixture
+def round3_dev_reference(monkeypatch, tmp_path):
+    from learned_portal_phase3.kriging_green_certificates import (
+        run_option_b_confirmation as runner,
+        run_option_b_dev_benchmark as benchmark,
+    )
 
+    dev_dir = tmp_path / runner.DEV_ROUND_ID
+    dev_dir.mkdir()
+    runner._write(dev_dir / "summary.json", {
+        "benchmark_id": runner.DEV_ROUND_ID,
+        "option_b_source_sha256": benchmark._compute_option_b_source_manifest(),
+        "frozen_manifest": verify_all_baselines_untouched(),
+    })
+    (dev_dir / "REPORT_OPTION_B_DEV.md").write_text("# Test development reference\n")
+    monkeypatch.setattr(runner, "DEV_ROUND_DIR", dev_dir)
+    return dev_dir
+
+
+def test_b08_confirmation_seed_roster_disjointness_and_protocol_schema(monkeypatch, round3_dev_reference, tmp_path):
     from learned_portal_phase3.kriging_green_certificates import run_option_b_confirmation as runner
     from learned_portal_phase3.row_confidence_study.run_holdout_replanning import SEEDS
 
@@ -1580,14 +1603,14 @@ def test_b08_confirmation_seed_roster_disjointness_and_protocol_schema(monkeypat
     assert runner._forbidden_streams() == forbidden
     for specs in (roster, runner._derive_map_specs("a08F42")):
         streams = [spec[field] for spec in specs for field in runner.STREAM_FIELDS.values()]
-        assert all(type(seed) is int and 0 <= seed <= 2**31 - 1000 for seed in streams)
+        assert all(type(seed) is int and 0 <= seed < 2**31 - 1000 for seed in streams)
         assert len(set(streams)) == len(streams) == 24
         assert set(streams).isdisjoint(forbidden)
         assert set(streams).isdisjoint(range(9100, 9301))
     assert roster != runner._derive_map_specs("a08F42")
     assert runner._derive_map_specs("a08F42") == runner._derive_map_specs("a08F42")
     expected_first = hashlib.sha256(f"{runner.SEED_DOMAIN}map/0".encode("ascii")).digest()
-    assert roster[0]["map_seed"] == int.from_bytes(expected_first[:4], "big") & (2**31 - 1000)
+    assert roster[0]["map_seed"] == int.from_bytes(expected_first[:8], "big") % runner.SEED_MODULUS
     with pytest.raises(ValueError, match="hex-encoded"):
         runner._derive_map_specs("xyz")
 
@@ -1595,7 +1618,7 @@ def test_b08_confirmation_seed_roster_disjointness_and_protocol_schema(monkeypat
     monkeypatch.setattr(runner, "_forbidden_streams", lambda: prior_forbidden | {roster[0]["map_seed"]})
     recovered = runner._derive_map_specs()
     retry = hashlib.sha256(f"{runner.SEED_DOMAIN}map/0:r1".encode("ascii")).digest()
-    assert recovered[0]["map_seed"] == int.from_bytes(retry[:4], "big") & (2**31 - 1000)
+    assert recovered[0]["map_seed"] == int.from_bytes(retry[:8], "big") % runner.SEED_MODULUS
     assert recovered[1:] == roster[1:]
 
     assert protocol["fixed_environment_and_sample"] == {
@@ -1619,44 +1642,51 @@ def test_b08_confirmation_seed_roster_disjointness_and_protocol_schema(monkeypat
     }
     assert protocol["frozen_inputs"] == verify_all_baselines_untouched()
     assert protocol["frozen_inputs"]["phase3_package_py_sha256"] == compute_phase3_manifest()["phase3_package_py_sha256"]
-    assert protocol["dev_round2_reference"] == {
-        name: hashlib.sha256((runner.DEV_DIR / name).read_bytes()).hexdigest()
+    assert protocol["dev_round3_reference"] == {
+        name: hashlib.sha256((round3_dev_reference / name).read_bytes()).hexdigest()
         for name in ("summary.json", "REPORT_OPTION_B_DEV.md")
     }
-    original_sha = runner._sha
-    monkeypatch.setattr(runner, "verify_all_baselines_untouched",
-                        lambda: {**protocol["frozen_inputs"], "p3_v1": "0" * 64})
-    with pytest.raises(ValueError, match="Frozen inputs differ"):
-        runner._configuration()
-    monkeypatch.setattr(runner, "_sha", lambda path: "0" * 64
-                        if path.name == "run_option_b_dev_benchmark.py" else original_sha(path))
-    with pytest.raises(ValueError, match="certificate source changed"):
-        runner._configuration()
-    monkeypatch.setattr(runner, "_sha", lambda path: "0" * 64
-                        if path == runner.DEV_DIR / "summary.json" else original_sha(path))
-    with pytest.raises(ValueError, match="development reference changed"):
-        runner._configuration()
-
-    gate = {
-        "allowed": True, "experiment_tier": "confirmation", "head_sha": "abc1234",
-        "has_head_tier1_audit": True, "has_head_tier2_audit": False,
-        "last_dual_audited_sha": "abc1234",
-    }
-
-    def relay_gate(command, **kwargs):
-        assert command[-4:] == ["check-pre-experiment", str(ROOT), "--experiment-tier", "confirmation"]
-        return SimpleNamespace(returncode=0, stdout=json.dumps(gate))
-
-    monkeypatch.setattr(runner.subprocess, "run", relay_gate)
-    with pytest.raises(ValueError, match="both post-build audits"):
-        runner._check_confirmation_gate(Path("loop_controller.py"))
-    gate["has_head_tier2_audit"] = True
-    runner._check_confirmation_gate(Path("loop_controller.py"))
+    assert set(protocol["runtime_versions"]) == {"python", "numpy", "scipy", "mpmath"}
+    with monkeypatch.context() as bad:
+        bad.setattr(runner, "verify_all_baselines_untouched",
+                    lambda: {**protocol["frozen_inputs"], "p3_v1": "0" * 64})
+        with pytest.raises(ValueError, match="Frozen inputs differ"):
+            runner._configuration()
+    with monkeypatch.context() as bad:
+        original_sha = runner._sha
+        bad.setattr(runner, "_sha", lambda path: "0" * 64
+                    if path.name == "run_option_b_dev_benchmark.py" else original_sha(path))
+        with pytest.raises(ValueError, match="certificate source changed"):
+            runner._configuration()
+    output = tmp_path / "frozen"
+    runner.freeze(output)
+    (round3_dev_reference / "REPORT_OPTION_B_DEV.md").write_text("Changed development report")
+    with pytest.raises(ValueError, match="Frozen protocol does not match"):
+        runner._load_protocol(output, runner._configuration)
+    with monkeypatch.context() as missing:
+        missing.setattr(runner, "DEV_ROUND_DIR", tmp_path / "not-generated")
+        with pytest.raises(FileNotFoundError, match="Round 3 development summary and report are required"):
+            runner.freeze(tmp_path / "missing-development")
 
 
-def test_b08_b09_sealed_learner_and_independent_verifier_end_to_end_synthetic(monkeypatch, tmp_path):
+def _synthetic_confirmation_env(seed, gn):
+    assert seed in {71, 72} and gn == 12
+    n = 16
+    transitions = np.diag(np.ones(n - 1), 1) + np.diag(np.ones(n - 1), -1)
+    transitions += np.eye(n) * math.exp(-1.75)
+    transitions /= transitions.sum(axis=1, keepdims=True)
+    env = UnknownDiscreteKLEnv("synthetic", n, sp.csr_matrix(transitions), np.full(n, 0.1),
+                               0.1, 0.1, 1.0, 0.0)
+    env.coords = np.column_stack((np.arange(n) * 0.16, np.full(n, seed * 0.001)))
+    return env
+
+
+def test_b08_b09_sealed_learner_and_independent_verifier_end_to_end_synthetic(
+    monkeypatch, tmp_path, round3_dev_reference,
+):
     import gzip
     from io import BytesIO
+    from types import SimpleNamespace
     import weakref
 
     from learned_portal_phase3.kriging_green_certificates import (
@@ -1683,19 +1713,8 @@ def test_b08_b09_sealed_learner_and_independent_verifier_end_to_end_synthetic(mo
     learner_envs = []
     replayed_maps = []
 
-    def synthetic_env(seed, gn):
-        assert seed in {71, 72} and gn == 12
-        n = 16
-        transitions = np.diag(np.ones(n - 1), 1) + np.diag(np.ones(n - 1), -1)
-        transitions += np.eye(n) * math.exp(-1.75)
-        transitions /= transitions.sum(axis=1, keepdims=True)
-        env = UnknownDiscreteKLEnv("synthetic", n, sp.csr_matrix(transitions), np.full(n, 0.1),
-                                   0.1, 0.1, 1.0, 0.0)
-        env.coords = np.column_stack((np.arange(n) * 0.16, np.full(n, seed * 0.001)))
-        return env
-
     def learner_env(seed, gn):
-        env = synthetic_env(seed, gn)
+        env = _synthetic_confirmation_env(seed, gn)
         learner_envs.append(weakref.ref(env))
         return env
 
@@ -1703,7 +1722,7 @@ def test_b08_b09_sealed_learner_and_independent_verifier_end_to_end_synthetic(mo
         assert (tmp_path / "synthetic" / "sealed_manifest.json").exists()
         assert all(ref() is None for ref in learner_envs)
         replayed_maps.append(seed)
-        return synthetic_env(seed, gn)
+        return _synthetic_confirmation_env(seed, gn)
 
     plan = runner._plan_method
 
@@ -1721,6 +1740,16 @@ def test_b08_b09_sealed_learner_and_independent_verifier_end_to_end_synthetic(mo
     monkeypatch.setattr(runner, "build_curved_3d_cave_env", learner_env)
     monkeypatch.setattr(runner, "_plan_method", isolated_plan)
     monkeypatch.setattr(verifier, "build_curved_3d_cave_env", verifier_env)
+    git = {**runner._git_identity(), "git_clean": True}
+    controller = tmp_path / "synthetic-controller.py"
+    controller.write_text("# Synthetic controller\n")
+    gate_result = {
+        "allowed": True, "experiment_tier": "confirmation", "head_sha": git["git_head_sha"],
+        "has_head_tier1_audit": True, "has_head_tier2_audit": True,
+    }
+    monkeypatch.setattr(runner, "_git_identity", lambda: git)
+    monkeypatch.setattr(runner.subprocess, "run", lambda *args, **kwargs:
+                        SimpleNamespace(returncode=0, stdout=json.dumps(gate_result)))
     output = tmp_path / "synthetic"
     protocol_sha = runner.freeze(output)
     assert learner_envs == []
@@ -1730,11 +1759,12 @@ def test_b08_b09_sealed_learner_and_independent_verifier_end_to_end_synthetic(mo
     # Start from one completed map and verify that resume preserves its exact bytes.
     runner._seal_map(roster[0], output=output, fixed=fixed, protocol_sha256=protocol_sha)
     first = {name: (output / name).read_bytes() for name in runner._artifact_names(roster[0])}
-    manifest = runner._execute(output, 1, configuration=configuration)
+    manifest = runner._execute(output, 1, configuration=configuration, controller=controller)
     assert len(learner_envs) == 2 and replayed_maps == []
     assert len(manifest["files"]) == 4
     assert all((output / name).read_bytes() == data for name, data in first.items())
-    assert runner._execute(output, 1, configuration=configuration) == manifest
+    assert manifest[runner.GATE_DIGEST] == runner._sha(output / runner.GATE_RECEIPT)
+    assert runner._execute(output, 1, configuration=configuration, controller=controller) == manifest
     assert len(learner_envs) == 2
 
     # A second file-backed JSON read would see replacement bytes after hashing.
@@ -1764,10 +1794,14 @@ def test_b08_b09_sealed_learner_and_independent_verifier_end_to_end_synthetic(mo
     with monkeypatch.context() as race:
         race.setattr(json, "load", replaced_file_json)
         race.setattr(Path, "read_bytes", read_snapshot)
-        summary = verifier._verify(output, 1, configuration=configuration, min_wins=2)
+        summary = verifier._verify(
+            output, 1, configuration=configuration, min_wins=2, expected_protocol_sha256=protocol_sha,
+            expected_sealed_manifest_sha256=runner._sha(output / "sealed_manifest.json"),
+        )
     assert list(bytes_reads.values()) == [1] * len(protected)
     assert [item["acquisition_ms"] for item in summary["per_map"]] == acquisition_ms
     assert summary["sealed_manifest_sha256"] == runner._sha(output / "sealed_manifest.json")
+    assert summary[runner.GATE_DIGEST] == manifest[runner.GATE_DIGEST]
     assert replayed_maps == [71, 72]
     assert summary["integrity_errors"] == 0, summary["integrity_error_details"]
     assert summary["zero_slack_violations"] == summary["undecided_checks"] == 0
@@ -1775,6 +1809,8 @@ def test_b08_b09_sealed_learner_and_independent_verifier_end_to_end_synthetic(mo
     assert summary["primary_endpoint"]["n_maps_lt_0p50"] == 2
     assert summary["primary_endpoint"]["p_value"] == 0.25
     assert all(item["primary_ratio"] < 0.5 for item in summary["per_map"])
+    assert all(set(item["post_seal_finite_feature_transition_contract"]) == {runner.TRACK_2A, runner.TRACK_2B}
+               for item in summary["per_map"])
     assert set(summary["verified_map_sha256"]) == {f"map_{seed}_verified.json" for seed in (71, 72)}
     assert verifier._sign_test_p_value(7, 8) == 9 / 256
     assert verifier._sign_test_p_value(8, 8) == 1 / 256
@@ -1841,7 +1877,7 @@ def test_b08_b09_sealed_learner_and_independent_verifier_end_to_end_synthetic(mo
     for path, content in original.items():
         path.write_bytes(content)
     receipt = runner._load(receipt_path)
-    entry = receipt["methods"][runner.TRACK_2A][runner.COARSE][0]
+    entry = receipt["methods"][runner.TRACK_2B][runner.COARSE][0]
     winner = "map_cand" if entry["selected_candidate"] == "map" else "row_cand"
     # A hash-consistent forgery that preserves the choice still fails the oracle check.
     entry["U_tabular_row"] = entry["candidate_breakdown"][winner]["U_tabular_row"] = -1.0
@@ -1851,7 +1887,7 @@ def test_b08_b09_sealed_learner_and_independent_verifier_end_to_end_synthetic(mo
     assert result["confirmation"]["status"] == "FAIL"
     assert result["integrity_errors"] == result["undecided_checks"] == 0
     assert result["zero_slack_violations"] > 0
-    verified_entry = runner._load(output / "map_71_verified.json")["methods"][runner.TRACK_2A][runner.COARSE][0]
+    verified_entry = runner._load(output / "map_71_verified.json")["methods"][runner.TRACK_2B][runner.COARSE][0]
     assert verified_entry["policies"]["deployed"]["upper_checks"]["U_tabular_row"] == "VIOLATION"
     assert verifier._lower_check(2.0, (1.0, 2.0)) == "UNDECIDED"
     assert verifier._upper_check((1.0, 2.0), 1.0) == "UNDECIDED"
@@ -1872,3 +1908,273 @@ def test_b08_b09_sealed_learner_and_independent_verifier_end_to_end_synthetic(mo
     assert deployed["J_interval"] == [None, None]
     assert deployed["optimality"] == "UNDECIDED"
     assert set(deployed["upper_checks"].values()) == {"UNDECIDED"}
+
+
+def test_r2_01_oracle_exact_passive_normalization_and_e2_1step():
+    from learned_portal_phase3.kriging_green_certificates.verify_option_b_confirmation import (
+        _lower_check,
+        _upper_check,
+    )
+
+    q = 0.035
+    gm = np.array([False, True, True])
+    passive = sp.csr_matrix([[0.0, 0.9, 0.1], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    assert sum(Fraction(float(w)) for w in passive[0].data) == 1 + Fraction(1, 2**55)
+    env = UnknownDiscreteKLEnv("Nonunit passive mass", 3, passive, np.full(3, q), q, q, 1.0, 0.0)
+    upper = math.nextafter(q, -math.inf)
+    policy_iv = certify_true_policy_value_interval(env, passive[:1], gm, 0.0, 0, endpoints=(upper,))
+    optimal_iv = certify_true_optimal_value_interval(env, gm, 0.0, 0, endpoints=(q,))
+    for interval in (policy_iv, optimal_iv):
+        assert interval[0] <= q <= interval[1]
+        assert _upper_check(interval, upper) == "VIOLATION"
+        assert _lower_check(q, interval) == "PASS"
+
+    env = build_curved_3d_cave_env(seed=5000, gn=38)
+    gm = np.isin(np.arange(env.n_states), np.arange(1, 13))
+    policy = sp.csr_matrix(([1.0], ([0], [1])), shape=(env.n_states - 12, env.n_states))
+    upper = float.fromhex("0x1.3a3c659408edbp+0")
+    interval = certify_true_policy_value_interval(env, policy, gm, 0.0, 0, endpoints=(upper,))
+    with mpmath.workdps(150):
+        mpf = mpmath.mpf
+        mass = sum(mpf(float(w)) for w in env.P_true[0].data)
+        exact = mpf(float(env.q_true[0])) - mpmath.log(mpf(float(env.P_true[0, 1])) / mass)
+        assert abs(exact - mpf("1.2274840818799280203587014182499217")) < mpf("1e-33")
+        assert mpf(upper) < mpf(interval[0]) <= exact <= mpf(interval[1])
+    assert _upper_check(interval, upper) == "VIOLATION"
+
+
+class _DyadicRNG:
+    def __init__(self, u, *bits):
+        self.u = u
+        self.bits = list(bits)
+
+    def random(self):
+        return self.u
+
+    def integers(self, low, high):
+        assert (low, high) == (0, 1 << 53)
+        return self.bits.pop(0)
+
+
+def test_r2_01_exact_dyadic_categorical_sampler_preserves_2_minus_54_support():
+    matrix = sp.csr_matrix([[0.5, 2.0**-54, 0.5 - 2.0**-54]])
+    row, = _build_exact_categorical_table(matrix)
+    assert Fraction(row.cumulative[1] - row.cumulative[0], row.total) == Fraction(1, 2**54)
+    assert tuple(row.columns) == (0, 1, 2)
+    assert row.cdf_lo[1] == 0.5 and row.cdf_hi[1] == math.nextafter(0.5, math.inf)
+    assert row.cdf_lo[-1] == row.cdf_hi[-1] == 1.0
+    assert _sample_exact_categorical_index(row, _DyadicRNG(0.5, 0)) == 1
+    assert _sample_exact_categorical_index(row, _DyadicRNG(0.5, (1 << 52) - 1)) == 1
+    assert _sample_exact_categorical_index(row, _DyadicRNG(0.5, 1 << 52)) == 2
+    assert _sample_exact_categorical_index(row, _DyadicRNG(math.nextafter(0.5, math.inf))) == 2
+
+
+def test_r2_05_exact_dyadic_bounded_cost_sensor_unbiased_at_2_minus_60():
+    q = 2.0**-60
+    cut = 1 << 46
+    high = sample_exact_unbiased_bounded_cost(q, 0.0, 1.0, 0.5, _DyadicRNG(0.0, cut - 1))
+    low = sample_exact_unbiased_bounded_cost(q, 0.0, 1.0, 0.5, _DyadicRNG(0.0, cut))
+    assert (low, high) == (0.0, 1.0)
+    assert sample_exact_unbiased_bounded_cost(q, 0.0, 1.0, 0.5, _DyadicRNG(2.0**-53)) == low
+    probability = Fraction(1, 2**53) * Fraction(cut, 2**53)
+    assert probability == Fraction(1, 2**60)
+    assert (1 - probability) * Fraction(low) + probability * Fraction(high) == Fraction(q)
+    assert sample_exact_unbiased_bounded_cost(q, 0.0, 1.0, q / 2, _DyadicRNG(0.0, cut - 1)) == 1.0
+
+
+def test_r2_05_post_seal_transition_witness():
+    env = build_curved_3d_cave_env(seed=5000, gn=38)
+    support = (env.P_true > 0.0).astype(float).tocsr()
+    basis = build_spatial_kriging_basis(env.coords, 16, "rbf", 0.48, 0.25)
+    table = build_transition_edge_features(
+        support, env.coords, basis.Psi, compute_support_reference_step(env.coords, support),
+    )
+    witness = verify_finite_feature_transition_contract(env.P_true, support, table, 1.3, 0.028, 0.40, 0.50)
+    assert witness["passed"], witness
+    assert witness["whitened_norm_hi"] <= 1.3
+    assert witness["max_abs_logit_residual_hi"] <= 0.028
+    assert witness["n_checked_rows"] == np.count_nonzero(np.diff(support.indptr) >= 2)
+    assert 0 < witness["n_checked_edges"] <= support.nnz
+
+
+def test_r2_02_verifier_catches_pre_seal_shared_lower_mismatch_and_primary_replay_drift(
+    monkeypatch, tmp_path, round3_dev_reference,
+):
+    from learned_portal_phase3.kriging_green_certificates import (
+        run_option_b_confirmation as runner,
+        verify_option_b_confirmation as verifier,
+    )
+
+    protocol = runner._configuration()
+    protocol["study"] = "Synthetic two-map confirmation replay negative control"
+    protocol["map_specs"] = [
+        {"map_index": 0, "map_seed": 71, "acquisition_seed": 81, "task_seed": 95},
+        {"map_index": 1, "map_seed": 72, "acquisition_seed": 82, "task_seed": 92},
+    ]
+    protocol["fixed_environment_and_sample"].update(
+        gn=12, steps_per_map=5000, episode_len=12, tasks_per_map=2, goal_radius_nodes=2,
+    )
+
+    def configuration(entropy_hex):
+        assert entropy_hex == ""
+        return protocol
+
+    monkeypatch.setattr(runner, "_configuration", configuration)
+    monkeypatch.setattr(runner, "build_curved_3d_cave_env", _synthetic_confirmation_env)
+    monkeypatch.setattr(verifier, "build_curved_3d_cave_env", _synthetic_confirmation_env)
+    plan = runner._plan_method
+
+    for modes in ((), (runner.COARSE,), (runner.FULL, runner.COARSE)):
+        def drift_before_seal(name, split, coords, support, tasks, fixed, policies):
+            receipt = plan(name, split, coords, support, tasks, fixed, policies)
+            if name == runner.KNOWN:
+                starts = [s0 for s0, _ in tasks]
+                assert starts in ([0, 7], [7, 15])
+                task_index = 0 if starts == [0, 7] else 1
+                for mode in modes:
+                    entry = receipt[mode][task_index]
+                    assert entry["L"] > 0.1
+                    entry.update(L=0.1, L_direct=0.1, L_row=0.1,
+                                 width=math.nextafter(entry["U"] - 0.1, math.inf))
+            return receipt
+
+        monkeypatch.setattr(runner, "_plan_method", drift_before_seal)
+        output = tmp_path / f"synthetic-{len(modes)}"
+        runner.freeze(output)
+        runner._execute(output, 1, configuration=configuration)
+        verified = verifier._verify(output, 1, configuration=configuration, min_wins=2)
+        assert verified["confirmation"]["status"] == "FAIL"
+        assert verified["zero_slack_violations"] == verified["undecided_checks"] == 0
+        errors = verified["integrity_error_details"]
+        if not modes:
+            assert verified["primary_endpoint"]["n_maps_lt_0p50"] == 0
+            assert verified["integrity_errors"] == 0
+        else:
+            assert verified["primary_endpoint"]["n_maps_lt_0p50"] == 2
+            assert verified["integrity_errors"] > 0
+            for seed, index in ((71, 0), (72, 1)):
+                assert any(f"Map {seed}: {runner.KNOWN}/{runner.COARSE}/task {index}: Primary Coarse replay mismatch"
+                           in error for error in errors), errors
+            shared_errors = [error for error in errors if "Full/Coarse shared lower mismatch" in error]
+            assert len(shared_errors) == (2 if modes == (runner.COARSE,) else 0), errors
+
+
+def test_r2_03_unreachable_row_admissibility_paired_test():
+    from collections import Counter
+
+    from learned_portal_phase3.kriging_green_certificates import verify_option_b_confirmation as verifier
+
+    gm = np.array([False, True, False])
+    for first_row, wanted in (([0.0, 1.0, 0.0], "PASS"), ([0.0, 0.5, 0.5], "VIOLATION")):
+        passive = sp.csr_matrix([first_row, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        policy = sp.csr_matrix([first_row, [1.0, 0.0, 0.0]])
+        env = UnknownDiscreteKLEnv("Reachability pair", 3, passive, np.ones(3), 1.0, 1.0, 1.0, 0.0)
+        interval = certify_true_policy_value_interval(env, policy, gm, 0.0, 0)
+        assert interval == ((1.0, 1.0) if wanted == "PASS" else (math.inf, math.inf))
+        sealed = serialize_policy_csr(policy)
+        digest = sealed["sha256"]
+        checked, errors, counts = {}, [], Counter()
+        verifier._audit_task(env, passive > 0.0, {"task_index": 0, "s0": 0}, gm, [{
+            "verified": checked, "lowers": {}, "deployment": "deployed",
+            "refs": {"deployed": digest}, "uppers": {"deployed": {"U": 1.0}},
+        }], {digest: sealed}, errors, counts)
+        assert errors == []
+        assert checked["policies"]["deployed"]["support_and_properness"] == wanted
+        assert counts["VIOLATION"] == int(wanted == "VIOLATION")
+        assert certify_true_policy_value_interval(env, policy, gm, 0.25, 1) == (0.25, 0.25)
+
+
+def test_r2_04_triple_sha_gate_binding_and_external_digests_and_seed_hygiene(
+    monkeypatch, tmp_path, round3_dev_reference,
+):
+    from types import SimpleNamespace
+
+    from learned_portal_phase3.kriging_green_certificates import (
+        run_option_b_confirmation as runner,
+        verify_option_b_confirmation as verifier,
+    )
+
+    head, tree = "a1" * 20, "b2" * 20
+    actual_git = {"git_head_sha": head, "git_tree_sha": tree, "git_clean": True}
+    monkeypatch.setattr(runner, "_git_identity", lambda: actual_git.copy())
+    output = tmp_path / "gate"
+    protocol_sha = runner.freeze(output, "  a08F42\n")
+    protocol = runner._load(output / "protocol.json")
+    assert protocol["entropy_hex"] == "a08f42"
+    assert {field: protocol[field] for field in actual_git} == actual_git
+    assert protocol["map_specs"] == runner._derive_map_specs("a08f42")
+    assert "% SEED_MODULUS" in protocol["seed_rule"]
+    assert max(spec[field] for spec in protocol["map_specs"] for field in runner.STREAM_FIELDS.values()) > 2**30
+    for invalid in ("hello", "a", "a0 8f"):
+        with pytest.raises(ValueError, match="hex-encoded"):
+            runner._derive_map_specs(invalid)
+    first_role = f"{runner.SEED_DOMAIN}map/0".encode("ascii")
+    real_sha256 = hashlib.sha256
+
+    def boundary_digest(data):
+        draws = {first_role: runner.SEED_LIMIT, first_role + b":r1": runner.SEED_MODULUS - 1}
+        if data in draws:
+            return SimpleNamespace(digest=lambda: draws[data].to_bytes(8, "big") + bytes(24))
+        return real_sha256(data)
+
+    with monkeypatch.context() as boundary:
+        boundary.setattr(runner.hashlib, "sha256", boundary_digest)
+        assert runner._derive_map_specs()[0]["map_seed"] == runner.SEED_MODULUS - 1
+
+    controller = tmp_path / "loop_controller.py"
+    controller.write_text("# Synthetic gate controller\n")
+    gate = {
+        "allowed": True, "experiment_tier": "confirmation", "head_sha": "deadbeef" * 5,
+        "has_head_tier1_audit": True, "has_head_tier2_audit": True,
+    }
+
+    def check_gate(command, **kwargs):
+        assert command[-4:] == ["check-pre-experiment", str(ROOT), "--experiment-tier", "confirmation"]
+        return SimpleNamespace(returncode=0, stdout=json.dumps(gate), stderr="")
+
+    monkeypatch.setattr(runner.subprocess, "run", check_gate)
+    with pytest.raises(ValueError, match="HEAD SHA mismatch"):
+        runner._check_confirmation_gate(controller, protocol, output)
+    gate["head_sha"] = head
+    actual_git["git_clean"] = False
+    with pytest.raises(ValueError, match="clean worktree"):
+        runner._check_confirmation_gate(controller, protocol, output)
+    actual_git["git_clean"] = True
+    actual_git["git_tree_sha"] = "c3" * 20
+    with pytest.raises(ValueError, match="tree SHA mismatch"):
+        runner._check_confirmation_gate(controller, protocol, output)
+    actual_git["git_tree_sha"] = tree
+    gate["has_head_tier2_audit"] = False
+    with pytest.raises(ValueError, match="both post-build audits"):
+        runner._check_confirmation_gate(controller, protocol, output)
+    gate["has_head_tier2_audit"] = True
+    receipt_path = output / runner.GATE_RECEIPT
+    assert not receipt_path.exists()
+    gate_sha = runner._check_confirmation_gate(controller, protocol, output)
+    receipt = runner._load(receipt_path)
+    assert gate_sha == runner._sha(receipt_path)
+    assert receipt["actual_head_sha"] == receipt["controller_result"]["head_sha"] == head
+    assert receipt["actual_tree_sha"] == tree and receipt["git_clean"] is True
+    assert receipt["controller_sha256"] == runner._sha(controller)
+    assert runner._check_confirmation_gate(controller, protocol, output) == gate_sha
+
+    manifest_path = output / "sealed_manifest.json"
+    runner._write(manifest_path, {"protocol_sha256": protocol_sha, runner.GATE_DIGEST: gate_sha, "files": {}})
+    manifest_sha = runner._sha(manifest_path)
+    for flag, field in (("--expected-protocol-sha256", "protocol"),
+                        ("--expected-sealed-manifest-sha256", "sealed manifest")):
+        monkeypatch.setattr(sys, "argv", ["verify", "--output", str(output), flag, "0" * 64])
+        assert verifier.main() == 1
+        verified = runner._load(output / "summary_verified.json")
+        assert verified["confirmation"]["status"] == "FAIL"
+        assert verified[flag[2:].replace("-", "_")] == "0" * 64
+        assert any(f"Expected {field} SHA-256 mismatch" in error for error in verified["integrity_error_details"])
+
+    runner._write(receipt_path, {**receipt, "actual_head_sha": "deadbeef" * 5})
+    verified = verifier._verify(output, 1, expected_protocol_sha256=protocol_sha,
+                                expected_sealed_manifest_sha256=manifest_sha)
+    assert any("gate receipt SHA-256 mismatch" in error for error in verified["integrity_error_details"])
+    runner._write(manifest_path, {"protocol_sha256": protocol_sha, runner.GATE_DIGEST: runner._sha(receipt_path),
+                                 "files": {}})
+    verified = verifier._verify(output, 1)
+    assert any("HEAD SHA mismatch" in error for error in verified["integrity_error_details"])
