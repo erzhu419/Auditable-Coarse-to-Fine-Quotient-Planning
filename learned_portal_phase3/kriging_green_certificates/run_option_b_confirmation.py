@@ -66,6 +66,11 @@ SEED_RULE = (
 GATE_RECEIPT = "confirmation_gate_receipt.json"
 GATE_DIGEST = "confirmation_gate_receipt_sha256"
 GIT_FIELDS = ("git_head_sha", "git_tree_sha", "git_clean")
+PASSING_AUDIT_VERDICTS = frozenset({
+    "pass", "ok", "approved", "clean", "minor", "minor_revision",
+    "milestone_passed", "code_stage_complete", "ready_for_paper",
+    "pilot_ready", "pre_experiment_ok",
+})
 STREAM_FIELDS = {"map": "map_seed", "acq": "acquisition_seed", "task": "task_seed"}
 
 TABULAR = "regime_0_tabular"
@@ -321,13 +326,18 @@ def _is_hex_digest(value, length):
     return isinstance(value, str) and re.fullmatch(rf"[0-9a-f]{{{length}}}", value) is not None
 
 
-def _git_identity():
-    def git(*args):
-        return subprocess.check_output(["git", *args], cwd=ROOT, text=True)
+def _git_output(*args, text=False):
+    proc = subprocess.Popen(["git", *args], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    out, _ = proc.communicate()
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, ["git", *args], output=out)
+    return out.decode("utf-8") if text else out
 
-    return {"git_head_sha": git("rev-parse", "HEAD").strip(),
-            "git_tree_sha": git("rev-parse", "HEAD^{tree}").strip(),
-            "git_clean": git("status", "--porcelain", "--untracked-files=all") == ""}
+
+def _git_identity():
+    return {"git_head_sha": _git_output("rev-parse", "HEAD", text=True).strip(),
+            "git_tree_sha": _git_output("rev-parse", "HEAD^{tree}", text=True).strip(),
+            "git_clean": _git_output("status", "--porcelain", "--untracked-files=all", text=True) == ""}
 
 
 def _is_allowed_workflow_metadata_path(path):
@@ -348,23 +358,20 @@ def _git_metadata_diff(base_sha, head_sha):
     _require(_is_hex_digest(base_sha, 40) and _is_hex_digest(head_sha, 40),
              "Invalid commit SHA for metadata-only diff verification")
     for sha in (base_sha, head_sha):
-        rev = subprocess.run(
-            ["git", "rev-parse", "--verify", f"{sha}^{{commit}}"],
-            cwd=ROOT, check=False, capture_output=True, text=True,
-        )
-        _require(rev.returncode == 0 and rev.stdout.strip() == sha,
-                 f"Confirmation gate commit not found in repository: {sha}")
-    anc = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", base_sha, head_sha],
-        cwd=ROOT, check=False, capture_output=True, text=True,
-    )
-    is_ancestor = anc.returncode == 0
-    diff = subprocess.run(
-        ["git", "-c", "core.quotePath=false", "diff", "--no-renames", "--raw", "-z", f"{base_sha}..{head_sha}"],
-        cwd=ROOT, check=False, capture_output=True, text=True,
-    )
-    _require(diff.returncode == 0, "Failed to inspect git diff between dual-audited commit and HEAD")
-    raw = diff.stdout
+        try:
+            resolved = _git_output("rev-parse", "--verify", f"{sha}^{{commit}}", text=True).strip()
+        except subprocess.CalledProcessError as exc:
+            raise ValueError(f"Confirmation gate commit not found in repository: {sha}") from exc
+        _require(resolved == sha, f"Confirmation gate commit not found in repository: {sha}")
+    try:
+        _git_output("merge-base", "--is-ancestor", base_sha, head_sha)
+        is_ancestor = True
+    except subprocess.CalledProcessError:
+        is_ancestor = False
+    try:
+        raw = _git_output("-c", "core.quotePath=false", "diff", "--no-renames", "--raw", "-z", f"{base_sha}..{head_sha}", text=True)
+    except subprocess.CalledProcessError as exc:
+        raise ValueError("Failed to inspect git diff between dual-audited commit and HEAD") from exc
     if raw:
         _require(raw.endswith("\x00"), "Malformed git raw diff terminator")
         tokens = raw[:-1].split("\x00")
@@ -384,6 +391,61 @@ def _git_metadata_diff(base_sha, head_sha):
             _require(dst_mode == "100644", "workflow/loop_state_code.json must remain a regular file")
         files.append(path)
     return is_ancestor, sorted(files)
+
+
+def _git_committed_file_bytes(commit_sha, rel_path):
+    try:
+        return _git_output("show", f"{commit_sha}:{rel_path}")
+    except subprocess.CalledProcessError:
+        return None
+
+
+def _verify_committed_loop_state(head_sha, audited_sha):
+    raw = _git_committed_file_bytes(head_sha, "workflow/loop_state_code.json")
+    _require(raw is not None, f"Committed workflow/loop_state_code.json missing at {head_sha}")
+    state = _read_json_bytes(raw)
+    _require(isinstance(state, dict) and state.get("loop_type") == "code",
+             "Committed loop state must be a code loop")
+    steps = state.get("steps")
+    _require(
+        isinstance(steps, dict)
+        and isinstance(steps.get("codex_audit"), dict) and steps["codex_audit"].get("enabled") is True
+        and isinstance(steps.get("web_audit"), dict) and steps["web_audit"].get("enabled") is True,
+        "Committed loop state must enable both Codex Tier-1 and Web Tier-2 audits",
+    )
+    _require(state.get("open_issues") == [], "Committed loop state still has open audit issues")
+    rounds = state.get("rounds")
+    _require(isinstance(rounds, list) and bool(rounds), "Committed loop state has no recorded audit rounds")
+    term = state.get("termination") if isinstance(state.get("termination"), dict) else {}
+    stop_verdicts = {
+        v.strip().lower() for v in (term.get("stop_on_verdicts") or []) if isinstance(v, str)
+    }
+    passing = PASSING_AUDIT_VERDICTS | stop_verdicts
+    matching_indices = [
+        idx for idx, entry in enumerate(rounds)
+        if isinstance(entry, dict) and entry.get("commit_sha") == audited_sha
+    ]
+    _require(bool(matching_indices), f"Committed loop state has no audit round for {audited_sha}")
+    last_idx = matching_indices[-1]
+    latest = rounds[last_idx]
+    t1 = latest.get("tier1_verdict")
+    t2 = latest.get("tier2_verdict")
+    _require(
+        type(latest.get("p0_count")) is int and latest["p0_count"] == 0
+        and type(latest.get("p1_count")) is int and latest["p1_count"] == 0
+        and latest.get("tests_verified") is True
+        and isinstance(t1, str) and t1.strip().lower() in passing
+        and isinstance(t2, str) and t2.strip().lower() in passing,
+        f"Latest committed audit round for {audited_sha} did not pass both tiers cleanly",
+    )
+    for later in rounds[last_idx + 1:]:
+        _require(
+            isinstance(later, dict)
+            and type(later.get("p0_count")) is int and later["p0_count"] == 0
+            and type(later.get("p1_count")) is int and later["p1_count"] == 0
+            and not (later.get("commit_sha") == head_sha and later.get("tests_verified") is False),
+            "Committed loop state records unresolved audit issues after dual-audited commit",
+        )
 
 
 def _load_protocol(output, configuration):
@@ -761,7 +823,7 @@ def _execute(output, max_workers, *, controller=None, configuration=_CONFIRMATIO
         return manifest
 
 
-def _validate_gate_receipt(receipt, protocol, protocol_sha256=None):
+def _validate_gate_receipt(receipt, protocol, protocol_sha256=None, *, trusted_gate_digest=False):
     result = receipt["controller_result"]
     _require(result.get("allowed") is True and result.get("experiment_tier") == "confirmation",
              "Confirmation gate must allow confirmation execution")
@@ -779,10 +841,20 @@ def _validate_gate_receipt(receipt, protocol, protocol_sha256=None):
              and receipt["actual_tree_sha"] == protocol["git_tree_sha"], "Confirmation gate tree SHA mismatch")
     _require(protocol.get("git_clean") is True and receipt["git_clean"] is True,
              "Confirmation execution requires a clean worktree")
+    controller_path = Path(receipt["controller_path"])
+    _require(controller_path.is_absolute() and _is_hex_digest(receipt["controller_sha256"], 64)
+             and datetime.fromisoformat(receipt["checked_at_utc"]).utcoffset() == timezone.utc.utcoffset(None),
+             "Invalid confirmation gate receipt provenance")
+    if not trusted_gate_digest:
+        _require(controller_path.is_file() and _sha(controller_path) == receipt["controller_sha256"],
+                 "Confirmation gate controller path or SHA-256 could not be verified locally")
     direct_head_dual = (
         result.get("has_head_tier1_audit") is True and result.get("has_head_tier2_audit") is True
     )
-    if not direct_head_dual:
+    if direct_head_dual:
+        if _git_committed_file_bytes(receipt["actual_head_sha"], "workflow/loop_state_code.json") is not None:
+            _verify_committed_loop_state(receipt["actual_head_sha"], receipt["actual_head_sha"])
+    else:
         last_dual = result.get("last_dual_audited_sha")
         diff_stats = result.get("diff_stats")
         _require(
@@ -816,9 +888,7 @@ def _validate_gate_receipt(receipt, protocol, protocol_sha256=None):
             and all(_is_allowed_workflow_metadata_path(item) for item in actual_files),
             "Confirmation gate git diff between dual-audited commit and HEAD failed metadata-only verification",
         )
-    _require(Path(receipt["controller_path"]).is_absolute() and _is_hex_digest(receipt["controller_sha256"], 64)
-             and datetime.fromisoformat(receipt["checked_at_utc"]).utcoffset() == timezone.utc.utcoffset(None),
-             "Invalid confirmation gate receipt provenance")
+        _verify_committed_loop_state(receipt["actual_head_sha"], last_dual)
 
 
 def _check_confirmation_gate(controller, protocol, output_dir, protocol_sha256=None):
@@ -859,7 +929,13 @@ def _check_confirmation_gate(controller, protocol, output_dir, protocol_sha256=N
     path = output_dir / GATE_RECEIPT
     if path.exists():
         raw = path.read_bytes()
-        _validate_gate_receipt(_read_json_bytes(raw), protocol, protocol_sha256)
+        existing = _read_json_bytes(raw)
+        _validate_gate_receipt(existing, protocol, protocol_sha256)
+        _require(
+            {k: v for k, v in existing.items() if k != "checked_at_utc"}
+            == {k: v for k, v in receipt.items() if k != "checked_at_utc"},
+            "Existing confirmation gate receipt does not match live controller gate check",
+        )
         return _bytes_sha(raw)
     preexisting = sorted(
         p.name for p in output_dir.iterdir()

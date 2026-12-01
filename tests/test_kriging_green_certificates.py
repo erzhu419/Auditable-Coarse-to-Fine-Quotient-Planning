@@ -1741,7 +1741,7 @@ def test_b08_b09_sealed_learner_and_independent_verifier_end_to_end_synthetic(
     monkeypatch.setattr(runner, "build_curved_3d_cave_env", learner_env)
     monkeypatch.setattr(runner, "_plan_method", isolated_plan)
     monkeypatch.setattr(verifier, "build_curved_3d_cave_env", verifier_env)
-    git = {**runner._git_identity(), "git_clean": True}
+    git = {"git_head_sha": "a1" * 20, "git_tree_sha": "b2" * 20, "git_clean": True}
     controller = tmp_path / "synthetic-controller.py"
     controller.write_text("# Synthetic controller\n")
     gate_result = {
@@ -2369,7 +2369,7 @@ def test_r3_02_initial_gate_rejects_preexisting_maps_and_verifier_checks_map_gat
         assert entropy_hex == ""
         return protocol
 
-    git = {**runner._git_identity(), "git_clean": True}
+    git = {"git_head_sha": "a1" * 20, "git_tree_sha": "b2" * 20, "git_clean": True}
     controller = tmp_path / "gate-controller.py"
     controller.write_text("# Synthetic gate controller\n")
     gate_result = {
@@ -2461,43 +2461,67 @@ def test_r5_metadata_only_already_dual_covered_gate_and_real_git_diff(monkeypatc
         verify_option_b_confirmation as verifier,
     )
 
-    # 1. Real temporary git repository exercising _git_metadata_diff (positive + negative controls).
+    def _loop_state(audited_sha, *, rounds=None, web_enabled=True, codex_enabled=True, open_issues=None):
+        return {
+            "loop_type": "code",
+            "open_issues": [] if open_issues is None else open_issues,
+            "steps": {
+                "codex_audit": {"enabled": codex_enabled},
+                "web_audit": {"enabled": web_enabled},
+            },
+            "termination": {"stop_on_verdicts": ["pass", "code_stage_complete"]},
+            "rounds": rounds if rounds is not None else [{
+                "round": 5, "commit_sha": audited_sha, "p0_count": 0, "p1_count": 0,
+                "tests_verified": True, "tier1_verdict": "pass", "tier2_verdict": "approved",
+            }],
+        }
+
+    # 1. Real temporary git repository exercising _git_metadata_diff + _verify_committed_loop_state.
     repo = tmp_path / "repo"
     repo.mkdir()
 
     def git(*args):
-        return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+        proc = subprocess.Popen(["git", *args], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        out, _ = proc.communicate()
+        assert proc.returncode == 0
+        return out.decode("utf-8").strip()
 
     git("init")
     git("config", "user.email", "test@example.com")
     git("config", "user.name", "Test User")
     (repo / "app.py").write_text("x = 1\n")
     (repo / "workflow").mkdir()
-    (repo / "workflow" / "loop_state_code.json").write_text('{"round": 4}\n')
+    (repo / "workflow" / "loop_state_code.json").write_text(json.dumps(_loop_state("0" * 40)) + "\n")
     git("add", ".")
     git("commit", "-m", "S1 dual audited code")
     s1 = git("rev-parse", "HEAD")
 
-    # Clean metadata-only commit S2 (workflow/*.json and workflow/*.md only).
-    (repo / "workflow" / "loop_state_code.json").write_text('{"round": 5}\n')
+    # Clean metadata-only commit S2 (workflow/*.json and workflow/*.md only, valid dual-audit state for S1).
+    (repo / "workflow" / "loop_state_code.json").write_text(json.dumps(_loop_state(s1)) + "\n")
     (repo / "workflow" / "notes.md").write_text("# Round 5\n")
     git("add", ".")
     git("commit", "-m", "S2 workflow metadata only")
     s2 = git("rev-parse", "HEAD")
     s2_tree = git("rev-parse", "HEAD^{tree}")
 
+    # Descendant commit S3 on top of S2 (for later-checkout verification test).
+    (repo / "workflow" / "later.md").write_text("# Later post-confirmation doc\n")
+    git("add", ".")
+    git("commit", "-m", "S3 later checkout")
+    s3 = git("rev-parse", "HEAD")
+
     # Side branch commit where S1 is NOT an ancestor of side_head.
     git("checkout", "--orphan", "side")
     git("rm", "-rf", ".")
     (repo / "workflow").mkdir(exist_ok=True)
-    (repo / "workflow" / "loop_state_code.json").write_text('{"round": 5}\n')
+    (repo / "workflow" / "loop_state_code.json").write_text(json.dumps(_loop_state(s1)) + "\n")
     git("add", ".")
     git("commit", "-m", "orphan side commit")
     s_side = git("rev-parse", "HEAD")
 
     # Commit modifying Python code alongside loop_state_code.json.
     git("checkout", "-f", s1)
-    (repo / "workflow" / "loop_state_code.json").write_text('{"round": 5}\n')
+    (repo / "workflow" / "loop_state_code.json").write_text(json.dumps(_loop_state(s1)) + "\n")
     (repo / "app.py").write_text("x = 2\n")
     git("add", ".")
     git("commit", "-m", "bad code change")
@@ -2505,7 +2529,7 @@ def test_r5_metadata_only_already_dual_covered_gate_and_real_git_diff(monkeypatc
 
     # Commit adding executable mode under workflow/.
     git("checkout", "-f", s1)
-    (repo / "workflow" / "loop_state_code.json").write_text('{"round": 5}\n')
+    (repo / "workflow" / "loop_state_code.json").write_text(json.dumps(_loop_state(s1)) + "\n")
     exec_md = repo / "workflow" / "exec.md"
     exec_md.write_text("# exec\n")
     exec_md.chmod(0o755)
@@ -2523,11 +2547,36 @@ def test_r5_metadata_only_already_dual_covered_gate_and_real_git_diff(monkeypatc
 
     # Commit modifying workflow/script.py.
     git("checkout", "-f", s1)
-    (repo / "workflow" / "loop_state_code.json").write_text('{"round": 5}\n')
+    (repo / "workflow" / "loop_state_code.json").write_text(json.dumps(_loop_state(s1)) + "\n")
     (repo / "workflow" / "script.py").write_text("print(1)\n")
     git("add", ".")
     git("commit", "-m", "bad workflow py")
     s_wf_py = git("rev-parse", "HEAD")
+
+    # Codex P1-1 negative controls: later P0 on S1, disabled web_audit, open issues, failed tests.
+    bad_state_commits = {}
+    for tag, state_obj in (
+        ("later_p0", _loop_state(s1, rounds=[
+            {"round": 4, "commit_sha": s1, "p0_count": 0, "p1_count": 0, "tests_verified": True,
+             "tier1_verdict": "pass", "tier2_verdict": "approved"},
+            {"round": 5, "commit_sha": s1, "p0_count": 1, "p1_count": 0, "tests_verified": True,
+             "tier1_verdict": "needs_surgical_fix", "tier2_verdict": "p0_blocker"},
+        ])),
+        ("web_disabled", _loop_state(s1, web_enabled=False, rounds=[
+            {"round": 5, "commit_sha": s1, "p0_count": 0, "p1_count": 0, "tests_verified": True,
+             "tier1_verdict": "pass", "tier2_verdict": None},
+        ])),
+        ("open_issues", _loop_state(s1, open_issues=[{"id": "P1-X", "severity": "P1", "status": "open"}])),
+        ("tests_unverified", _loop_state(s1, rounds=[
+            {"round": 5, "commit_sha": s1, "p0_count": 0, "p1_count": 0, "tests_verified": False,
+             "tier1_verdict": "pass", "tier2_verdict": "approved"},
+        ])),
+    ):
+        git("checkout", "-f", s1)
+        (repo / "workflow" / "loop_state_code.json").write_text(json.dumps(state_obj) + "\n")
+        git("add", ".")
+        git("commit", "-m", f"bad state {tag}")
+        bad_state_commits[tag] = git("rev-parse", "HEAD")
 
     git("checkout", "-f", s2)
 
@@ -2537,6 +2586,16 @@ def test_r5_metadata_only_already_dual_covered_gate_and_real_git_diff(monkeypatc
         assert is_anc is True
         assert diff_files == ["workflow/loop_state_code.json", "workflow/notes.md"]
         assert all(runner._is_allowed_workflow_metadata_path(p) for p in diff_files)
+        runner._verify_committed_loop_state(s2, s1)
+
+        for tag, pattern in (
+            ("later_p0", "did not pass both tiers cleanly"),
+            ("web_disabled", "enable both Codex Tier-1 and Web Tier-2"),
+            ("open_issues", "still has open audit issues"),
+            ("tests_unverified", "did not pass both tiers cleanly"),
+        ):
+            with pytest.raises(ValueError, match=pattern):
+                runner._verify_committed_loop_state(bad_state_commits[tag], s1)
 
         is_anc_side, _ = runner._git_metadata_diff(s1, s_side)
         assert is_anc_side is False
@@ -2554,11 +2613,24 @@ def test_r5_metadata_only_already_dual_covered_gate_and_real_git_diff(monkeypatc
         _, files_wf_py = runner._git_metadata_diff(s1, s_wf_py)
         assert not all(runner._is_allowed_workflow_metadata_path(p) for p in files_wf_py)
 
-    # 2. Gate receipt validation for already_dual_covered positive + negative controls.
+    # 2. Gate receipt validation + end-to-end freeze -> execute -> verify at S2 and descendant checkout S3.
     assert not runner._is_allowed_workflow_metadata_path("workflow/../app.json")
     assert not runner._is_allowed_workflow_metadata_path("/workflow/loop_state_code.json")
     assert not runner._is_allowed_workflow_metadata_path("workflow/helper.py")
     assert not runner._is_allowed_workflow_metadata_path("README.md")
+
+    protocol_cfg = runner._configuration()
+    protocol_cfg["study"] = "Synthetic Round 5 metadata-only gate end-to-end"
+    protocol_cfg["map_specs"] = [
+        {"map_index": 0, "map_seed": 71, "acquisition_seed": 81, "task_seed": 95},
+    ]
+    protocol_cfg["fixed_environment_and_sample"].update(
+        gn=12, steps_per_map=1200, episode_len=12, tasks_per_map=1, goal_radius_nodes=2,
+    )
+
+    def configuration(entropy_hex):
+        assert entropy_hex == ""
+        return protocol_cfg
 
     actual_git = {"git_head_sha": s2, "git_tree_sha": s2_tree, "git_clean": True}
     controller = tmp_path / "loop_controller.py"
@@ -2584,31 +2656,73 @@ def test_r5_metadata_only_already_dual_covered_gate_and_real_git_diff(monkeypatc
         },
         "reasons": [],
     }
+    monkeypatch.setattr(runner, "_configuration", configuration)
     monkeypatch.setattr(runner, "_git_identity", lambda: actual_git.copy())
+    monkeypatch.setattr(runner, "build_curved_3d_cave_env", _synthetic_confirmation_env)
+    monkeypatch.setattr(verifier, "build_curved_3d_cave_env", _synthetic_confirmation_env)
+    monkeypatch.setattr(runner.subprocess, "run", lambda *args, **kwargs:
+                        SimpleNamespace(returncode=0, stdout=json.dumps(base_gate), stderr=""))
+    monkeypatch.setattr(runner, "ROOT", repo)
+
     output = tmp_path / "meta-gate"
     protocol_sha = runner.freeze(output)
     protocol = runner._load(output / "protocol.json")
-
-    real_run = subprocess.run
-
-    def intercept_controller(command, **kwargs):
-        if len(command) >= 3 and str(controller) in command[2]:
-            return SimpleNamespace(returncode=0, stdout=json.dumps(current_gate), stderr="")
-        return real_run(command, **kwargs)
-
-    current_gate = json.loads(json.dumps(base_gate))
-    monkeypatch.setattr(runner.subprocess, "run", intercept_controller)
-    monkeypatch.setattr(runner, "ROOT", repo)
-
-    # Positive control: clean S1 -> S2 metadata-only commit passes gate and verifier validation.
-    gate_sha = runner._check_confirmation_gate(controller, protocol, output, protocol_sha)
+    manifest = runner._execute(output, 1, configuration=configuration, controller=controller)
+    gate_sha = manifest[runner.GATE_DIGEST]
+    manifest_sha = runner._sha(output / "sealed_manifest.json")
     receipt = runner._load(output / runner.GATE_RECEIPT)
     assert receipt["dual_audited_code_sha"] == s1
     assert receipt["dual_audited_is_ancestor"] is True
     assert receipt["metadata_only_diff_files"] == ["workflow/loop_state_code.json", "workflow/notes.md"]
-    runner._validate_gate_receipt(receipt, protocol, protocol_sha)
 
-    # Negative controls: bool spoofing, non-zero code lines, code files, missing state file, non-workflow file, tampered diff.
+    # End-to-end verifier at S2 AND at later descendant checkout S3.
+    for checkout_sha in (s2, s3):
+        git("checkout", "-f", checkout_sha)
+        verified = verifier._verify(
+            output, 1, configuration=configuration, min_wins=1,
+            expected_protocol_sha256=protocol_sha,
+            expected_gate_receipt_sha256=gate_sha,
+            expected_sealed_manifest_sha256=manifest_sha,
+        )
+        assert verified["integrity_errors"] == 0, verified["integrity_error_details"]
+        assert verified["zero_slack_violations"] == verified["undecided_checks"] == 0
+    git("checkout", "-f", s2)
+
+    # Codex P1-2 negative controls:
+    # (a) Forged direct-HEAD receipt on S2 (both nonexistent controller path AND real controller path) rejected by unpinned verifier.
+    forged_direct = {
+        "protocol_sha256": protocol_sha,
+        "controller_result": {
+            "ok": True, "allowed": True, "experiment_tier": "confirmation", "head_sha": s2,
+            "has_head_tier1_audit": True, "has_head_tier2_audit": True, "reasons": [],
+        },
+        "controller_path": "/nonexistent/fake_controller.py",
+        "controller_sha256": "0" * 64,
+        "actual_head_sha": s2, "actual_tree_sha": s2_tree, "git_clean": True,
+        "checked_at_utc": "2026-12-01T00:00:00+00:00",
+    }
+    with pytest.raises(ValueError, match="controller path or SHA-256"):
+        runner._validate_gate_receipt(forged_direct, protocol, protocol_sha)
+    forged_direct_real_ctrl = {
+        **forged_direct,
+        "controller_path": str(controller.resolve()),
+        "controller_sha256": runner._sha(controller),
+    }
+    with pytest.raises(ValueError, match="no audit round"):
+        runner._validate_gate_receipt(forged_direct_real_ctrl, protocol, protocol_sha)
+
+    # (b) Runner resume MUST reject an on-disk gate receipt that diverges from the live controller check.
+    resume_dir = tmp_path / "resume-tamper"
+    resume_proto_sha = runner.freeze(resume_dir)
+    resume_proto = runner._load(resume_dir / "protocol.json")
+    runner._check_confirmation_gate(controller, resume_proto, resume_dir, resume_proto_sha)
+    tampered_existing = runner._load(resume_dir / runner.GATE_RECEIPT)
+    tampered_existing["controller_result"]["last_any_audited_sha"] = "f" * 40
+    runner._write(resume_dir / runner.GATE_RECEIPT, tampered_existing)
+    with pytest.raises(ValueError, match="does not match live controller gate check"):
+        runner._check_confirmation_gate(controller, resume_proto, resume_dir, resume_proto_sha)
+
+    # Other negative controls: bool spoofing, non-zero code lines, code files, missing state file, non-workflow file, tampered diff.
     for mutator, pattern in (
         (lambda r: r["controller_result"]["diff_stats"].update(committed_code_lines=False), "both post-build audits"),
         (lambda r: r["controller_result"]["diff_stats"].update(changed_code_lines=1), "both post-build audits"),
@@ -2639,6 +2753,3 @@ def test_r5_metadata_only_already_dual_covered_gate_and_real_git_diff(monkeypatc
     # Protocol frozen on dirty worktree is also rejected.
     with pytest.raises(ValueError, match="clean worktree"):
         runner._validate_gate_receipt(receipt, {**protocol, "git_clean": False}, protocol_sha)
-
-    # Restore ROOT before checking verifier integration on tampered receipt.
-    assert verifier._validate_gate_receipt is runner._validate_gate_receipt

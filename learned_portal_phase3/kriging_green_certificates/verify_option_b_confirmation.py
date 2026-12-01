@@ -887,7 +887,10 @@ def _verify(output, max_workers=8, *, configuration=_configuration, min_wins=7,
                              "Expected confirmation gate receipt SHA-256 mismatch")
                 _require(manifest.get(GATE_DIGEST) == gate_binding[GATE_DIGEST],
                          "Confirmation gate receipt SHA-256 mismatch")
-                _validate_gate_receipt(_read_json_bytes(gate_raw), protocol, protocol_sha256)
+                _validate_gate_receipt(
+                    _read_json_bytes(gate_raw), protocol, protocol_sha256,
+                    trusted_gate_digest=expected_gate_receipt_sha256 is not None,
+                )
             names = [name for spec in protocol["map_specs"] for name in _artifact_names(spec)]
             file_hashes = {name: _sha(output / name) for name in names}
             _require(manifest == {"protocol_sha256": protocol_sha256, "files": file_hashes, **gate_binding},
