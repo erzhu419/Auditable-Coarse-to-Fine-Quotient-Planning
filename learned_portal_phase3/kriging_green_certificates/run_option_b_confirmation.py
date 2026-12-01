@@ -8,6 +8,7 @@ import fcntl
 from functools import partial
 import gzip
 import hashlib
+from io import StringIO
 import json
 import math
 import os
@@ -137,6 +138,10 @@ def _load(path):
         return _read_json(stream)
 
 
+def _read_json_bytes(raw):
+    return _read_json(StringIO(raw.decode("utf-8")))
+
+
 @contextmanager
 def _atomic_file(path):
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as stream:
@@ -227,8 +232,13 @@ def _configuration(entropy_hex=""):
                                      "run_fixed_data_row_confidence_study.py")
     ]
     sources = {path.relative_to(ROOT).as_posix(): _sha(path) for path in source_files}
+    # Confirmation binds the repaired sources. The retained dev summary binds
+    # the versions that generated the development evidence.
+    repaired = {"kriging_cost_certificate.py", "kriging_transition_certificate.py",
+                "multistep_certificates_and_spql.py"}
     for name, digest in dev["option_b_source_sha256"].items():
-        if name.endswith(".py") and Path(name).parent == package.relative_to(ROOT):
+        path = Path(name)
+        if path.suffix == ".py" and path.parent == package.relative_to(ROOT) and path.name not in repaired:
             _require(sources.get(name) == digest, f"Round 2 certificate source changed: {name}")
     frozen_inputs = {
         **verify_all_baselines_untouched(),
@@ -274,11 +284,12 @@ def _configuration(entropy_hex=""):
 
 def _load_protocol(output, configuration):
     path = output / "protocol.json"
-    protocol = _load(path)
+    raw = path.read_bytes()
+    protocol = _read_json_bytes(raw)
     canonical = _json_bytes(configuration(protocol["entropy_hex"]))
-    _require(path.read_bytes() == canonical and _json_bytes(protocol) == canonical,
+    _require(raw == canonical,
              "Frozen protocol does not match current configuration and canonical bytes")
-    return protocol, _bytes_sha(canonical)
+    return protocol, _bytes_sha(raw)
 
 
 def freeze(output, entropy_hex=""):
@@ -574,14 +585,15 @@ def _map_file_hashes(output, roster, protocol_sha256):
     files = {}
     for spec in roster:
         receipt_name, archive_name = _artifact_names(spec)
-        receipt = _load(output / receipt_name)
+        raw = (output / receipt_name).read_bytes()
+        receipt = _read_json_bytes(raw)
         _require(all(receipt[key] == value for key, value in spec.items())
                  and receipt["protocol_sha256"] == protocol_sha256, f"Map receipt binding mismatch: {receipt_name}")
         archive_sha256 = _sha(output / archive_name)
         _require(receipt["sealed_policies_archive"] == archive_name
                  and receipt["sealed_policies_archive_sha256"] == archive_sha256,
                  f"Map archive binding mismatch: {archive_name}")
-        files.update({receipt_name: _sha(output / receipt_name), archive_name: archive_sha256})
+        files.update({receipt_name: _bytes_sha(raw), archive_name: archive_sha256})
     return files
 
 

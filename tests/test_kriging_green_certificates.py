@@ -1278,6 +1278,29 @@ def test_b02_u_global_extreme_underflow_counterexample():
     assert info["term2_kl_hi"] > 0.0
 
 
+@pytest.mark.parametrize(("self_logit", "prior_scale"), [(-800.0, 1e100), (-800.0, 1e154), (-1e4, 1e100)])
+def test_b02_extreme_prior_transition_falls_back_without_warnings(self_logit, prior_scale):
+    coords = np.column_stack((np.arange(3.0), np.zeros(3)))
+    support = sp.csr_matrix([[1., 1., 0.], [1., 1., 1.], [0., 0., 1.]])
+    ds = _dataset_from_counts([[0, 3, 0], [1, 2, 3], [0, 0, 1]])
+    q = np.full(3, 0.1)
+    cert = build_kriging_transition_certificate(
+        ds, coords, q, q, support_track="known_local_support", known_support_csr=support,
+        n_landmarks_drift=3, n_landmarks_self=3, self_base_logit=self_logit,
+        prior_sigma0=prior_scale, prior_sigma0_self=prior_scale,
+    )
+    assert cert.gof_fallback_triggered and cert.kg_row_table is None
+    assert not cert.invalid_support_detected
+    lo, hi = cert.P_lo_int_csr.toarray(), cert.P_hi_int_csr.toarray()
+    truth = ds.trans_counts.toarray() / ds.visit_counts[:, None]
+    assert np.all(np.isfinite(lo)) and np.all(np.isfinite(hi))
+    assert np.all(lo <= truth) and np.all(truth <= hi)
+    policy = sp.csr_matrix([[0., 1., 0.], [0., 0., 1.]])
+    goal = np.array([False, False, True])
+    upper, _ = evaluate_kriging_green_policy_upper_bound(cert.tabular_row_table, None, policy, goal, 0.0, 0, 1.0)
+    assert 0.2 + math.log(2.0) <= upper < math.inf
+
+
 def test_b03_multistep_lower_bound_missing_rho_unobs_counterexample():
     support = sp.csr_matrix([[0., 1., 1.], [0., 0., 1.], [0., 0., 1.]])
     empirical = sp.csr_matrix([[0., 1., 0.], [0., 0., 1.], [0., 0., 1.]])
@@ -1296,6 +1319,23 @@ def test_b03_multistep_lower_bound_missing_rho_unobs_counterexample():
             solve_multistep_optimistic_lower_bound(*args, obs_row_kl_table=table, rho_unobs_hi=invalid)
 
 
+@pytest.mark.parametrize("known_support", [False, True])
+def test_b03_row_kl_proposal_with_zero_desirability(known_support):
+    support = sp.csr_matrix([[1., 1., 0., 1.], [0., 1., 1., 0.], [0., 0., 1., 1.], [0., 0., 0., 1.]])
+    empirical = sp.csr_matrix((np.ones(4), (np.arange(4), [1, 2, 3, 3])), shape=(4, 4))
+    q = np.full(4, 0.2)
+    radii = np.full(4, 6.0)
+    table = RowKLConfidenceTable(
+        4, 0.05, 0.5, 3, known_support, False, empirical, None, np.ones(4, dtype=int),
+        radii, radii, q, q, 0.0,
+    )
+    goal = np.array([False, False, False, True])
+    lower, _ = solve_multistep_optimistic_lower_bound(
+        support, sp.csr_matrix((4, 4)), support, q, 0.1, 1.0, goal, 0, obs_row_kl_table=table,
+    )
+    assert math.isfinite(lower) and lower <= 3 * 0.2
+
+
 def test_b04_cost_certificate_tiny_scale_counterexample():
     from learned_portal_phase3.kriging_green_certificates.multistep_certificates_and_spql import _coupled_cost_functional_hi
 
@@ -1310,6 +1350,22 @@ def test_b04_cost_certificate_tiny_scale_counterexample():
         overflow = compute_kriging_cost_bounds(ds, np.array([[1e308]]), B_q=0.5, intersect_tabular_kt=intersect)
         assert overflow.gof_fallback_triggered
         assert overflow.q_lo[0] <= q <= overflow.q_hi[0]
+
+
+def test_b04_gof_patch_rejects_at_subnormal_residual_scale():
+    from learned_portal_phase3.kriging_green_certificates.kriging_cost_certificate import _gof_ratio
+
+    ratios = []
+    for q_max in (1e-295, 1e-305):
+        ds = _dataset_from_counts([[10_000]], q_min=0.0, q_max=q_max, q_obs=q_max)
+        cert = compute_kriging_cost_bounds(ds, np.zeros((1, 1)), B_q=0.0, intersect_tabular_kt=False)
+        assert not cert.gof_passed and cert.gof_fallback_triggered
+        assert cert.gof_reason.startswith("patch_residual_ratio=")
+        assert cert.q_lo[0] == 0.0 and cert.q_hi[0] == q_max
+        ratios.append(cert.gof_max_patch_z_ratio)
+    assert ratios[0] > 1.0 and ratios[0] == pytest.approx(ratios[1], rel=1e-10)
+    assert _gof_ratio(1e-305, 0.0) == math.inf
+    assert _gof_ratio(0.0, 0.0) == 0.0
 
 
 def test_b05_finite_feature_cost_contract_verifier_on_dev_maps():
@@ -1392,6 +1448,54 @@ def test_b09_precomputed_lower_cache_binding_and_interval_verifier():
     assert certify_true_policy_value_interval(env, sp.csr_matrix([[0., 1., 0.], [1., 0., 0.]]), mask, 0.0, 0) == (np.inf, np.inf)
 
 
+def test_b09_forged_query_digest_cannot_reuse_or_tamper_with_lower_bound():
+    ds = _dataset_from_counts([[0, 50], [0, 10]])
+    planner = KrigingGreenSPQLPlanner(ds, regime="regime_0_tabular")
+    goal = np.array([False, True])
+    wrong = planner.certify_lower_bounds_pair(0, goal, phi_goal=1.0)
+    expected_key = planner._lower_cache_key(0, goal, 0.0, False)
+    forged = {**wrong, "cache_key_sha256": expected_key}
+    assert forged["L"] > 0.1
+    solvers = (planner.solve_coarse_spql_policy, planner.solve_full_resolution_policy)
+    for solve in solvers:
+        with pytest.raises(ValueError, match="precomputed_lower cache key mismatch"):
+            solve(0, goal, precomputed_lower=forged)
+
+    correct = planner.certify_lower_bounds_pair(0, goal, phi_goal=0.0)
+    assert correct["cache_key_sha256"] == expected_key
+    for solve in solvers:
+        with pytest.raises(ValueError, match="precomputed_lower cache key mismatch"):
+            solve(0, goal, precomputed_lower=forged)
+        for field in ("L", "L_direct", "L_row", "status", "lower_bound_ms"):
+            tampered = correct.copy()
+            tampered[field] = "forged" if field == "status" else correct[field] + 1.0
+            with pytest.raises(ValueError, match="precomputed_lower cache key mismatch"):
+                solve(0, goal, precomputed_lower=tampered)
+        assert solve(0, goal, precomputed_lower=correct.copy())["L"] <= 0.1
+
+
+def test_b09_sparse_high_precision_oracle_with_tiny_exit_mass():
+    n = 66  # 65 reachable transient states and one goal.
+    chain = sp.diags(np.ones(n - 1), offsets=1, shape=(n, n), format="csr")
+    truth_matrix = chain.tolil()
+    truth_matrix[0, 0] = truth_matrix[0, 1] = 0.5
+    truth_matrix[-1, -1] = 1.0
+    weights = chain[:-1].tolil()
+    weights[0, 0], weights[0, 1] = 1.0, 2.0**-60
+    env = UnknownDiscreteKLEnv("Tiny exit", n, truth_matrix.tocsr(), np.full(n, 0.1), 0.1, 0.1, 1.0, 0.0)
+    goal = np.arange(n) == n - 1
+    with mpmath.workdps(100):
+        m = mpmath.mpf
+        exit_prob = m(2)**-60 / (1 + m(2)**-60)
+        self_prob = 1 - exit_prob
+        kl = self_prob * mpmath.log(2 * self_prob) + exit_prob * mpmath.log(2 * exit_prob)
+        truth = (m(0.1) + kl) / exit_prob + (n - 2) * m(0.1)
+        lo, hi = certify_true_policy_value_interval(env, weights.tocsr(), goal, 0.0, 0, endpoints=(float(truth),))
+        assert math.isfinite(lo) and math.isfinite(hi)
+        assert m(lo) <= truth <= m(hi)
+        assert hi - lo <= 2 * math.ulp(float(truth))
+
+
 def test_b10_explicit_improvement_rounds_and_separate_timings(monkeypatch):
     from learned_portal_phase3.kriging_green_certificates import multistep_certificates_and_spql as module
 
@@ -1427,6 +1531,36 @@ def test_b10_explicit_improvement_rounds_and_separate_timings(monkeypatch):
     assert full["lower_bound_ms"] == coarse["lower_bound_ms"] == lo["lower_bound_ms"]
     assert full["query_ms"] == full["policy_solve_ms"]
     assert default["query_ms"] == default["single_query_ms"]
+
+
+@pytest.mark.parametrize("dim", [2, 3])
+def test_b10_explicit_budget_is_shared_by_track2a_tables(monkeypatch, dim):
+    from learned_portal_phase3.kriging_green_certificates import multistep_certificates_and_spql as module
+
+    ds = _dataset_from_counts([[0, 50], [0, 10]])
+    coords = np.zeros((2, dim))
+    coords[1, 0] = 1.0
+    planner = KrigingGreenSPQLPlanner(
+        ds, regime="regime_b2_track2a", coords=coords, known_support_csr=ds.trans_counts,
+    )
+    assert planner.kg_row_table is not None
+    kg_radius = planner.kg_row_table.kl_radii_hi[0]
+    tabular_radius = planner.tabular_table.kl_radii_hi[0]
+    assert kg_radius != tabular_radius
+    radii_used = []
+    greedy_rows = module._greedy_rows
+
+    def capture(empirical, floors, radii, value, lam):
+        radii_used.extend(radii)
+        return greedy_rows(empirical, floors, radii, value, lam)
+
+    monkeypatch.setattr(module, "_greedy_rows", capture)
+    goal = np.array([False, True])
+    for budget, expected in ((1, [kg_radius]), (2, [kg_radius, tabular_radius])):
+        radii_used.clear()
+        result = planner.solve_full_resolution_policy(0, goal, improvement_rounds=budget)
+        assert result["effective_improvement_rounds"] == result["improvement_proposals_evaluated"] == budget
+        assert radii_used == expected
 
 
 def test_b08_confirmation_seed_roster_disjointness_and_protocol_schema(monkeypatch):
@@ -1522,6 +1656,7 @@ def test_b08_confirmation_seed_roster_disjointness_and_protocol_schema(monkeypat
 
 def test_b08_b09_sealed_learner_and_independent_verifier_end_to_end_synthetic(monkeypatch, tmp_path):
     import gzip
+    from io import BytesIO
     import weakref
 
     from learned_portal_phase3.kriging_green_certificates import (
@@ -1602,7 +1737,37 @@ def test_b08_b09_sealed_learner_and_independent_verifier_end_to_end_synthetic(mo
     assert runner._execute(output, 1, configuration=configuration) == manifest
     assert len(learner_envs) == 2
 
-    summary = verifier._verify(output, 1, configuration=configuration, min_wins=2)
+    # A second file-backed JSON read would see replacement bytes after hashing.
+    protected = {output / "protocol.json": {**protocol, "entropy_hex": "abcd"},
+                 output / "sealed_manifest.json": {**manifest, "files": {}}}
+    acquisition_ms = []
+    for spec in roster:
+        path = output / runner._artifact_names(spec)[0]
+        receipt = runner._load(path)
+        acquisition_ms.append(receipt["acquisition_ms"])
+        protected[path] = {**receipt, "acquisition_ms": 1e9}
+    bytes_reads = dict.fromkeys(protected, 0)
+    json_load = json.load
+    path_read_bytes = Path.read_bytes
+
+    def replaced_file_json(stream, *args, **kwargs):
+        name = getattr(stream, "name", None)
+        if isinstance(name, str) and Path(name) in protected:
+            stream = BytesIO(runner._json_bytes(protected[Path(name)]))
+        return json_load(stream, *args, **kwargs)
+
+    def read_snapshot(path):
+        if path in protected:
+            bytes_reads[path] += 1
+        return path_read_bytes(path)
+
+    with monkeypatch.context() as race:
+        race.setattr(json, "load", replaced_file_json)
+        race.setattr(Path, "read_bytes", read_snapshot)
+        summary = verifier._verify(output, 1, configuration=configuration, min_wins=2)
+    assert list(bytes_reads.values()) == [1] * len(protected)
+    assert [item["acquisition_ms"] for item in summary["per_map"]] == acquisition_ms
+    assert summary["sealed_manifest_sha256"] == runner._sha(output / "sealed_manifest.json")
     assert replayed_maps == [71, 72]
     assert summary["integrity_errors"] == 0, summary["integrity_error_details"]
     assert summary["zero_slack_violations"] == summary["undecided_checks"] == 0
@@ -1644,6 +1809,8 @@ def test_b08_b09_sealed_learner_and_independent_verifier_end_to_end_synthetic(mo
     for field, expected in (
         ("policy_csr", "policy"), ("selected_candidate", "frozen selection"),
         ("goal_mask_sha256", "task_specs"), ("U", "frozen selection"),
+        ("improvement_proposals_evaluated", "Improvement proposal count"),
+        ("effective_improvement_rounds", "Frozen solver rounds mismatch"),
     ):
         for path, content in original.items():
             path.write_bytes(content)
@@ -1659,6 +1826,9 @@ def test_b08_b09_sealed_learner_and_independent_verifier_end_to_end_synthetic(mo
             entry[field] = "row_robust" if entry[field] == "map" else "map"
         elif field == "goal_mask_sha256":
             receipt["task_specs"][0][field] = "0" * 64
+        elif field in ("improvement_proposals_evaluated", "effective_improvement_rounds"):
+            full = receipt["methods"][runner.TRACK_2A][runner.FULL][0]
+            full[field] = full["effective_improvement_rounds"] + 1
         else:
             entry[field] += 1.0
         runner._write(receipt_path, receipt)
@@ -1687,3 +1857,18 @@ def test_b08_b09_sealed_learner_and_independent_verifier_end_to_end_synthetic(mo
     assert verifier._upper_check((1.0, 2.0), 1.0) == "UNDECIDED"
     neighbor = math.nextafter(1.0, math.inf)
     assert any(1.0 < probe < neighbor for probe in verifier._escalation_endpoints([1.0], math.inf))
+
+    for path, content in original.items():
+        path.write_bytes(content)
+    monkeypatch.setattr(verifier, "certify_true_policy_value_interval", lambda *args, **kwargs: (-math.inf, math.inf))
+    result = verify()
+    assert result["confirmation"] == {"status": "FAIL", "full_roster_valid": True}
+    assert result["integrity_errors"] == result["zero_slack_violations"] == 0
+    assert result["undecided_checks"] > 0
+    verified_entry = runner._load(output / "map_71_verified.json")["methods"][runner.TRACK_2A][runner.COARSE][0]
+    assert "J" not in verified_entry
+    deployed = verified_entry["policies"]["deployed"]
+    assert deployed["support_and_properness"] == "PASS"
+    assert deployed["J_interval"] == [None, None]
+    assert deployed["optimality"] == "UNDECIDED"
+    assert set(deployed["upper_checks"].values()) == {"UNDECIDED"}

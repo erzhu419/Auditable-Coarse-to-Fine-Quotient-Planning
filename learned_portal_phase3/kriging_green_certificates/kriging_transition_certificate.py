@@ -46,6 +46,7 @@ from dataclasses import dataclass
 import math
 import time
 from typing import Optional, Tuple
+import warnings
 
 import numpy as np
 import scipy.linalg as la
@@ -298,7 +299,8 @@ def _psi_self_concordant_lo_vec(u: np.ndarray) -> np.ndarray:
         # On ul >= 0.1, ul - 1 + exp(-ul) >= 0.004837 > 0: enclose downward step-by-step
         um1_lo = np.nextafter(ul - 1.0, -float("inf"))
         num_lo = np.maximum(0.0, np.nextafter(um1_lo + exp_lo, -float("inf")))
-        den_hi = np.nextafter(ul_hi * ul_hi, float("inf"))
+        with np.errstate(over="ignore"):
+            den_hi = np.nextafter(ul_hi * ul_hi, float("inf"))
         quot_lo = np.where(np.isfinite(den_hi), np.nextafter(num_lo / den_hi, -float("inf")), 0.0)
         out[large] = np.maximum(0.0, np.nextafter(2.0 * quot_lo, -float("inf")))
     return out
@@ -440,8 +442,12 @@ def _fit_softmax_map(
         w_Phi = Phi_c[pos_w] * np.sqrt(m_edge[pos_w] * probs[pos_w])[:, None]
         H = (w_Phi.T @ w_Phi) + np.diag(inv_d)
         try:
-            step = la.solve(H, grad_F, assume_a="pos")
-        except la.LinAlgError:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", la.LinAlgWarning)
+                step = la.solve(H, grad_F, assume_a="pos")
+        except (la.LinAlgError, la.LinAlgWarning):
+            break
+        if not np.all(np.isfinite(step)):
             break
         cur_F = ell - 0.5 * float(np.dot(theta, inv_d * theta))
         alpha = 1.0
@@ -699,13 +705,15 @@ def _project_ellipsoid_on_edge_table(
             local_curv_hi = np.nextafter(psi_up * lam_loc, np.inf)
         use_local = ~nominal_underflow & np.isfinite(local_curv_hi)
         eff_curv_hi = np.where(use_local, np.minimum(lam_bohn, local_curv_hi), lam_bohn)
-        r_param = np.nextafter(0.5 * (R_ell * R_ell) * eff_curv_hi, float("inf"))
-        if eps_f > 0.0 or eps_kl_eff > 0.0:
-            r_tot = np.nextafter(r_param + eps_f * np.sqrt(2.0 * r_param) + eps_kl_eff, float("inf"))
-        else:
-            r_tot = r_param
         eps_pad = (16.0 + 8.0 * kd) * U_MACH_F64
-        r_model[r_kd] = np.nextafter(r_tot + 2.0 * eps_pad * (1.0 + 2.0 * kd + r_tot), float("inf"))
+        with np.errstate(over="ignore", invalid="ignore"):
+            r_param = np.nextafter(0.5 * (R_ell * R_ell) * eff_curv_hi, float("inf"))
+            r_tot = r_param
+            if eps_f > 0.0 or eps_kl_eff > 0.0:
+                r_tot = np.nextafter(r_param + eps_f * np.sqrt(2.0 * r_param) + eps_kl_eff, float("inf"))
+            r_model[r_kd] = np.nextafter(r_tot + 2.0 * eps_pad * (1.0 + 2.0 * kd + r_tot), float("inf"))
+        if not np.all(np.isfinite(r_model[r_kd])):
+            raise FloatingPointError("Unverified radius–curvature product")
 
         # (a) Exact Log-Sum-Exp Pairwise Softmax Floor & Ceiling (ZERO +700 / -745 clipping!)
         l_grp = logits_hat[e_grid]
@@ -1059,21 +1067,37 @@ def build_kriging_transition_certificate(
         return tabular_fallback("uncertified_whitening", keep_support=True)
 
     # 1. Fit MAP estimate theta_hat on conditional/full model counts (k_model_eff, v_model_eff)
-    theta_hat, ell_hat, probs_hat, grad_F_hat = _fit_softmax_map(
-        edge_table, k_model_eff, v_model_eff, inv_sigma0_diag=inv_sigma0_diag
-    )
-    theta_hat_mahal = _up2(float(np.linalg.norm(theta_hat / prior_std_vec)))
+    try:
+        with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
+            theta_hat, ell_hat, probs_hat, grad_F_hat = _fit_softmax_map(
+                edge_table, k_model_eff, v_model_eff, inv_sigma0_diag=inv_sigma0_diag
+            )
+            theta_hat_mahal = _up2(float(np.linalg.norm(theta_hat / prior_std_vec)))
+    except FloatingPointError:
+        return tabular_fallback("unverified_softmax_fit", keep_support=True)
+    if not (math.isfinite(ell_hat) and math.isfinite(theta_hat_mahal)
+            and all(np.all(np.isfinite(x)) for x in (theta_hat, probs_hat, grad_F_hat))):
+        return tabular_fallback("unverified_softmax_fit", keep_support=True)
 
     # 2. Exact Bohning global PSD curvature bound H_ub
     H_ub, frob_err_ub = compute_bohning_global_hessian_bound(edge_table, v_model_eff)
-    S_Hub_S = (prior_std_vec[:, None] * H_ub) * prior_std_vec[None, :]
-    S_Hub_S = 0.5 * (S_Hub_S + S_Hub_S.T)
-    max_s_sq = float(np.max(prior_std_vec)) ** 2
-    eig_ub = np.maximum(la.eigvalsh(S_Hub_S), 0.0)
-    eig_ub_hi = np.nextafter(
-        eig_ub + max_s_sq * frob_err_ub + 64.0 * p_tot * U_MACH_F64 * (1.0 + float(np.max(eig_ub))),
-        float("inf"),
-    )
+    with np.errstate(over="ignore", invalid="ignore"):
+        S_Hub_S = (prior_std_vec[:, None] * H_ub) * prior_std_vec[None, :]
+        S_Hub_S = 0.5 * (S_Hub_S + S_Hub_S.T)
+        hub_pad = np.square(np.max(prior_std_vec)) * frob_err_ub
+    if not (np.all(np.isfinite(S_Hub_S)) and math.isfinite(hub_pad)):
+        return tabular_fallback("unverified_prior_hessian", keep_support=True)
+    try:
+        eig_ub = np.maximum(la.eigvalsh(S_Hub_S), 0.0)
+    except la.LinAlgError:
+        return tabular_fallback("unverified_prior_hessian", keep_support=True)
+    with np.errstate(over="ignore", invalid="ignore"):
+        eig_ub_hi = np.nextafter(
+            eig_ub + hub_pad + 64.0 * p_tot * U_MACH_F64 * (1.0 + float(np.max(eig_ub))),
+            float("inf"),
+        )
+    if not np.all(np.isfinite(eig_ub_hi)):
+        return tabular_fallback("unverified_prior_hessian", keep_support=True)
     logdet_terms = np.nextafter(np.log1p(eig_ub_hi), float("inf"))
     logdet_hub_hi = _up2(float(np.sum(logdet_terms)) * (1.0 + (p_tot + 4.0) * U_MACH_F64))
 
@@ -1097,10 +1121,12 @@ def build_kriging_transition_certificate(
     tau_bar_hi = _up2(
         math.log(1.0 / delta_b)
         + 0.5 * logdet_hub_hi
-        + 0.5 * (float(B_theta) ** 2)
+        + 0.5 * float(B_theta) * float(B_theta)
         + mis_budget_hi
         + ell_round_pad
     )
+    if not math.isfinite(tau_bar_hi):
+        return tabular_fallback("unverified_mixture_threshold", keep_support=True)
 
     # 4. Self-concordant Fisher curvature P_cert with SVD-certified triangular whitening (`Closes Finding 10b`)
     m_starts = M_csr.indptr[:-1]
@@ -1132,10 +1158,14 @@ def build_kriging_transition_certificate(
             np.inf,
         )
         omega0_rows[r_kd] = np.amax(prior_dist, axis=(1, 2))
-    delta_ball_rows_hi = np.nextafter(_up1(theta_hat_mahal + float(B_theta)) * omega0_rows, float("inf"))
+    with np.errstate(over="ignore", invalid="ignore"):
+        delta_ball_rows_hi = np.nextafter(_up1(theta_hat_mahal + float(B_theta)) * omega0_rows, float("inf"))
+    if not np.all(np.isfinite(delta_ball_rows_hi)):
+        return tabular_fallback("uncertified_whitening", keep_support=True)
 
     min_inv_s0 = float(np.min(inv_sigma0_diag))
-    fisher_rows = vis_m_mask & ~np.logical_or.reduceat(probs_hat < np.finfo(float).tiny, m_starts)
+    nominal_underflow = np.logical_or.reduceat(probs_hat < np.finfo(float).tiny, m_starts)
+    fisher_rows = vis_m_mask & ~nominal_underflow
     c_rows = np.where(fisher_rows, 0.85, 0.0)
     c_curv = 0.0
     L_P: Optional[np.ndarray] = None
@@ -1196,7 +1226,10 @@ def build_kriging_transition_certificate(
             d_tot = _pairwise_whitened_distances(U_grp, u_err_cand[e_vis])
             omega_rows[r_kd[vis_kd]] = np.amax(d_tot, axis=(1, 2))
 
-        delta_ell_hi = np.nextafter(R_cand * omega_rows, float("inf"))
+        with np.errstate(over="ignore", invalid="ignore"):
+            delta_ell_hi = np.nextafter(R_cand * omega_rows, float("inf"))
+        if not np.all(np.isfinite(delta_ell_hi)):
+            return tabular_fallback("uncertified_whitening", keep_support=True)
         delta_rows_hi = np.minimum(delta_ball_rows_hi, delta_ell_hi)
         c_allowed = np.where(vis_m_mask, _psi_self_concordant_lo_vec(delta_rows_hi), 0.0)
         if np.all(c_rows <= c_allowed):
@@ -1218,14 +1251,23 @@ def build_kriging_transition_certificate(
         R_ell = _up2(g_pinv_hi + math.sqrt(_up1(g_pinv_hi * g_pinv_hi + 2.0 * _up1(tau_bar_hi + 1e-11))))
         U_whitened, u_whitened_err = solve_whitened_with_residual_bound(L_P, Phi.T, sigma_min_LP_lo)
 
-    if not (math.isfinite(R_ell) and np.all(np.isfinite(u_whitened_err))):
+    if not (math.isfinite(R_ell) and np.all(np.isfinite(U_whitened)) and np.all(np.isfinite(u_whitened_err))):
         return tabular_fallback("uncertified_whitening", keep_support=True)
 
     # 5. Project certified ellipsoid onto M_csr (`N(i)` in 2A, `S_1(i)` in 2B)
-    p_lo_model, p_hi_model, r_model, delta_rows_cert_hi = _project_ellipsoid_on_edge_table(
-        edge_table, theta_hat, probs_hat, U_whitened, u_whitened_err,
-        R_ell, delta_ball_rows_hi, eps_f, eps_kl_eff,
-    )
+    try:
+        with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
+            p_lo_model, p_hi_model, r_model, delta_rows_cert_hi = _project_ellipsoid_on_edge_table(
+                edge_table, theta_hat, probs_hat, U_whitened, u_whitened_err,
+                R_ell, delta_ball_rows_hi, eps_f, eps_kl_eff,
+            )
+    except (FloatingPointError, la.LinAlgError):
+        return tabular_fallback("unverified_ellipsoid_projection", keep_support=True)
+    # A deliberate infinite Row-KL radius disables that row when nominal probabilities underflow.
+    if not (all(np.all(np.isfinite(x)) for x in (p_lo_model, p_hi_model, delta_rows_cert_hi))
+            and np.all(p_lo_model <= p_hi_model)
+            and np.all(np.isfinite(r_model) | (nominal_underflow & np.isposinf(r_model)))):
+        return tabular_fallback("unverified_ellipsoid_projection", keep_support=True)
 
     # 6. Assemble unconditional edge bounds `[p_lo_int, p_hi_int]` on S_csr & RowKLConfidenceTable
     s_starts = S_csr.indptr[:-1]

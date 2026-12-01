@@ -389,6 +389,16 @@ def compute_kriging_cost_bounds(
         return fallback("unverified_cost_arithmetic")
 
 
+def _gof_ratio(residual: float, threshold: float) -> float:
+    if not (math.isfinite(residual) and math.isfinite(threshold)):
+        raise FloatingPointError("Nonfinite GoF residual or threshold")
+    if threshold == 0.0:
+        return math.inf if residual > 0.0 else 0.0
+    scale = max(residual, threshold)
+    denominator = threshold / scale
+    return (residual / scale) / denominator if denominator > 0.0 else math.inf
+
+
 def _compute_kriging_cost_band(
     Psi_arr, v_cnt, c_sums, q_min, q_max, q_mid, sigma_q, span, eps_vec,
     q_lo_kt, q_hi_kt, B_q, eps_trunc_q, lam_reg, delta_cost, delta_kg, delta_kt,
@@ -555,6 +565,7 @@ def _compute_kriging_cost_band(
 
     # (GoF Check 1) Self-normalized V_T-ellipsoid distance from w_hat to declared RKHS ball {||w||_2 <= B_q}
     w_ball_ratio = 0.0
+    w_ball_exceeded = False
     if len(vis_idx) > 0 and float(_scaled_row_l2_hi(w_hat)) > float(B_q) + 1e-12:
         eig_V, Q_V = la.eigh(V_hat)
         eig_V = np.maximum(eig_V, float(lam_reg))
@@ -587,13 +598,15 @@ def _compute_kriging_cost_band(
             + err_b_norm
             + 1e-9 * (1.0 + dist_vt)
         )
-        w_ball_ratio = dist_vt / max(allow_vt, 1e-300)
+        w_ball_exceeded = dist_vt > allow_vt
+        w_ball_ratio = _gof_ratio(dist_vt, allow_vt)
         max_patch_ratio = max(max_patch_ratio, w_ball_ratio)
 
     # (GoF Check 2) Patch-aggregated sub-Gaussian mean residual audit (active whether or not KT is intersected!)
     patch_ids = _deterministic_audit_patches(Psi_arr, coords_for_audit_patches, n_patches=32)
     uniq_p = np.unique(patch_ids)
     n_p_tot = max(1, len(uniq_p))
+    patch_exceeded = False
     for pid in uniq_p:
         pm = (patch_ids == pid) & vis
         if not np.any(pm):
@@ -625,9 +638,9 @@ def _compute_kriging_cost_band(
         log_b = math.log(2.0 * n_p_tot * m_patch * (m_patch + 1.0) / float(delta_gof_audit))
         noise_allow = span * math.sqrt(0.5 * m_patch * log_b)
         thresh_tot = allowed_bias + noise_allow
-        ratio = abs(s_obs - s_pred) / max(thresh_tot, 1e-300)
-        if ratio > max_patch_ratio:
-            max_patch_ratio = float(ratio)
+        residual = abs(s_obs - s_pred)
+        patch_exceeded |= residual > thresh_tot
+        max_patch_ratio = max(max_patch_ratio, _gof_ratio(residual, thresh_tot))
 
     if intersect_tabular_kt and q_lo_kt is not None and q_hi_kt is not None:
         empty_mask = (q_lo_kg > q_hi_kt) | (q_hi_kg < q_lo_kt)
@@ -664,7 +677,7 @@ def _compute_kriging_cost_band(
                     max_patch_ratio = max(max_patch_ratio, 1.0 + math.sqrt(2.0 * dual_lb))
                     break
 
-        if enable_gof_gate and (n_empty > 0 or tube_infeasible or max_patch_ratio > 1.0):
+        if enable_gof_gate and (n_empty > 0 or tube_infeasible or w_ball_exceeded or patch_exceeded):
             gof_passed = False
             gof_fallback = True
             reasons = []
@@ -672,9 +685,9 @@ def _compute_kriging_cost_band(
                 reasons.append(f"empty_state_intersections={n_empty}")
             if tube_infeasible:
                 reasons.append("kt_tube_rkhs_ball_infeasible")
-            if w_ball_ratio > 1.0:
+            if w_ball_exceeded:
                 reasons.append(f"rkhs_ball_vt_ratio={w_ball_ratio:.3f}>1")
-            if max_patch_ratio > 1.0 and not tube_infeasible and w_ball_ratio <= 1.0:
+            if patch_exceeded and not tube_infeasible and not w_ball_exceeded:
                 reasons.append(f"patch_residual_ratio={max_patch_ratio:.3f}>1")
             gof_reason = ";".join(reasons)
             q_lo_final = q_lo_kt.copy()
@@ -687,13 +700,13 @@ def _compute_kriging_cost_band(
                 q_lo_final = np.where(bad, q_lo_kt, q_lo_final)
                 q_hi_final = np.where(bad, q_hi_kt, q_hi_final)
     else:
-        if enable_gof_gate and max_patch_ratio > 1.0:
+        if enable_gof_gate and (w_ball_exceeded or patch_exceeded):
             gof_passed = False
             gof_fallback = True
             reasons = []
-            if w_ball_ratio > 1.0:
+            if w_ball_exceeded:
                 reasons.append(f"rkhs_ball_vt_ratio={w_ball_ratio:.3f}>1")
-            if max_patch_ratio > 1.0 and w_ball_ratio <= 1.0:
+            if patch_exceeded and not w_ball_exceeded:
                 reasons.append(f"patch_residual_ratio={max_patch_ratio:.3f}>1")
             gof_reason = ";".join(reasons)
             # Fail closed to bounded cost range [q_min, q_max] when tabular KT intersection was disabled!
@@ -703,7 +716,7 @@ def _compute_kriging_cost_band(
             q_lo_final = q_lo_kg.copy()
             q_hi_final = q_hi_kg.copy()
 
-    if not (math.isfinite(max_patch_ratio) and math.isfinite(logdet_ratio_hi) and math.isfinite(beta_noise_hi)):
+    if not (math.isfinite(logdet_ratio_hi) and math.isfinite(beta_noise_hi)):
         raise FloatingPointError("Nonfinite cost diagnostic")
     return KrigingCostCertificate(
         n_states=N,

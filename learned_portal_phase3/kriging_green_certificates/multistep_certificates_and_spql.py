@@ -39,12 +39,14 @@ import os
 for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
     os.environ[_k] = "1"
 
+from collections import deque
 from dataclasses import replace
 import base64
 import hashlib
 import json
 import math
 import time
+from types import MappingProxyType
 from typing import Dict, Optional, Tuple
 import warnings
 import zlib
@@ -1104,6 +1106,7 @@ def _mp_true_value_interval(rows, states, gm, q, lam, phi, start, optimal, refer
     iv_lam = iv.mpf(float(lam))
     matrix_rows = []
     b = []
+    exit_mass = []
     for i, state in enumerate(states):
         a, e = rows.indptr[i:i+2]
         cols = rows.indices[a:e]
@@ -1117,6 +1120,9 @@ def _mp_true_value_interval(rows, states, gm, q, lam, phi, start, optimal, refer
             coefficients = [p / mass for p in probabilities]
             kl = sum((p * iv.ln(p / iv.mpf(float(base))) for p, base in zip(coefficients, reference[a:e])), iv.mpf(0))
             b.append(iv.mpf(float(q[state])) + iv_lam * kl)
+            if n > 64:
+                # Sum the exact non-self exit weights, including transitions to the goal.
+                exit_mass.append(sum((p for p, j in zip(probabilities, cols) if j != state), iv.mpf(0)) / mass)
         matrix_rows.append([(int(local[j]), p) for j, p in zip(cols, coefficients) if local[j] >= 0])
 
     with mp.workdps(100):
@@ -1137,12 +1143,19 @@ def _mp_true_value_interval(rows, states, gm, q, lam, phi, start, optimal, refer
             else:
                 ri, ci, data = [], [], []
                 for i, edges in enumerate(matrix_rows):
+                    diagonal = mp.mpf(1) if optimal else midpoint(exit_mass[i])
                     for j, p in edges:
-                        ri.append(i)
-                        ci.append(j)
-                        data.append(float(midpoint(p)))
-                matrix = sp.csc_matrix((data, (ri, ci)), shape=(n, n))
-                lu = spla.splu(sp.eye(n, format="csc") - matrix)
+                        if j != i:
+                            ri.append(i)
+                            ci.append(j)
+                            data.append(-float(midpoint(p)))
+                        elif optimal:
+                            diagonal -= midpoint(p)
+                    ri.append(i)
+                    ci.append(i)
+                    data.append(float(diagonal))
+                system = sp.csc_matrix((data, (ri, ci)), shape=(n, n))
+                lu = spla.splu(system)
                 t = [mp.mpf(float(x)) for x in lu.solve(np.ones(n))]
                 proposal = [mp.mpf(float(x)) for x in lu.solve(np.array([float(midpoint(x)) for x in b]))]
                 for _ in range(2):
@@ -1814,7 +1827,9 @@ def solve_multistep_optimistic_lower_bound(
 
     n_howard = min(int(howard_iters), 5) if n_ext >= 2500 else min(int(howard_iters), 12)
     for _ in range(n_howard):
-        V[ext_r] = np.where(z_full[ext_r] > 1e-300, -float(lam) * np.log(np.minimum(z_full[ext_r], 1.0)), V[ext_r])
+        z_transient = z_full[ext_r]
+        pos = z_transient > 1e-300
+        V[ext_r[pos]] = -float(lam) * np.log(np.minimum(z_transient[pos], 1.0))
         v_nb = V[cols]
         v_min = np.minimum.reduceat(v_nb, starts)
         w_e = np.where(np.isfinite(v_nb), np.exp(-np.maximum(0.0, v_nb - v_min[row_ids]) / float(lam)), 0.0)
@@ -2140,9 +2155,8 @@ def solve_kriging_green_robust_policy(
     *,
     stop_on_stall: bool = True,
 ) -> dict:
-    """Runs robust Bellman policy improvement on the active confidence table (`kg_row_table` when
-    GoF passed and `s0` is backward-reachable on `kg_row_table`, else `tabular_table`), certifying
-    every candidate via `evaluate_kriging_green_policy_upper_bound`.
+    """Shares the robust Bellman proposal budget across eligible confidence tables,
+    certifying every candidate via `evaluate_kriging_green_policy_upper_bound`.
     """
     t0 = time.perf_counter()
     gm = np.asarray(goal_mask, dtype=bool)
@@ -2180,12 +2194,9 @@ def solve_kriging_green_robust_policy(
     res["Pi_ext_csr"] = anchor
     res["solver_status"] = "retained_anchor"
 
-    cand_tables = [kg_row_table, tabular_table] if kg_row_table is not None else [tabular_table]
     ext = np.flatnonzero(~gm)
 
-    for opt_table in cand_tables:
-        if opt_table is None:
-            continue
+    def improve_on_table(opt_table):
         base_pi = res["Pi_ext_csr"]
         deg_a = np.zeros(N, dtype=np.int64)
         deg_a[ext] = np.diff(base_pi.indptr)
@@ -2193,18 +2204,18 @@ def solve_kriging_green_robust_policy(
         reached = breadth_first_order(anchor_graph, s0, directed=True, return_predecessors=False)
         active = np.sort(reached[~gm[reached]])
         if len(active) == 0:
-            continue
+            return False
 
         reach_opt = backward_reachable_mask(opt_table.P_hat_csr, gm)
         opt_valid_rows = (~gm) & reach_opt & np.isfinite(opt_table.kl_radii_hi) & (np.diff(opt_table.P_hat_csr.indptr) > 0)
         if not bool(opt_valid_rows[s0]):
-            continue
+            return False
         if np.all(opt_valid_rows[active]):
             active = np.flatnonzero(opt_valid_rows)
         else:
             active = active[opt_valid_rows[active]]
             if len(active) == 0:
-                continue
+                return False
 
         rows = np.searchsorted(ext, active)
         empirical = opt_table.P_hat_csr[active].tocsr()
@@ -2217,60 +2228,62 @@ def solve_kriging_green_robust_policy(
         untouched.eliminate_zeros()
 
         cur_sub = base_pi[rows].tocsr()
-        for _ in range(int(improvement_rounds)):
-            c_tab_a = _row_step_costs_from_table(tabular_table, active, cur_sub, float(lam), outward_round=False)
-            if kg_row_table is not None:
-                c_kg_a = _row_step_costs_from_table(kg_row_table, active, cur_sub, float(lam), outward_round=False)
-                c_eval = np.minimum(c_tab_a, c_kg_a)
-            else:
-                c_eval = c_tab_a
-            if not np.all(np.isfinite(c_eval)):
-                break
-            off = cur_sub[:, active].tocsr()
-            off.setdiag(0.0)
-            off.eliminate_zeros()
-            outgoing = np.asarray(off.sum(axis=1)).ravel() + np.asarray(cur_sub[:, gm].sum(axis=1)).ravel()
-            if np.any(outgoing <= 0.0):
-                break
-            Sys = (sp.diags(outgoing, format="csr") - off).tocsc()
-            try:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("error")
-                    v_act = spla.spsolve(Sys, c_eval)
-            except Exception:
-                break
-            if not np.all(np.isfinite(v_act)) or float(np.min(v_act)) < -1e-9:
-                break
-            V_full = np.full(N, float("inf"), dtype=float)
-            V_full[gm] = 0.0
-            V_full[active] = np.maximum(0.0, v_act)
+        c_tab_a = _row_step_costs_from_table(tabular_table, active, cur_sub, float(lam), outward_round=False)
+        if kg_row_table is not None:
+            c_kg_a = _row_step_costs_from_table(kg_row_table, active, cur_sub, float(lam), outward_round=False)
+            c_eval = np.minimum(c_tab_a, c_kg_a)
+        else:
+            c_eval = c_tab_a
+        if not np.all(np.isfinite(c_eval)):
+            return False
+        off = cur_sub[:, active].tocsr()
+        off.setdiag(0.0)
+        off.eliminate_zeros()
+        outgoing = np.asarray(off.sum(axis=1)).ravel() + np.asarray(cur_sub[:, gm].sum(axis=1)).ravel()
+        if np.any(outgoing <= 0.0):
+            return False
+        Sys = (sp.diags(outgoing, format="csr") - off).tocsc()
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                v_act = spla.spsolve(Sys, c_eval)
+        except Exception:
+            return False
+        if not np.all(np.isfinite(v_act)) or float(np.min(v_act)) < -1e-9:
+            return False
+        V_full = np.full(N, float("inf"), dtype=float)
+        V_full[gm] = 0.0
+        V_full[active] = np.maximum(0.0, v_act)
 
-            try:
-                improved = _greedy_rows(empirical, floors, opt_table.kl_radii_hi[active], V_full, float(lam))
-            except Exception:
-                break
+        try:
+            improved = _greedy_rows(empirical, floors, opt_table.kl_radii_hi[active], V_full, float(lam))
+        except Exception:
+            return False
 
-            degrees = np.zeros(len(ext), dtype=np.int64)
-            degrees[rows] = np.diff(improved.indptr)
-            proposal = sp.csr_matrix((improved.data, improved.indices, np.r_[0, degrees.cumsum()]), shape=base_pi.shape) + untouched
-            proposal.sum_duplicates()
-            proposal.sort_indices()
-            res["iterations"] += 1
+        degrees = np.zeros(len(ext), dtype=np.int64)
+        degrees[rows] = np.diff(improved.indptr)
+        proposal = sp.csr_matrix((improved.data, improved.indices, np.r_[0, degrees.cumsum()]), shape=base_pi.shape) + untouched
+        proposal.sum_duplicates()
+        proposal.sort_indices()
+        res["iterations"] += 1
 
-            u_prop, _ = evaluate_kriging_green_policy_upper_bound(
-                tabular_table, kg_row_table, proposal, gm, phi_goal, s0, lam, outward_higham_certify=True
-            )
-            if not np.isfinite(u_prop) or u_prop >= res["hi"]:
-                if stop_on_stall:
-                    break
-                continue
-            res["Pi_ext_csr"] = proposal
-            res["hi"] = u_prop
-            res["accepted_iterations"] += 1
-            res["solver_status"] = "kriging_green_robust_policy"
-            cur_sub = improved
-        if res["accepted_iterations"] > 0:
-            break
+        u_prop, _ = evaluate_kriging_green_policy_upper_bound(
+            tabular_table, kg_row_table, proposal, gm, phi_goal, s0, lam, outward_higham_certify=True
+        )
+        if not np.isfinite(u_prop) or u_prop >= res["hi"]:
+            return not stop_on_stall
+        res["Pi_ext_csr"] = proposal
+        res["hi"] = u_prop
+        res["accepted_iterations"] += 1
+        res["solver_status"] = "kriging_green_robust_policy"
+        return True
+
+    cand_tables = deque(table for table in (kg_row_table, tabular_table) if table is not None)
+    budget = int(improvement_rounds)
+    while cand_tables and res["iterations"] < budget:
+        opt_table = cand_tables.popleft()
+        if improve_on_table(opt_table):
+            cand_tables.append(opt_table)
 
     res["query_ms"] = 1000.0 * (time.perf_counter() - t0)
     return res
@@ -2630,6 +2643,7 @@ class KrigingGreenSPQLPlanner:
             support_hash = _json_sha256([list(support.shape), _canonical_policy_sha256(support)])
         self.effective_config.update(coords_sha256=coords_hash, known_support_sha256=support_hash)
         self.config_sha256 = _json_sha256(self.effective_config)
+        self._lower_cache = {}
         self.offline_init_ms = 1000.0 * (time.perf_counter() - t0)
 
     def _setup_tabular_lower_support(
@@ -2688,15 +2702,21 @@ class KrigingGreenSPQLPlanner:
 
     def _resolve_lower_cache(self, precomputed_lower, s0, goal_mask, phi_goal, include_row_kl_bound):
         if precomputed_lower is None:
-            return self.certify_lower_bounds_pair(s0, goal_mask, phi_goal, bool(include_row_kl_bound))
+            mode = bool(include_row_kl_bound)
+            key = self._lower_cache_key(s0, goal_mask, phi_goal, mode)
+            return self._compute_lower_bounds_pair(s0, goal_mask, phi_goal, mode, key)
         if include_row_kl_bound is None:
             # Historically a supplied result selected its own lower-bound
             # mode. An explicit mode still has to match the sealed result.
             include_row_kl_bound = precomputed_lower.get("include_row_kl_bound", False)
         expected = self._lower_cache_key(s0, goal_mask, phi_goal, include_row_kl_bound)
-        if precomputed_lower.get("cache_key_sha256") != expected:
+        issued = self._lower_cache.get(expected)
+        if precomputed_lower.get("cache_key_sha256") != expected or issued is None or any(
+            type(precomputed_lower.get(field)) is not type(value) or precomputed_lower[field] != value
+            for field, value in issued.items()
+        ):
             raise ValueError("precomputed_lower cache key mismatch for this planner and query.")
-        return precomputed_lower
+        return issued
 
     def certify_lower_bounds_pair(
         self,
@@ -2707,10 +2727,18 @@ class KrigingGreenSPQLPlanner:
     ) -> dict:
         """Computes `L_direct` (polymatroid box+simplex water-filling) and optionally `L_row`
         (multi-step Row-KL weak-dual lower bound), returning `L = max(L_direct, L_row)` on the shared event.
+        Repeated issuance for the same query returns a copy of the original result and timing.
         """
         gm = np.asarray(goal_mask, dtype=bool)
-        t0 = time.perf_counter()
         cache_key = self._lower_cache_key(s0, gm, phi_goal, include_row_kl_bound)
+        issued = self._lower_cache.get(cache_key)
+        if issued is None:
+            result = self._compute_lower_bounds_pair(s0, gm, phi_goal, include_row_kl_bound, cache_key)
+            issued = self._lower_cache.setdefault(cache_key, MappingProxyType(result))
+        return dict(issued)
+
+    def _compute_lower_bounds_pair(self, s0, gm, phi_goal, include_row_kl_bound, cache_key):
+        t0 = time.perf_counter()
 
         def result(L, direct, row, status):
             return {"L": L, "L_direct": direct, "L_row": row, "status": status,
@@ -3042,6 +3070,7 @@ class KrigingGreenSPQLPlanner:
                 "U_tabular_row": float(phi_goal), "U_struct_row": float(phi_goal),
                 "info_row": {}, "info_map": {},
                 "effective_improvement_rounds": 0,
+                "improvement_proposals_evaluated": 0,
                 **_query_timing(t0, lo_info, precomputed_lower is not None),
             }
 

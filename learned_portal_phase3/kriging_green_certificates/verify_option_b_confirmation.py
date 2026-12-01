@@ -35,9 +35,9 @@ from .multistep_certificates_and_spql import (
 from .run_option_b_confirmation import (
     CANDIDATES, CE, COARSE, FULL, KNOWN, LOWERS, METHOD_MODES, OPTION_A, RADIUS,
     TASKS, TIMINGS, TRACK_2A, TRACK_2B, UPPERS,
-    _artifact_names, _atomic_file, _ce_config, _configuration, _directory_lock,
-    _json_sha256, _load, _load_protocol, _map_file_hashes, _map_fingerprints, _option_a_config,
-    _parallel_maps, _public_radius, _read_json, _require, _seal_value, _sha,
+    _artifact_names, _atomic_file, _bytes_sha, _ce_config, _configuration, _directory_lock,
+    _json_bytes, _json_sha256, _load_protocol, _map_fingerprints, _option_a_config,
+    _parallel_maps, _public_radius, _read_json, _read_json_bytes, _require, _seal_value, _sha,
     _split_diagnostics, _write,
 )
 
@@ -69,8 +69,10 @@ def _upper_check(interval, upper):
     return VIOLATION if lo > upper else UNDECIDED
 
 
-def _checked_interval(interval):
+def _checked_interval(interval, *, allow_unresolved=False):
     lo, hi = map(float, interval)
+    if allow_unresolved and (lo, hi) == (-math.inf, math.inf):
+        return lo, hi
     _require(math.isfinite(lo) and math.isfinite(hi) and lo <= hi,
              "Non-finite or unordered oracle interval")
     return lo, hi
@@ -181,7 +183,11 @@ def _task_claims(name, mode, entry, method, task_spec, fixed):
     _require(entry["cache_key_sha256"] == cache_key, "Lower-bound cache binding mismatch")
     rounds, wanted = (("effective_improvement_rounds", fixed["full_improvement_rounds"]) if mode == FULL
                       else ("effective_polish_rounds", fixed["coarse_polish_rounds"]))
-    _require(entry[rounds] == wanted, "Frozen solver rounds mismatch")
+    _require(type(entry[rounds]) is int and entry[rounds] == wanted, "Frozen solver rounds mismatch")
+    if mode == FULL:
+        proposals = entry["improvement_proposals_evaluated"]
+        _require(type(proposals) is int and 0 <= proposals <= entry[rounds],
+                 "Improvement proposal count exceeds frozen solver rounds or is invalid")
     _require(type(entry["one_step_lower_fallback"]) is bool, "Missing lower-bound fallback flag")
 
     breakdown = entry["candidate_breakdown"]
@@ -284,7 +290,7 @@ def _audit_task(env, true_support, task_spec, gm, records, archive, errors, coun
             if admissible:
                 policy_audit["J_interval"] = _checked_interval(certify_true_policy_value_interval(
                     env, pi, gm, 0.0, s0, endpoints=_escalation_endpoints(endpoints, math.inf),
-                ))
+                ), allow_unresolved=True)
         except AUDIT_ERRORS as exc:
             errors.append(f"{label} policy {digest}: {type(exc).__name__}: {exc}")
 
@@ -309,20 +315,25 @@ def _audit_task(env, true_support, task_spec, gm, records, archive, errors, coun
             if "J_interval" not in audit:
                 continue
             interval = audit["J_interval"]
+            unresolved = interval == (-math.inf, math.inf)
             # Properness and admissibility give V* <= J. Also require the two oracle
             # enclosures to be consistent with that ordering.
-            optimality = PASS if optimum[0] <= interval[1] else VIOLATION
+            optimality = UNDECIDED if unresolved else (PASS if optimum[0] <= interval[1] else VIOLATION)
             upper_checks = {key: _upper_check(interval, value)
                             for key, value in record["uppers"][role].items() if value is not None}
             counts[optimality] += 1
             counts.update(upper_checks.values())
-            verified_policy.update(J_interval=list(interval), optimality=optimality, upper_checks=upper_checks)
+            verified_policy.update(J_interval=[None, None] if unresolved else list(interval),
+                                   optimality=optimality, upper_checks=upper_checks)
             if role == record["deployment"]:
+                if "U" in entry:
+                    entry["W"] = entry["U"] - entry["L"]
+                if unresolved:
+                    continue
                 cost = _midpoint(interval)
                 entry.update(J=cost, regret=cost - _midpoint(optimum))
                 if "U" in entry:
                     entry["U_minus_J"] = entry["U"] - cost
-                    entry["W"] = entry["U"] - entry["L"]
 
 
 def _verify_map(spec, *, output, protocol, protocol_sha256, file_hashes):
@@ -333,11 +344,14 @@ def _verify_map(spec, *, output, protocol, protocol_sha256, file_hashes):
     result = {**spec, "integrity_error_details": errors, "methods": {}, "cost_witnesses": {},
               "sealed_artifact_sha256": {name: file_hashes[name] for name in (receipt_name, archive_name)}}
     try:
-        _require(all(_sha(output / name) == file_hashes[name] for name in (receipt_name, archive_name)),
-                 "Sealed map changed before verification")
-        receipt = _load(output / receipt_name)
+        raw = (output / receipt_name).read_bytes()
+        _require(_bytes_sha(raw) == file_hashes[receipt_name], "Sealed map receipt SHA-256 mismatch")
+        receipt = _read_json_bytes(raw)
         _require(receipt["protocol_sha256"] == protocol_sha256
                  and all(receipt[key] == value for key, value in spec.items()), "Map receipt binding mismatch")
+        _require(receipt["sealed_policies_archive"] == archive_name
+                 and receipt["sealed_policies_archive_sha256"] == file_hashes[archive_name]
+                 and _sha(output / archive_name) == file_hashes[archive_name], "Map archive binding mismatch")
         with gzip.open(output / archive_name, "rb") as stream:
             archive = _read_json(stream)
         _require(type(archive) is dict and len(archive) == receipt["sealed_policy_count"],
@@ -745,17 +759,19 @@ def _verify(output, max_workers=8, *, configuration=_configuration, min_wins=7):
         manifest_sha = None
         try:
             protocol, protocol_sha256 = _load_protocol(output, configuration)
-            manifest_sha = _sha(manifest_path)
-            manifest = _load(manifest_path)
-            file_hashes = _map_file_hashes(output, protocol["map_specs"], protocol_sha256)
+            raw = manifest_path.read_bytes()
+            manifest_sha = _bytes_sha(raw)
+            manifest = _read_json_bytes(raw)
+            names = [name for spec in protocol["map_specs"] for name in _artifact_names(spec)]
+            file_hashes = {name: _sha(output / name) for name in names}
             _require(manifest == {"protocol_sha256": protocol_sha256, "files": file_hashes},
                      "Sealed manifest or artifact SHA-256 mismatch")
             worker = partial(_verify_map, output=output, protocol=protocol,
                              protocol_sha256=protocol_sha256, file_hashes=file_hashes)
             maps = _parallel_maps(worker, protocol["map_specs"], max_workers)
-            _, final_protocol_sha = _load_protocol(output, configuration)
-            _require(final_protocol_sha == protocol_sha256 and _sha(manifest_path) == manifest_sha
-                     and file_hashes == _map_file_hashes(output, protocol["map_specs"], protocol_sha256),
+            _require(_bytes_sha(_json_bytes(configuration(protocol["entropy_hex"]))) == protocol_sha256
+                     and _sha(output / "protocol.json") == protocol_sha256 and _sha(manifest_path) == manifest_sha
+                     and all(_sha(output / name) == digest for name, digest in file_hashes.items()),
                      "Protocol, manifest, or sealed artifacts changed during verification")
         except AUDIT_ERRORS as exc:
             errors.append(f"{type(exc).__name__}: {exc}")
