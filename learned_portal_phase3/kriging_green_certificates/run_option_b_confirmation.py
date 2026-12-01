@@ -600,7 +600,7 @@ def _artifact_names(spec):
     return f"{base}.json", f"{base}_policies.json.gz"
 
 
-def _seal_map(spec, *, output, fixed, protocol_sha256):
+def _seal_map(spec, *, output, fixed, protocol_sha256, gate_receipt_sha256=None):
     env = build_curved_3d_cave_env(seed=spec["map_seed"], gn=fixed["gn"])
     split, tasks, acquisition_ms = _sample_map(env, spec, fixed)
     coords = env.coords.copy()
@@ -622,8 +622,9 @@ def _seal_map(spec, *, output, fixed, protocol_sha256):
     }
     receipt_name, archive_name = _artifact_names(spec)
     _write_archive(output / archive_name, {digest: policies[digest] for digest in referenced})
+    gate_field = {GATE_DIGEST: gate_receipt_sha256} if gate_receipt_sha256 is not None else {}
     _write(output / receipt_name, {
-        **spec, **fingerprints, "protocol_sha256": protocol_sha256, "acquisition_ms": acquisition_ms,
+        **spec, **fingerprints, "protocol_sha256": protocol_sha256, **gate_field, "acquisition_ms": acquisition_ms,
         "sealed_policies_archive": archive_name, "sealed_policies_archive_sha256": _sha(output / archive_name),
         "sealed_policy_count": len(referenced), "methods": methods,
         "errors": [f"{name}/{mode}/{task['task_index']}: {error}"
@@ -632,7 +633,7 @@ def _seal_map(spec, *, output, fixed, protocol_sha256):
     })
 
 
-def _map_file_hashes(output, roster, protocol_sha256):
+def _map_file_hashes(output, roster, protocol_sha256, gate_receipt_sha256=None):
     files = {}
     for spec in roster:
         receipt_name, archive_name = _artifact_names(spec)
@@ -640,6 +641,11 @@ def _map_file_hashes(output, roster, protocol_sha256):
         receipt = _read_json_bytes(raw)
         _require(all(receipt[key] == value for key, value in spec.items())
                  and receipt["protocol_sha256"] == protocol_sha256, f"Map receipt binding mismatch: {receipt_name}")
+        if gate_receipt_sha256 is not None:
+            _require(receipt.get(GATE_DIGEST) == gate_receipt_sha256,
+                     f"Map receipt gate binding mismatch: {receipt_name}")
+        else:
+            _require(GATE_DIGEST not in receipt, f"Unexpected gate digest in ungated map receipt: {receipt_name}")
         archive_sha256 = _sha(output / archive_name)
         _require(receipt["sealed_policies_archive"] == archive_name
                  and receipt["sealed_policies_archive_sha256"] == archive_sha256,
@@ -670,24 +676,25 @@ def _execute(output, max_workers, *, controller=None, configuration=_CONFIRMATIO
         gate_binding = {}
         if configuration is _CONFIRMATION_CONFIGURATION or controller is not None:
             gate_binding[GATE_DIGEST] = _check_confirmation_gate(controller, protocol, output)
+        gate_sha = gate_binding.get(GATE_DIGEST)
         roster = protocol["map_specs"]
         manifest_path = output / "sealed_manifest.json"
         if manifest_path.exists():
             manifest = _load(manifest_path)
             _require(manifest == {"protocol_sha256": protocol_sha256, **gate_binding,
-                                  "files": _map_file_hashes(output, roster, protocol_sha256)},
+                                  "files": _map_file_hashes(output, roster, protocol_sha256, gate_sha)},
                      "Existing sealed manifest mismatch")
             return manifest
 
         missing = [spec for spec in roster if not (output / _artifact_names(spec)[0]).exists()]
         existing = [spec for spec in roster if spec not in missing]
-        existing_files = _map_file_hashes(output, existing, protocol_sha256)
+        existing_files = _map_file_hashes(output, existing, protocol_sha256, gate_sha)
         worker = partial(_seal_map, output=output, fixed=protocol["fixed_environment_and_sample"],
-                         protocol_sha256=protocol_sha256)
+                         protocol_sha256=protocol_sha256, gate_receipt_sha256=gate_sha)
         _parallel_maps(worker, missing, max_workers)
         _, checked_sha = _load_protocol(output, configuration)
         _require(checked_sha == protocol_sha256, "Protocol changed during execution")
-        files = _map_file_hashes(output, roster, protocol_sha256)
+        files = _map_file_hashes(output, roster, protocol_sha256, gate_sha)
         _require(all(files[name] == value for name, value in existing_files.items()),
                  "Existing map artifacts changed during resume")
         if gate_binding:
@@ -740,6 +747,13 @@ def _check_confirmation_gate(controller, protocol, output_dir):
         raw = path.read_bytes()
         _validate_gate_receipt(_read_json_bytes(raw), protocol)
         return _bytes_sha(raw)
+    preexisting = sorted(
+        p.name for p in output_dir.iterdir()
+        if p.name in ("sealed_manifest.json", "summary_verified.json")
+        or p.name.startswith("map_")
+    )
+    _require(not preexisting,
+             f"Pre-existing map or manifest artifacts found before initial confirmation gate: {', '.join(preexisting)}")
     _write(path, receipt)
     return _sha(path)
 

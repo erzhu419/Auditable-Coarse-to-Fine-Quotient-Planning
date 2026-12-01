@@ -35,7 +35,7 @@ from .multistep_certificates_and_spql import (
 )
 from .run_option_b_confirmation import (
     CANDIDATES, CE, COARSE, FULL, GATE_DIGEST, GATE_RECEIPT, GIT_FIELDS, KNOWN, LOWERS, METHOD_MODES, OPTION_A, RADIUS,
-    TASKS, TIMINGS, TRACK_2A, TRACK_2B, UPPERS,
+    TABULAR, TASKS, TIMINGS, TRACK_2A, TRACK_2B, UPPERS,
     _artifact_names, _atomic_file, _bytes_sha, _ce_config, _configuration, _directory_lock,
     _is_hex_digest, _json_bytes, _json_sha256, _load_protocol, _map_fingerprints, _option_a_config,
     _parallel_maps, _public_radius, _read_json, _read_json_bytes, _require, _seal_value, _sha,
@@ -379,7 +379,7 @@ def _audit_task(env, true_support, task_spec, gm, records, archive, errors, coun
                     entry["U_minus_J"] = entry["U"] - cost
 
 
-def _verify_map(spec, *, output, protocol, protocol_sha256, file_hashes):
+def _verify_map(spec, *, output, protocol, protocol_sha256, file_hashes, gate_receipt_sha256=None):
     fixed = protocol["fixed_environment_and_sample"]
     receipt_name, archive_name = _artifact_names(spec)
     errors = []
@@ -393,6 +393,11 @@ def _verify_map(spec, *, output, protocol, protocol_sha256, file_hashes):
         receipt = _read_json_bytes(raw)
         _require(receipt["protocol_sha256"] == protocol_sha256
                  and all(receipt[key] == value for key, value in spec.items()), "Map receipt binding mismatch")
+        if gate_receipt_sha256 is not None:
+            _require(receipt.get(GATE_DIGEST) == gate_receipt_sha256,
+                     "Map receipt confirmation gate receipt SHA-256 mismatch")
+        else:
+            _require(GATE_DIGEST not in receipt, "Unexpected confirmation gate digest in ungated map receipt")
         _require(receipt["sealed_policies_archive"] == archive_name
                  and receipt["sealed_policies_archive_sha256"] == file_hashes[archive_name]
                  and _sha(output / archive_name) == file_hashes[archive_name], "Map archive binding mismatch")
@@ -454,24 +459,46 @@ def _verify_map(spec, *, output, protocol, protocol_sha256, file_hashes):
                              "Invalid GoF diagnostics")
                 verified_method.update({key: value for key, value in method.items()
                                         if key not in modes and key != "errors"})
-                if name in (KNOWN, TRACK_2A):
+                if name in (TABULAR, KNOWN, RADIUS, OPTION_A, CE):
+                    expected_tab_gof = {
+                        "cost_gof_passed": None, "cost_gof_fallback": False,
+                        "cost_gof_reason": None if name == CE else "tabular_kt",
+                        "trans_gof_passed": None, "trans_gof_fallback": False,
+                        "trans_gof_reason": None if name == CE else "tabular_row_kl_cp",
+                    }
+                    _require(all(method[k] == v for k, v in expected_tab_gof.items()),
+                             "Tabular GoF diagnostics mismatch")
+                if name in (KNOWN, TRACK_2A, TRACK_2B):
                     replay_planner = _replay_planner(name, split, coords, true_support, fixed)
                     _require(_json_bytes(replay_planner.effective_config) == _json_bytes(config),
                              "Independent planner configuration mismatch")
                 if name in (TRACK_2A, TRACK_2B):
+                    replayed_gof = {
+                        "cost_gof_passed": bool(replay_planner.cost_cert.gof_passed),
+                        "cost_gof_fallback": bool(replay_planner.cost_cert.gof_fallback_triggered),
+                        "cost_gof_reason": str(replay_planner.cost_cert.gof_reason),
+                        "trans_gof_passed": bool(replay_planner.trans_cert.gof_passed),
+                        "trans_gof_fallback": bool(replay_planner.trans_cert.gof_fallback_triggered),
+                        "trans_gof_reason": str(replay_planner.trans_cert.gof_reason),
+                    }
+                    gof_mismatches = [key for key, value in replayed_gof.items() if method[key] != value]
+                    if gof_mismatches:
+                        errors.append(
+                            f"{name}: GoF diagnostics mismatch against reconstructed planner "
+                            f"for {', '.join(gof_mismatches)}"
+                        )
                     witness = _cost_witness(env, config)
                     result["cost_witnesses"][name] = witness
-                    # A failed structural witness blocks confirmation when the learner
-                    # used that structural cost event. Retain valid tabular fallbacks.
-                    if not witness["passed"] and not method["cost_gof_fallback"]:
+                    # Only the independently reconstructed cost certificate decides whether
+                    # a failed structural witness is exempted by a genuine tabular fallback.
+                    if not witness["passed"] and not replay_planner.cost_cert.gof_fallback_triggered:
                         errors.append(f"{name}: finite-feature cost contract was not verified")
             except AUDIT_ERRORS as exc:
                 errors.append(f"{name}: {exc}")
 
             if name in (TRACK_2A, TRACK_2B):
                 try:
-                    if name == TRACK_2B:
-                        replay_planner = _replay_planner(name, split, coords, true_support, fixed)
+                    _require(replay_planner is not None, "Independent planner unavailable for transition witness")
                     witness = _post_seal_transition_witness(
                         env.P_true, replay_planner.trans_cert, replay_planner.effective_config,
                     )
@@ -827,7 +854,8 @@ def _report(summary):
 
 
 def _verify(output, max_workers=8, *, configuration=_configuration, min_wins=7,
-            expected_protocol_sha256=None, expected_sealed_manifest_sha256=None):
+            expected_protocol_sha256=None, expected_sealed_manifest_sha256=None,
+            expected_gate_receipt_sha256=None):
     with _directory_lock(output):
         manifest_path = output / "sealed_manifest.json"
         if not manifest_path.exists() and not (output / "summary_verified.json").exists():
@@ -849,9 +877,14 @@ def _verify(output, max_workers=8, *, configuration=_configuration, min_wins=7,
                              f"Expected {name} SHA-256 mismatch")
             manifest = _read_json_bytes(raw)
             gate_path = output / GATE_RECEIPT
-            if configuration is _configuration or GATE_DIGEST in manifest or gate_path.exists():
+            if (configuration is _configuration or GATE_DIGEST in manifest or gate_path.exists()
+                    or expected_gate_receipt_sha256 is not None):
                 gate_raw = gate_path.read_bytes()
                 gate_binding[GATE_DIGEST] = _bytes_sha(gate_raw)
+                if expected_gate_receipt_sha256 is not None:
+                    _require(_is_hex_digest(expected_gate_receipt_sha256, 64)
+                             and expected_gate_receipt_sha256 == gate_binding[GATE_DIGEST],
+                             "Expected confirmation gate receipt SHA-256 mismatch")
                 _require(manifest.get(GATE_DIGEST) == gate_binding[GATE_DIGEST],
                          "Confirmation gate receipt SHA-256 mismatch")
                 _validate_gate_receipt(_read_json_bytes(gate_raw), protocol)
@@ -860,7 +893,8 @@ def _verify(output, max_workers=8, *, configuration=_configuration, min_wins=7,
             _require(manifest == {"protocol_sha256": protocol_sha256, "files": file_hashes, **gate_binding},
                      "Sealed manifest or artifact SHA-256 mismatch")
             worker = partial(_verify_map, output=output, protocol=protocol,
-                             protocol_sha256=protocol_sha256, file_hashes=file_hashes)
+                             protocol_sha256=protocol_sha256, file_hashes=file_hashes,
+                             gate_receipt_sha256=gate_binding.get(GATE_DIGEST))
             maps = _parallel_maps(worker, protocol["map_specs"], max_workers)
             current = {**configuration(protocol["entropy_hex"]), **{key: protocol[key] for key in GIT_FIELDS}}
             _require(_bytes_sha(_json_bytes(current)) == protocol_sha256
@@ -881,6 +915,7 @@ def _verify(output, max_workers=8, *, configuration=_configuration, min_wins=7,
         summary["sealed_manifest_sha256"] = manifest_sha
         summary["expected_protocol_sha256"] = expected_protocol_sha256
         summary["expected_sealed_manifest_sha256"] = expected_sealed_manifest_sha256
+        summary["expected_gate_receipt_sha256"] = expected_gate_receipt_sha256
         summary.update(gate_binding)
         summary["verified_map_sha256"] = {
             name: _sha(output / name)
@@ -902,6 +937,7 @@ def main():
     parser.add_argument("--max-workers", type=int, default=8)
     parser.add_argument("--expected-protocol-sha256")
     parser.add_argument("--expected-sealed-manifest-sha256")
+    parser.add_argument("--expected-gate-receipt-sha256")
     args = parser.parse_args()
     if args.max_workers < 1:
         parser.error("--max-workers must be positive")
@@ -909,6 +945,7 @@ def main():
         summary = _verify(
             args.output, args.max_workers, expected_protocol_sha256=args.expected_protocol_sha256,
             expected_sealed_manifest_sha256=args.expected_sealed_manifest_sha256,
+            expected_gate_receipt_sha256=args.expected_gate_receipt_sha256,
         )
     except OSError as exc:
         parser.exit(1, f"{exc}\n")

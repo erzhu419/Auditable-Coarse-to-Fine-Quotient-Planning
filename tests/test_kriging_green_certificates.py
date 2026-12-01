@@ -1757,14 +1757,24 @@ def test_b08_b09_sealed_learner_and_independent_verifier_end_to_end_synthetic(
     with pytest.raises(FileNotFoundError, match="Sealed manifest is missing"):
         verifier._verify(output, 1, configuration=configuration, min_wins=2)
     assert not (output / "summary_verified.json").exists()
-    # Start from one completed map and verify that resume preserves its exact bytes.
+    # Pre-gate map artifacts MUST be rejected on initial launch (R3-02).
     runner._seal_map(roster[0], output=output, fixed=fixed, protocol_sha256=protocol_sha)
+    with pytest.raises(ValueError, match="Pre-existing map or manifest artifacts found before initial confirmation gate"):
+        runner._execute(output, 1, configuration=configuration, controller=controller)
+    assert not (output / runner.GATE_RECEIPT).exists()
+    for name in runner._artifact_names(roster[0]):
+        (output / name).unlink()
+    learner_envs.clear()
+
+    # Valid resume: initial gate passes FIRST, then map 0 seals with gate digest, then resume completes map 1 preserving map 0 bytes.
+    gate_sha = runner._check_confirmation_gate(controller, runner._load(output / "protocol.json"), output)
+    runner._seal_map(roster[0], output=output, fixed=fixed, protocol_sha256=protocol_sha, gate_receipt_sha256=gate_sha)
     first = {name: (output / name).read_bytes() for name in runner._artifact_names(roster[0])}
     manifest = runner._execute(output, 1, configuration=configuration, controller=controller)
     assert len(learner_envs) == 2 and replayed_maps == []
     assert len(manifest["files"]) == 4
     assert all((output / name).read_bytes() == data for name, data in first.items())
-    assert manifest[runner.GATE_DIGEST] == runner._sha(output / runner.GATE_RECEIPT)
+    assert manifest[runner.GATE_DIGEST] == gate_sha == runner._sha(output / runner.GATE_RECEIPT)
     assert runner._execute(output, 1, configuration=configuration, controller=controller) == manifest
     assert len(learner_envs) == 2
 
@@ -2242,3 +2252,169 @@ def test_r2_04_forbidden_streams_excludes_historical_option_a_e1_active_seeds():
         assert 244024 not in streams and 251938 not in streams
         assert all(seed >= runner.SEED_MIN for seed in streams)
         assert streams.isdisjoint(forbidden)
+
+
+def test_r3_01_verifier_rejects_forged_cost_gof_fallback_on_failing_witness(monkeypatch, tmp_path, round3_dev_reference):
+    from learned_portal_phase3.kriging_green_certificates import (
+        run_option_b_confirmation as runner,
+        verify_option_b_confirmation as verifier,
+    )
+
+    def oscillating_chain_env(seed, gn):
+        n = 16
+        step = 2.0 / (gn - 1)
+        coords = np.zeros((n, 3), dtype=float)
+        coords[:, 0] = np.arange(n, dtype=float) * step
+        rows, cols, data = [], [], []
+        for i in range(n):
+            nb = [j for j in (i - 1, i, i + 1) if 0 <= j < n]
+            w = 1.0 / len(nb)
+            for j in nb:
+                rows.append(i)
+                cols.append(j)
+                data.append(w)
+        P = sp.csr_matrix((data, (rows, cols)), shape=(n, n))
+        P.sort_indices()
+        q = np.array([0.1 + 0.01 * ((-1.0) ** i) for i in range(n)], dtype=float)
+        env = UnknownDiscreteKLEnv(
+            f"OscillatingChain-{seed}", n, P, q, 0.05, 0.20, 1.0, 0.01,
+            coords=coords, true_room_hint_for_eval=np.array([0 if i < 8 else 1 for i in range(n)], dtype=int),
+        )
+        return env
+
+    protocol = runner._configuration()
+    protocol["study"] = "Synthetic R3-01 failing cost witness GoF tamper control"
+    protocol["map_specs"] = [
+        {"map_index": 0, "map_seed": 71, "acquisition_seed": 81, "task_seed": 21},
+        {"map_index": 1, "map_seed": 72, "acquisition_seed": 82, "task_seed": 29},
+    ]
+    protocol["fixed_environment_and_sample"].update(
+        gn=12, steps_per_map=300, episode_len=12, tasks_per_map=1, goal_radius_nodes=2,
+    )
+
+    def configuration(entropy_hex):
+        assert entropy_hex == ""
+        return protocol
+
+    monkeypatch.setattr(runner, "_configuration", configuration)
+    monkeypatch.setattr(runner, "build_curved_3d_cave_env", oscillating_chain_env)
+    monkeypatch.setattr(verifier, "build_curved_3d_cave_env", oscillating_chain_env)
+    plan = runner._plan_method
+
+    for mode_tag, mutator in (
+        ("truthful", None),
+        ("fallback_only", lambda r: r.update(cost_gof_fallback=True)),
+        ("all_three_gof", lambda r: r.update(cost_gof_passed=False, cost_gof_fallback=True, cost_gof_reason="empty_state_intersections=1")),
+    ):
+        def patched_plan(name, split, coords, support, tasks, fixed, policies, _mut=mutator):
+            receipt = plan(name, split, coords, support, tasks, fixed, policies)
+            if _mut is not None and name in (runner.TRACK_2A, runner.TRACK_2B):
+                _mut(receipt)
+            return receipt
+
+        monkeypatch.setattr(runner, "_plan_method", patched_plan)
+        output = tmp_path / f"r3-01-{mode_tag}"
+        runner.freeze(output)
+        runner._execute(output, 1, configuration=configuration)
+        verified = verifier._verify(output, 1, configuration=configuration, min_wins=2)
+        assert verified["confirmation"]["status"] == "FAIL", f"{mode_tag}: {verified['confirmation']}"
+        assert verified["integrity_errors"] >= 4, f"{mode_tag}: {verified['integrity_error_details']}"
+        assert any("finite-feature cost contract was not verified" in e for e in verified["integrity_error_details"])
+        if mutator is not None:
+            assert any("GoF diagnostics mismatch against reconstructed planner" in e for e in verified["integrity_error_details"])
+
+    # Genuine tabular fallback (forced via large cost cliff where reconstructed cost_cert triggers GoF fallback) remains eligible.
+    def cliff_chain_env(seed, gn):
+        env = oscillating_chain_env(seed, gn)
+        q = np.array([0.06 if i < 8 else 0.94 for i in range(env.n_states)], dtype=float)
+        return UnknownDiscreteKLEnv(
+            f"CliffChain-{seed}", env.n_states, env.P_true, q, 0.05, 0.95, 1.0, 0.0,
+            coords=env.coords, true_room_hint_for_eval=env.true_room_hint_for_eval,
+        )
+
+    monkeypatch.setattr(runner, "_plan_method", plan)
+    monkeypatch.setattr(runner, "build_curved_3d_cave_env", cliff_chain_env)
+    monkeypatch.setattr(verifier, "build_curved_3d_cave_env", cliff_chain_env)
+    output_fb = tmp_path / "r3-01-genuine-fallback"
+    protocol_fb = {**protocol, "fixed_environment_and_sample": {**protocol["fixed_environment_and_sample"], "steps_per_map": 1600}}
+    monkeypatch.setattr(runner, "_configuration", lambda entropy_hex="": protocol_fb)
+    runner.freeze(output_fb)
+    runner._execute(output_fb, 1, configuration=lambda entropy_hex="": protocol_fb)
+    verified_fb = verifier._verify(output_fb, 1, configuration=lambda entropy_hex="": protocol_fb, min_wins=0)
+    assert all(m["methods"][runner.TRACK_2A]["cost_gof_fallback"] is True for m in verified_fb["per_map"])
+    assert not any("finite-feature cost contract was not verified" in e for e in verified_fb["integrity_error_details"])
+    assert not any("GoF diagnostics mismatch" in e for e in verified_fb["integrity_error_details"])
+
+
+def test_r3_02_initial_gate_rejects_preexisting_maps_and_verifier_checks_map_gate_digest(
+    monkeypatch, tmp_path, round3_dev_reference,
+):
+    from types import SimpleNamespace
+    from learned_portal_phase3.kriging_green_certificates import (
+        run_option_b_confirmation as runner,
+        verify_option_b_confirmation as verifier,
+    )
+
+    protocol = runner._configuration()
+    protocol["study"] = "Synthetic R3-02 pre-gate map ratification control"
+    protocol["map_specs"] = [
+        {"map_index": 0, "map_seed": 71, "acquisition_seed": 81, "task_seed": 95},
+        {"map_index": 1, "map_seed": 72, "acquisition_seed": 82, "task_seed": 92},
+    ]
+    protocol["fixed_environment_and_sample"].update(
+        gn=12, steps_per_map=1200, episode_len=12, tasks_per_map=1, goal_radius_nodes=2,
+    )
+
+    def configuration(entropy_hex):
+        assert entropy_hex == ""
+        return protocol
+
+    git = {**runner._git_identity(), "git_clean": True}
+    controller = tmp_path / "gate-controller.py"
+    controller.write_text("# Synthetic gate controller\n")
+    gate_result = {
+        "allowed": True, "experiment_tier": "confirmation", "head_sha": git["git_head_sha"],
+        "has_head_tier1_audit": True, "has_head_tier2_audit": True,
+    }
+    monkeypatch.setattr(runner, "_configuration", configuration)
+    monkeypatch.setattr(runner, "_git_identity", lambda: git)
+    monkeypatch.setattr(runner, "build_curved_3d_cave_env", _synthetic_confirmation_env)
+    monkeypatch.setattr(verifier, "build_curved_3d_cave_env", _synthetic_confirmation_env)
+    monkeypatch.setattr(runner.subprocess, "run", lambda *args, **kwargs:
+                        SimpleNamespace(returncode=0, stdout=json.dumps(gate_result)))
+
+    output = tmp_path / "r3-02-pregate"
+    protocol_sha = runner.freeze(output)
+    for spec in protocol["map_specs"]:
+        runner._seal_map(spec, output=output, fixed=protocol["fixed_environment_and_sample"], protocol_sha256=protocol_sha)
+    assert not (output / runner.GATE_RECEIPT).exists()
+    # Initial gated execute MUST fail closed on pre-existing maps with zero post-gate planning calls.
+    monkeypatch.setattr(runner, "_plan_method", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Should not plan")))
+    with pytest.raises(ValueError, match="Pre-existing map or manifest artifacts found before initial confirmation gate"):
+        runner._execute(output, 1, configuration=configuration, controller=controller)
+    assert not (output / runner.GATE_RECEIPT).exists()
+
+    # Even if an attacker manually writes a valid gate receipt + manifest onto ungated map receipts, verifier MUST fail closed.
+    gate_receipt = {
+        "controller_result": gate_result, "controller_path": str(controller.resolve()),
+        "controller_sha256": runner._sha(controller), "actual_head_sha": git["git_head_sha"],
+        "actual_tree_sha": git["git_tree_sha"], "git_clean": True,
+        "checked_at_utc": "2026-12-01T00:00:00+00:00",
+    }
+    runner._write(output / runner.GATE_RECEIPT, gate_receipt)
+    gate_sha = runner._sha(output / runner.GATE_RECEIPT)
+    files = {}
+    for spec in protocol["map_specs"]:
+        for name in runner._artifact_names(spec):
+            files[name] = runner._sha(output / name)
+    runner._write(output / "sealed_manifest.json", {
+        "protocol_sha256": protocol_sha, runner.GATE_DIGEST: gate_sha, "files": files,
+    })
+    verified = verifier._verify(output, 1, configuration=configuration, min_wins=2,
+                                expected_gate_receipt_sha256=gate_sha)
+    assert verified["confirmation"]["status"] == "FAIL"
+    assert verified["integrity_errors"] >= 2
+    assert any("confirmation gate receipt SHA-256 mismatch" in e for e in verified["integrity_error_details"])
+    verified_bad_gate = verifier._verify(output, 1, configuration=configuration, min_wins=2,
+                                         expected_gate_receipt_sha256="0" * 64)
+    assert any("Expected confirmation gate receipt SHA-256 mismatch" in e for e in verified_bad_gate["integrity_error_details"])
