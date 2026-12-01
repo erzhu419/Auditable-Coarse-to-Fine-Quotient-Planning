@@ -369,7 +369,11 @@ def _git_metadata_diff(base_sha, head_sha):
     except subprocess.CalledProcessError:
         is_ancestor = False
     try:
-        raw = _git_output("-c", "core.quotePath=false", "diff", "--no-renames", "--raw", "-z", f"{base_sha}..{head_sha}", text=True)
+        raw = _git_output(
+            "-c", "core.quotePath=false",
+            "diff-tree", "-r", "--no-renames", "--ignore-submodules=none", "--raw", "-z",
+            base_sha, head_sha, text=True,
+        )
     except subprocess.CalledProcessError as exc:
         raise ValueError("Failed to inspect git diff between dual-audited commit and HEAD") from exc
     if raw:
@@ -400,6 +404,21 @@ def _git_committed_file_bytes(commit_sha, rel_path):
         return None
 
 
+def _matches_commit(recorded_sha, full_sha):
+    if not isinstance(recorded_sha, str):
+        return False
+    norm = recorded_sha.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{7,40}", norm):
+        return False
+    if full_sha.startswith(norm):
+        return True
+    try:
+        resolved = _git_output("rev-parse", "--verify", f"{norm}^{{commit}}", text=True).strip()
+    except subprocess.CalledProcessError:
+        return False
+    return resolved == full_sha
+
+
 def _verify_committed_loop_state(head_sha, audited_sha):
     raw = _git_committed_file_bytes(head_sha, "workflow/loop_state_code.json")
     _require(raw is not None, f"Committed workflow/loop_state_code.json missing at {head_sha}")
@@ -423,7 +442,7 @@ def _verify_committed_loop_state(head_sha, audited_sha):
     passing = PASSING_AUDIT_VERDICTS | stop_verdicts
     matching_indices = [
         idx for idx, entry in enumerate(rounds)
-        if isinstance(entry, dict) and entry.get("commit_sha") == audited_sha
+        if isinstance(entry, dict) and _matches_commit(entry.get("commit_sha"), audited_sha)
     ]
     _require(bool(matching_indices), f"Committed loop state has no audit round for {audited_sha}")
     last_idx = matching_indices[-1]
@@ -431,7 +450,8 @@ def _verify_committed_loop_state(head_sha, audited_sha):
     t1 = latest.get("tier1_verdict")
     t2 = latest.get("tier2_verdict")
     _require(
-        type(latest.get("p0_count")) is int and latest["p0_count"] == 0
+        latest.get("commit_sha") == audited_sha
+        and type(latest.get("p0_count")) is int and latest["p0_count"] == 0
         and type(latest.get("p1_count")) is int and latest["p1_count"] == 0
         and latest.get("tests_verified") is True
         and isinstance(t1, str) and t1.strip().lower() in passing
@@ -443,7 +463,7 @@ def _verify_committed_loop_state(head_sha, audited_sha):
             isinstance(later, dict)
             and type(later.get("p0_count")) is int and later["p0_count"] == 0
             and type(later.get("p1_count")) is int and later["p1_count"] == 0
-            and not (later.get("commit_sha") == head_sha and later.get("tests_verified") is False),
+            and not (_matches_commit(later.get("commit_sha"), head_sha) and later.get("tests_verified") is False),
             "Committed loop state records unresolved audit issues after dual-audited commit",
         )
 
@@ -840,6 +860,12 @@ def _validate_gate_receipt(receipt, protocol, protocol_sha256=None, *, trusted_g
              "Confirmation gate HEAD SHA mismatch")
     _require(_is_hex_digest(protocol["git_tree_sha"], 40)
              and receipt["actual_tree_sha"] == protocol["git_tree_sha"], "Confirmation gate tree SHA mismatch")
+    try:
+        resolved_tree = _git_output("rev-parse", "--verify", f"{receipt['actual_head_sha']}^{{tree}}", text=True).strip()
+    except subprocess.CalledProcessError as exc:
+        raise ValueError("Failed to resolve Git tree SHA for confirmation commit") from exc
+    _require(resolved_tree == receipt["actual_tree_sha"] == protocol["git_tree_sha"],
+             "Confirmation gate tree SHA does not match recorded Git commit")
     _require(protocol.get("git_clean") is True and receipt["git_clean"] is True,
              "Confirmation execution requires a clean worktree")
     controller_path = Path(receipt["controller_path"])

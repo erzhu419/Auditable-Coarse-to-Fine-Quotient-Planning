@@ -2644,12 +2644,27 @@ def test_r5_metadata_only_already_dual_covered_gate_and_real_git_diff(monkeypatc
             {"round": 5, "commit_sha": s1, "p0_count": 0, "p1_count": 0, "tests_verified": False,
              "tier1_verdict": "pass", "tier2_verdict": "approved"},
         ])),
+        ("later_abbrev_fail", _loop_state(s1, rounds=[
+            {"round": 4, "commit_sha": s1, "p0_count": 0, "p1_count": 0, "tests_verified": True,
+             "tier1_verdict": "pass", "tier2_verdict": "approved"},
+            {"round": 5, "commit_sha": s1[:12], "p0_count": 0, "p1_count": 0, "tests_verified": False,
+             "tier1_verdict": "needs_surgical_fix", "tier2_verdict": "p1_blocker"},
+        ])),
     ):
         git("checkout", "-f", s1)
         (repo / "workflow" / "loop_state_code.json").write_text(json.dumps(state_obj) + "\n")
         git("add", ".")
         git("commit", "-m", f"bad state {tag}")
         bad_state_commits[tag] = git("rev-parse", "HEAD")
+
+    # Submodule gitlink commit with diff.ignoreSubmodules=all configured locally.
+    git("checkout", "-f", s1)
+    (repo / "workflow" / "loop_state_code.json").write_text(json.dumps(_loop_state(s1)) + "\n")
+    git("add", "workflow/loop_state_code.json")
+    git("update-index", "--add", "--cacheinfo", f"160000,{s1},submod")
+    git("commit", "-m", "bad gitlink change")
+    s_gitlink = git("rev-parse", "HEAD")
+    git("config", "diff.ignoreSubmodules", "all")
 
     git("checkout", "-f", s2)
 
@@ -2666,9 +2681,13 @@ def test_r5_metadata_only_already_dual_covered_gate_and_real_git_diff(monkeypatc
             ("web_disabled", "enable both Codex Tier-1 and Web Tier-2"),
             ("open_issues", "still has open audit issues"),
             ("tests_unverified", "did not pass both tiers cleanly"),
+            ("later_abbrev_fail", "did not pass both tiers cleanly"),
         ):
             with pytest.raises(ValueError, match=pattern):
                 runner._verify_committed_loop_state(bad_state_commits[tag], s1)
+
+        with pytest.raises(ValueError, match="Disallowed git file mode change"):
+            runner._git_metadata_diff(s1, s_gitlink)
 
         is_anc_side, _ = runner._git_metadata_diff(s1, s_side)
         assert is_anc_side is False
@@ -2835,3 +2854,9 @@ def test_r5_metadata_only_already_dual_covered_gate_and_real_git_diff(monkeypatc
     # Protocol frozen on dirty worktree is also rejected.
     with pytest.raises(ValueError, match="clean worktree"):
         runner._validate_gate_receipt(receipt, {**protocol, "git_clean": False}, protocol_sha)
+
+    # Matching protocol/receipt tree SHAs that disagree with the recorded Git commit's real tree are rejected.
+    wrong_tree_proto = {**protocol, "git_tree_sha": s1_tree}
+    wrong_tree_receipt = {**receipt, "actual_tree_sha": s1_tree}
+    with pytest.raises(ValueError, match="does not match recorded Git commit"):
+        runner._validate_gate_receipt(wrong_tree_receipt, wrong_tree_proto, protocol_sha)
