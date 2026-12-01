@@ -56,11 +56,12 @@ ROOT = Path(__file__).resolve().parents[2]
 DEV_ROUND_ID = "green_kriging_option_b_dev_round3"
 DEV_ROUND_DIR = ROOT / "retained_evidence" / DEV_ROUND_ID
 SEED_DOMAIN = "ACFQP/E2/option-b-kriging-green/fresh-confirmation/v1/"
+SEED_MIN = 1_000_000
 SEED_MODULUS = 2**31 - 1000
 SEED_LIMIT = (2**64 // SEED_MODULUS) * SEED_MODULUS
 SEED_RULE = (
-    'int.from_bytes(digest[:8], "big") % SEED_MODULUS, with SEED_MODULUS = 2**31 - 1000. '
-    "Retry with :rN for draws in the incomplete final residue block, forbidden seeds, or collisions."
+    'int.from_bytes(digest[:8], "big") % SEED_MODULUS, with SEED_MIN = 1_000_000 and SEED_MODULUS = 2**31 - 1000. '
+    "Retry with :rN for draws in the incomplete final residue block, reserved low seeds (< SEED_MIN), forbidden seeds, or collisions."
 )
 GATE_RECEIPT = "confirmation_gate_receipt.json"
 GATE_DIGEST = "confirmation_gate_receipt_sha256"
@@ -194,12 +195,11 @@ def _directory_lock(output):
 
 
 def _forbidden_streams():
+    hist_offsets = (0, 300, 500, 501, 502, 600, 777, 900, 1000, 7919, 240000, 240017, 247936)
     return (
-        {seed + offset for seed in range(2000, 2100) for offset in (0, 300, 600, 1000, 240000, 240017)}
-        | {seed + offset for seed in range(4000, 4100) for offset in (0, 300, 600, 1000, 240000, 240017)}
-        | {seed + offset for seed in range(5000, 5100) for offset in (0, 300, 600)}
+        {seed + offset for seed in (*range(2000, 2100), *range(4000, 4100), *range(5000, 5100)) for offset in hist_offsets}
         | {9100, 9200, 9300}
-        | {seed + offset for seed in FROZEN_E2_HOLDOUT_SEEDS for offset in (0, 300, 600)}
+        | {seed + offset for seed in FROZEN_E2_HOLDOUT_SEEDS for offset in (0, 300, 600, 1000, 7919)}
     )
 
 
@@ -227,14 +227,17 @@ def _derive_map_specs(entropy_hex=""):
                 digest = hashlib.sha256((name + suffix).encode("ascii")).digest()
                 draw = int.from_bytes(digest[:8], "big")
                 seed = draw % SEED_MODULUS
-                if draw < SEED_LIMIT and seed not in occupied:
+                if draw < SEED_LIMIT and seed >= SEED_MIN and seed not in occupied:
                     occupied.add(seed)
                     spec[field] = seed
                     break
                 counter += 1
         roster.append(spec)
     streams = {spec[field] for spec in roster for field in STREAM_FIELDS.values()}
-    _require(len(streams) == 24 and streams.isdisjoint(forbidden), "Random stream overlap")
+    _require(
+        len(streams) == 24 and all(SEED_MIN <= seed < SEED_MODULUS for seed in streams) and streams.isdisjoint(forbidden),
+        "Random stream overlap",
+    )
     return roster
 
 

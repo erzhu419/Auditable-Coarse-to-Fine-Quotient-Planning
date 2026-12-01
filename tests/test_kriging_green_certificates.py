@@ -1592,9 +1592,10 @@ def test_b08_confirmation_seed_roster_disjointness_and_protocol_schema(monkeypat
     from learned_portal_phase3.kriging_green_certificates import run_option_b_confirmation as runner
     from learned_portal_phase3.row_confidence_study.run_holdout_replanning import SEEDS
 
-    forbidden = {seed + offset for seed in (*range(2000, 2100), *range(4000, 4100))
-                 for offset in (0, 300, 600, 1000, 240000, 240017)}
-    forbidden |= {seed + offset for seed in (*range(5000, 5100), *SEEDS) for offset in (0, 300, 600)}
+    hist_offsets = (0, 300, 500, 501, 502, 600, 777, 900, 1000, 7919, 240000, 240017, 247936)
+    forbidden = {seed + offset for seed in (*range(2000, 2100), *range(4000, 4100), *range(5000, 5100))
+                 for offset in hist_offsets}
+    forbidden |= {seed + offset for seed in SEEDS for offset in (0, 300, 600, 1000, 7919)}
     forbidden |= {9100, 9200, 9300}
     protocol = runner._configuration()
     roster = protocol["map_specs"]
@@ -2233,8 +2234,11 @@ def test_r2_04_forbidden_streams_excludes_historical_option_a_e1_active_seeds():
     for seed in range(4000, 4008):
         assert seed in forbidden
         assert seed + 240017 in forbidden
-    assert 244024 in forbidden
-    roster = runner._derive_map_specs("09de4ddd")
-    streams = {spec[field] for spec in roster for field in runner.STREAM_FIELDS.values()}
-    assert 244024 not in streams
-    assert streams.isdisjoint(forbidden)
+        assert seed + 240017 + 7919 in forbidden
+    assert 244024 in forbidden and 251938 in forbidden
+    for entropy in ("09de4ddd", "00653dca"):
+        roster = runner._derive_map_specs(entropy)
+        streams = {spec[field] for spec in roster for field in runner.STREAM_FIELDS.values()}
+        assert 244024 not in streams and 251938 not in streams
+        assert all(seed >= runner.SEED_MIN for seed in streams)
+        assert streams.isdisjoint(forbidden)
