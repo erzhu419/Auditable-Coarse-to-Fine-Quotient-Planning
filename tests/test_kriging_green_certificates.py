@@ -1588,6 +1588,87 @@ def round3_dev_reference(monkeypatch, tmp_path):
     return dev_dir
 
 
+@pytest.fixture
+def dual_audited_git_repo(monkeypatch, tmp_path):
+    import subprocess
+
+    from learned_portal_phase3.kriging_green_certificates import run_option_b_confirmation as runner
+
+    repo = tmp_path / "dual_audited_repo"
+    repo.mkdir()
+
+    def git_out(*args, text=False):
+        proc = subprocess.Popen(["git", *args], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        out, _ = proc.communicate()
+        if proc.returncode != 0:
+            raise subprocess.CalledProcessError(proc.returncode, ["git", *args], output=out)
+        return out.decode("utf-8") if text else out
+
+    def git(*args):
+        return git_out(*args, text=True).strip()
+
+    def make_state(audited_sha, *, rounds=None, web_enabled=True, codex_enabled=True, open_issues=None):
+        return {
+            "loop_type": "code",
+            "open_issues": [] if open_issues is None else open_issues,
+            "steps": {
+                "codex_audit": {"enabled": codex_enabled},
+                "web_audit": {"enabled": web_enabled},
+            },
+            "termination": {"stop_on_verdicts": ["pass", "code_stage_complete"]},
+            "rounds": rounds if rounds is not None else [{
+                "round": 5, "commit_sha": audited_sha, "p0_count": 0, "p1_count": 0,
+                "tests_verified": True, "tier1_verdict": "pass", "tier2_verdict": "approved",
+            }],
+        }
+
+    git("init")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test User")
+    (repo / "app.py").write_text("x = 1\n")
+    git("add", ".")
+    git("commit", "-m", "S1 dual audited code")
+    s1 = git("rev-parse", "HEAD")
+
+    (repo / "workflow").mkdir()
+    (repo / "workflow" / "loop_state_code.json").write_text(json.dumps(make_state(s1)) + "\n")
+    (repo / "workflow" / "notes.md").write_text("# Round 5\n")
+    git("add", ".")
+    git("commit", "-m", "S2 workflow metadata only")
+    s2 = git("rev-parse", "HEAD")
+    s2_tree = git("rev-parse", "HEAD^{tree}")
+
+    monkeypatch.setattr(runner, "_git_output", git_out)
+    gate_result = {
+        "ok": True,
+        "allowed": True,
+        "experiment_tier": "confirmation",
+        "head_sha": s2,
+        "last_any_audited_sha": s1,
+        "last_dual_audited_sha": s1,
+        "has_head_tier1_audit": False,
+        "has_head_tier2_audit": False,
+        "diff_stats": {
+            "head_sha": s2,
+            "effective_base": s1,
+            "committed_code_lines": 0,
+            "dirty_code_lines": 0,
+            "changed_code_lines": 0,
+            "changed_code_files": [],
+            "core_or_runner_files": [],
+            "core_or_runner_touched": False,
+        },
+        "reasons": [],
+    }
+    return {
+        "repo": repo, "git": git, "git_out": git_out, "make_state": make_state,
+        "s1": s1, "s2": s2, "s2_tree": s2_tree,
+        "git_identity": {"git_head_sha": s2, "git_tree_sha": s2_tree, "git_clean": True},
+        "gate_result": gate_result,
+        "diff_files": ["workflow/loop_state_code.json", "workflow/notes.md"],
+    }
+
+
 def test_b08_confirmation_seed_roster_disjointness_and_protocol_schema(monkeypatch, round3_dev_reference, tmp_path):
     from learned_portal_phase3.kriging_green_certificates import run_option_b_confirmation as runner
     from learned_portal_phase3.row_confidence_study.run_holdout_replanning import SEEDS
@@ -1683,7 +1764,7 @@ def _synthetic_confirmation_env(seed, gn):
 
 
 def test_b08_b09_sealed_learner_and_independent_verifier_end_to_end_synthetic(
-    monkeypatch, tmp_path, round3_dev_reference,
+    monkeypatch, tmp_path, round3_dev_reference, dual_audited_git_repo,
 ):
     import gzip
     from io import BytesIO
@@ -1741,14 +1822,9 @@ def test_b08_b09_sealed_learner_and_independent_verifier_end_to_end_synthetic(
     monkeypatch.setattr(runner, "build_curved_3d_cave_env", learner_env)
     monkeypatch.setattr(runner, "_plan_method", isolated_plan)
     monkeypatch.setattr(verifier, "build_curved_3d_cave_env", verifier_env)
-    git = {"git_head_sha": "a1" * 20, "git_tree_sha": "b2" * 20, "git_clean": True}
     controller = tmp_path / "synthetic-controller.py"
     controller.write_text("# Synthetic controller\n")
-    gate_result = {
-        "allowed": True, "experiment_tier": "confirmation", "head_sha": git["git_head_sha"],
-        "has_head_tier1_audit": True, "has_head_tier2_audit": True,
-    }
-    monkeypatch.setattr(runner, "_git_identity", lambda: git)
+    gate_result = json.loads(json.dumps(dual_audited_git_repo["gate_result"]))
     monkeypatch.setattr(runner.subprocess, "run", lambda *args, **kwargs:
                         SimpleNamespace(returncode=0, stdout=json.dumps(gate_result)))
     output = tmp_path / "synthetic"
@@ -2096,7 +2172,7 @@ def test_r2_03_unreachable_row_admissibility_paired_test():
 
 
 def test_r2_04_triple_sha_gate_binding_and_external_digests_and_seed_hygiene(
-    monkeypatch, tmp_path, round3_dev_reference,
+    monkeypatch, tmp_path, round3_dev_reference, dual_audited_git_repo,
 ):
     from types import SimpleNamespace
 
@@ -2105,8 +2181,8 @@ def test_r2_04_triple_sha_gate_binding_and_external_digests_and_seed_hygiene(
         verify_option_b_confirmation as verifier,
     )
 
-    head, tree = "a1" * 20, "b2" * 20
-    actual_git = {"git_head_sha": head, "git_tree_sha": tree, "git_clean": True}
+    head, tree = dual_audited_git_repo["s2"], dual_audited_git_repo["s2_tree"]
+    actual_git = dual_audited_git_repo["git_identity"].copy()
     monkeypatch.setattr(runner, "_git_identity", lambda: actual_git.copy())
     output = tmp_path / "gate"
     protocol_sha = runner.freeze(output, "  a08F42\n")
@@ -2134,10 +2210,8 @@ def test_r2_04_triple_sha_gate_binding_and_external_digests_and_seed_hygiene(
 
     controller = tmp_path / "loop_controller.py"
     controller.write_text("# Synthetic gate controller\n")
-    gate = {
-        "allowed": True, "experiment_tier": "confirmation", "head_sha": "deadbeef" * 5,
-        "has_head_tier1_audit": True, "has_head_tier2_audit": True,
-    }
+    gate = json.loads(json.dumps(dual_audited_git_repo["gate_result"]))
+    gate["head_sha"] = "deadbeef" * 5
 
     def check_gate(command, **kwargs):
         assert command[-4:] == ["check-pre-experiment", str(ROOT), "--experiment-tier", "confirmation"]
@@ -2155,10 +2229,10 @@ def test_r2_04_triple_sha_gate_binding_and_external_digests_and_seed_hygiene(
     with pytest.raises(ValueError, match="tree SHA mismatch"):
         runner._check_confirmation_gate(controller, protocol, output)
     actual_git["git_tree_sha"] = tree
-    gate["has_head_tier2_audit"] = False
+    gate["last_dual_audited_sha"] = None
     with pytest.raises(ValueError, match="both post-build audits"):
         runner._check_confirmation_gate(controller, protocol, output)
-    gate["has_head_tier2_audit"] = True
+    gate["last_dual_audited_sha"] = dual_audited_git_repo["s1"]
     receipt_path = output / runner.GATE_RECEIPT
     assert not receipt_path.exists()
     gate_sha = runner._check_confirmation_gate(controller, protocol, output)
@@ -2347,7 +2421,7 @@ def test_r3_01_verifier_rejects_forged_cost_gof_fallback_on_failing_witness(monk
 
 
 def test_r3_02_initial_gate_rejects_preexisting_maps_and_verifier_checks_map_gate_digest(
-    monkeypatch, tmp_path, round3_dev_reference,
+    monkeypatch, tmp_path, round3_dev_reference, dual_audited_git_repo,
 ):
     from types import SimpleNamespace
     from learned_portal_phase3.kriging_green_certificates import (
@@ -2369,15 +2443,11 @@ def test_r3_02_initial_gate_rejects_preexisting_maps_and_verifier_checks_map_gat
         assert entropy_hex == ""
         return protocol
 
-    git = {"git_head_sha": "a1" * 20, "git_tree_sha": "b2" * 20, "git_clean": True}
+    git = dual_audited_git_repo["git_identity"].copy()
     controller = tmp_path / "gate-controller.py"
     controller.write_text("# Synthetic gate controller\n")
-    gate_result = {
-        "allowed": True, "experiment_tier": "confirmation", "head_sha": git["git_head_sha"],
-        "has_head_tier1_audit": True, "has_head_tier2_audit": True,
-    }
+    gate_result = json.loads(json.dumps(dual_audited_git_repo["gate_result"]))
     monkeypatch.setattr(runner, "_configuration", configuration)
-    monkeypatch.setattr(runner, "_git_identity", lambda: git)
     monkeypatch.setattr(runner, "build_curved_3d_cave_env", _synthetic_confirmation_env)
     monkeypatch.setattr(verifier, "build_curved_3d_cave_env", _synthetic_confirmation_env)
     monkeypatch.setattr(runner.subprocess, "run", lambda *args, **kwargs:
@@ -2402,6 +2472,9 @@ def test_r3_02_initial_gate_rejects_preexisting_maps_and_verifier_checks_map_gat
         "controller_result": gate_result, "controller_path": str(controller.resolve()),
         "controller_sha256": runner._sha(controller), "actual_head_sha": git["git_head_sha"],
         "actual_tree_sha": git["git_tree_sha"], "git_clean": True,
+        "dual_audited_code_sha": dual_audited_git_repo["s1"],
+        "dual_audited_is_ancestor": True,
+        "metadata_only_diff_files": dual_audited_git_repo["diff_files"],
         "checked_at_utc": "2026-12-01T00:00:00+00:00",
     }
     runner._write(output / runner.GATE_RECEIPT, gate_receipt)
@@ -2708,8 +2781,17 @@ def test_r5_metadata_only_already_dual_covered_gate_and_real_git_diff(monkeypatc
         "controller_path": str(controller.resolve()),
         "controller_sha256": runner._sha(controller),
     }
-    with pytest.raises(ValueError, match="no audit round"):
+    with pytest.raises(ValueError, match="both post-build audits on a committed ancestor"):
         runner._validate_gate_receipt(forged_direct_real_ctrl, protocol, protocol_sha)
+    # Even on a commit with NO committed loop_state_code.json (e.g., S1 before S2), forged direct-HEAD is rejected.
+    s1_tree = git("rev-parse", f"{s1}^{{tree}}")
+    forged_s1 = {
+        **forged_direct_real_ctrl,
+        "actual_head_sha": s1, "actual_tree_sha": s1_tree,
+        "controller_result": {**forged_direct_real_ctrl["controller_result"], "head_sha": s1},
+    }
+    with pytest.raises(ValueError, match="both post-build audits on a committed ancestor"):
+        runner._validate_gate_receipt(forged_s1, {**protocol, "git_head_sha": s1, "git_tree_sha": s1_tree}, protocol_sha)
 
     # (b) Runner resume MUST reject an on-disk gate receipt that diverges from the live controller check.
     resume_dir = tmp_path / "resume-tamper"
@@ -2729,7 +2811,7 @@ def test_r5_metadata_only_already_dual_covered_gate_and_real_git_diff(monkeypatc
         (lambda r: r["controller_result"]["diff_stats"].update(changed_code_files=["app.py"]), "both post-build audits"),
         (lambda r: r["controller_result"]["diff_stats"].update(core_or_runner_touched=True), "both post-build audits"),
         (lambda r: r["controller_result"].update(last_dual_audited_sha=s2), "both post-build audits"),
-        (lambda r: r["controller_result"].update(reasons=["open_p0_on_head"]), "blocking reasons"),
+        (lambda r: r["controller_result"].update(reasons=["open_p0_on_head"]), "allow confirmation cleanly"),
         (lambda r: r.update(metadata_only_diff_files=["workflow/notes.md"]), "loop_state_code.json"),
         (lambda r: r.update(metadata_only_diff_files=["workflow/loop_state_code.json"]), "failed metadata-only verification"),
         (lambda r: r.update(dual_audited_is_ancestor=False), "loop_state_code.json"),

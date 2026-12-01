@@ -825,12 +825,13 @@ def _execute(output, max_workers, *, controller=None, configuration=_CONFIRMATIO
 
 def _validate_gate_receipt(receipt, protocol, protocol_sha256=None, *, trusted_gate_digest=False):
     result = receipt["controller_result"]
-    _require(result.get("allowed") is True and result.get("experiment_tier") == "confirmation",
-             "Confirmation gate must allow confirmation execution")
-    if "ok" in result:
-        _require(result.get("ok") is True, "Confirmation gate controller did not report ok=True")
-    if "reasons" in result:
-        _require(result.get("reasons") == [], "Confirmation gate controller reported blocking reasons")
+    _require(
+        result.get("ok") is True
+        and result.get("allowed") is True
+        and result.get("experiment_tier") == "confirmation"
+        and result.get("reasons") == [],
+        "Confirmation gate controller did not allow confirmation cleanly",
+    )
     if protocol_sha256 is not None:
         _require(_is_hex_digest(protocol_sha256, 64) and receipt.get("protocol_sha256") == protocol_sha256,
                  "Confirmation gate protocol SHA-256 mismatch")
@@ -848,47 +849,40 @@ def _validate_gate_receipt(receipt, protocol, protocol_sha256=None, *, trusted_g
     if not trusted_gate_digest:
         _require(controller_path.is_file() and _sha(controller_path) == receipt["controller_sha256"],
                  "Confirmation gate controller path or SHA-256 could not be verified locally")
-    direct_head_dual = (
-        result.get("has_head_tier1_audit") is True and result.get("has_head_tier2_audit") is True
+    last_dual = result.get("last_dual_audited_sha")
+    diff_stats = result.get("diff_stats")
+    _require(
+        _is_hex_digest(last_dual, 40)
+        and last_dual != receipt["actual_head_sha"]
+        and isinstance(diff_stats, dict)
+        and diff_stats.get("head_sha") == receipt["actual_head_sha"]
+        and diff_stats.get("effective_base") == last_dual
+        and type(diff_stats.get("committed_code_lines")) is int and diff_stats["committed_code_lines"] == 0
+        and type(diff_stats.get("dirty_code_lines")) is int and diff_stats["dirty_code_lines"] == 0
+        and type(diff_stats.get("changed_code_lines")) is int and diff_stats["changed_code_lines"] == 0
+        and diff_stats.get("changed_code_files") == []
+        and diff_stats.get("core_or_runner_touched") is False,
+        "Confirmation gate must record both post-build audits on a committed ancestor with zero code diff",
     )
-    if direct_head_dual:
-        if _git_committed_file_bytes(receipt["actual_head_sha"], "workflow/loop_state_code.json") is not None:
-            _verify_committed_loop_state(receipt["actual_head_sha"], receipt["actual_head_sha"])
-    else:
-        last_dual = result.get("last_dual_audited_sha")
-        diff_stats = result.get("diff_stats")
-        _require(
-            _is_hex_digest(last_dual, 40)
-            and last_dual != receipt["actual_head_sha"]
-            and isinstance(diff_stats, dict)
-            and diff_stats.get("head_sha") == receipt["actual_head_sha"]
-            and diff_stats.get("effective_base") == last_dual
-            and type(diff_stats.get("committed_code_lines")) is int and diff_stats["committed_code_lines"] == 0
-            and type(diff_stats.get("dirty_code_lines")) is int and diff_stats["dirty_code_lines"] == 0
-            and type(diff_stats.get("changed_code_lines")) is int and diff_stats["changed_code_lines"] == 0
-            and diff_stats.get("changed_code_files") == []
-            and diff_stats.get("core_or_runner_touched") is False,
-            "Confirmation gate must record both post-build audits on the frozen revision",
-        )
-        claimed_files = receipt.get("metadata_only_diff_files")
-        _require(
-            receipt.get("dual_audited_code_sha") == last_dual
-            and receipt.get("dual_audited_is_ancestor") is True
-            and isinstance(claimed_files, list)
-            and bool(claimed_files)
-            and claimed_files == sorted(set(claimed_files))
-            and "workflow/loop_state_code.json" in claimed_files
-            and all(_is_allowed_workflow_metadata_path(item) for item in claimed_files),
-            "Confirmation gate metadata-only diff must change only workflow/*.{json,md} including loop_state_code.json",
-        )
-        is_ancestor, actual_files = _git_metadata_diff(last_dual, receipt["actual_head_sha"])
-        _require(
-            is_ancestor is True
-            and actual_files == claimed_files
-            and all(_is_allowed_workflow_metadata_path(item) for item in actual_files),
-            "Confirmation gate git diff between dual-audited commit and HEAD failed metadata-only verification",
-        )
-        _verify_committed_loop_state(receipt["actual_head_sha"], last_dual)
+    claimed_files = receipt.get("metadata_only_diff_files")
+    _require(
+        receipt.get("dual_audited_code_sha") == last_dual
+        and receipt.get("dual_audited_is_ancestor") is True
+        and isinstance(claimed_files, list)
+        and bool(claimed_files)
+        and claimed_files == sorted(set(claimed_files))
+        and "workflow/loop_state_code.json" in claimed_files
+        and all(_is_allowed_workflow_metadata_path(item) for item in claimed_files),
+        "Confirmation gate metadata-only diff must change only workflow/*.{json,md} including loop_state_code.json",
+    )
+    is_ancestor, actual_files = _git_metadata_diff(last_dual, receipt["actual_head_sha"])
+    _require(
+        is_ancestor is True
+        and actual_files == claimed_files
+        and all(_is_allowed_workflow_metadata_path(item) for item in actual_files),
+        "Confirmation gate git diff between dual-audited commit and HEAD failed metadata-only verification",
+    )
+    _verify_committed_loop_state(receipt["actual_head_sha"], last_dual)
 
 
 def _check_confirmation_gate(controller, protocol, output_dir, protocol_sha256=None):
@@ -914,12 +908,8 @@ def _check_confirmation_gate(controller, protocol, output_dir, protocol_sha256=N
         "actual_tree_sha": actual["git_tree_sha"], "git_clean": actual["git_clean"],
         "checked_at_utc": datetime.now(timezone.utc).isoformat(),
     }
-    direct_head_dual = (
-        controller_result.get("has_head_tier1_audit") is True
-        and controller_result.get("has_head_tier2_audit") is True
-    )
     last_dual = controller_result.get("last_dual_audited_sha")
-    if not direct_head_dual and _is_hex_digest(last_dual, 40) and last_dual != actual["git_head_sha"]:
+    if _is_hex_digest(last_dual, 40) and last_dual != actual["git_head_sha"]:
         is_ancestor, diff_files = _git_metadata_diff(last_dual, actual["git_head_sha"])
         receipt["dual_audited_code_sha"] = last_dual
         receipt["dual_audited_is_ancestor"] = is_ancestor
