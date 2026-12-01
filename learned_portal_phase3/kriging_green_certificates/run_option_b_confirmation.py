@@ -444,11 +444,10 @@ def _verify_committed_loop_state(head_sha, audited_sha):
             "Committed loop state round numbers must be unique strictly increasing positive integers",
         )
         prev_round = rnum
-    if "current_round" in state and state["current_round"] is not None:
-        _require(
-            type(state["current_round"]) is int and state["current_round"] >= prev_round,
-            "Committed loop state current_round is inconsistent with recorded rounds",
-        )
+    _require(
+        "current_round" in state and type(state["current_round"]) is int and state["current_round"] >= prev_round,
+        "Committed loop state current_round is inconsistent with recorded rounds",
+    )
     matching_indices = [
         idx for idx, entry in enumerate(rounds)
         if _matches_commit(entry.get("commit_sha"), audited_sha)
@@ -474,8 +473,8 @@ def _verify_committed_loop_state(head_sha, audited_sha):
         _require(
             type(later.get("p0_count")) is int and later["p0_count"] == 0
             and type(later.get("p1_count")) is int and later["p1_count"] == 0
-            and later.get("tests_verified") is not False
-            and (l_rv is None or isinstance(l_rv, str) and l_rv.strip().lower() in ROUND_CONFIRMATION_VERDICTS)
+            and later.get("tests_verified") is True
+            and isinstance(l_rv, str) and l_rv.strip().lower() in ROUND_CONFIRMATION_VERDICTS
             and (l_t1 is None or isinstance(l_t1, str) and l_t1.strip().lower() in TIER1_CONFIRMATION_VERDICTS)
             and (l_t2 is None or isinstance(l_t2, str) and l_t2.strip().lower() in TIER2_CONFIRMATION_VERDICTS),
             "Committed loop state records unresolved audit issues after dual-audited commit",

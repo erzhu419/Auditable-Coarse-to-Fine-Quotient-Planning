@@ -1608,19 +1608,21 @@ def dual_audited_git_repo(monkeypatch, tmp_path):
         return git_out(*args, text=True).strip()
 
     def make_state(audited_sha, *, rounds=None, web_enabled=True, codex_enabled=True, open_issues=None):
+        rows = rounds if rounds is not None else [{
+            "round": 5, "commit_sha": audited_sha, "verdict": "pre_experiment_ok",
+            "p0_count": 0, "p1_count": 0,
+            "tests_verified": True, "tier1_verdict": "pass", "tier2_verdict": "approved",
+        }]
         return {
             "loop_type": "code",
+            "current_round": max((r["round"] for r in rows if type(r.get("round")) is int), default=0),
             "open_issues": [] if open_issues is None else open_issues,
             "steps": {
                 "codex_audit": {"enabled": codex_enabled},
                 "web_audit": {"enabled": web_enabled},
             },
             "termination": {"stop_on_verdicts": ["pass", "code_stage_complete"]},
-            "rounds": rounds if rounds is not None else [{
-                "round": 5, "commit_sha": audited_sha, "verdict": "pre_experiment_ok",
-                "p0_count": 0, "p1_count": 0,
-                "tests_verified": True, "tier1_verdict": "pass", "tier2_verdict": "approved",
-            }],
+            "rounds": rows,
         }
 
     git("init")
@@ -2536,7 +2538,12 @@ def test_r5_metadata_only_already_dual_covered_gate_and_real_git_diff(monkeypatc
     )
 
     def _loop_state(audited_sha, *, rounds=None, web_enabled=True, codex_enabled=True,
-                    open_issues=None, stop_on_verdicts=None, current_round=None):
+                    open_issues=None, stop_on_verdicts=None, current_round="auto"):
+        rows = rounds if rounds is not None else [{
+            "round": 5, "commit_sha": audited_sha, "verdict": "pre_experiment_ok",
+            "p0_count": 0, "p1_count": 0,
+            "tests_verified": True, "tier1_verdict": "pass", "tier2_verdict": "approved",
+        }]
         st = {
             "loop_type": "code",
             "open_issues": [] if open_issues is None else open_issues,
@@ -2546,13 +2553,11 @@ def test_r5_metadata_only_already_dual_covered_gate_and_real_git_diff(monkeypatc
             },
             "termination": {"stop_on_verdicts": ["pass", "code_stage_complete"]
                             if stop_on_verdicts is None else stop_on_verdicts},
-            "rounds": rounds if rounds is not None else [{
-                "round": 5, "commit_sha": audited_sha, "verdict": "pre_experiment_ok",
-                "p0_count": 0, "p1_count": 0,
-                "tests_verified": True, "tier1_verdict": "pass", "tier2_verdict": "approved",
-            }],
+            "rounds": rows,
         }
-        if current_round is not None:
+        if current_round == "auto":
+            st["current_round"] = max((r["round"] for r in rows if type(r.get("round")) is int), default=0)
+        elif current_round != "omit":
             st["current_round"] = current_round
         return st
 
@@ -2689,6 +2694,9 @@ def test_r5_metadata_only_already_dual_covered_gate_and_real_git_diff(monkeypatc
             {"round": 5, "commit_sha": s1, "verdict": "pre_experiment_ok", "p0_count": 0, "p1_count": 0,
              "tests_verified": True, "tier1_verdict": "pass", "tier2_verdict": "approved"},
         ])),
+        ("r5_02_null_current_round", _loop_state(s1, current_round=None)),
+        ("r5_02_missing_current_round", _loop_state(s1, current_round="omit")),
+        ("r5_02_bool_current_round", _loop_state(s1, current_round=True)),
         ("later_reject_after_pass", _loop_state(s1, rounds=[
             {"round": 5, "commit_sha": s1, "verdict": "pre_experiment_ok", "p0_count": 0, "p1_count": 0,
              "tests_verified": True, "tier1_verdict": "pass", "tier2_verdict": "approved"},
@@ -2747,6 +2755,9 @@ def test_r5_metadata_only_already_dual_covered_gate_and_real_git_diff(monkeypatc
             ("r5_02_duplicate_5_5", "unique strictly increasing positive integers"),
             ("r5_02_non_positive_round", "unique strictly increasing positive integers"),
             ("r5_02_stale_current_round", "current_round is inconsistent"),
+            ("r5_02_null_current_round", "current_round is inconsistent"),
+            ("r5_02_missing_current_round", "current_round is inconsistent"),
+            ("r5_02_bool_current_round", "current_round is inconsistent"),
             ("later_reject_after_pass", "unresolved audit issues after dual-audited commit"),
         ):
             with pytest.raises(ValueError, match=pattern):
