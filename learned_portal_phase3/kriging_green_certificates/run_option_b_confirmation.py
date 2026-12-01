@@ -675,7 +675,7 @@ def _execute(output, max_workers, *, controller=None, configuration=_CONFIRMATIO
         protocol, protocol_sha256 = _load_protocol(output, configuration)
         gate_binding = {}
         if configuration is _CONFIRMATION_CONFIGURATION or controller is not None:
-            gate_binding[GATE_DIGEST] = _check_confirmation_gate(controller, protocol, output)
+            gate_binding[GATE_DIGEST] = _check_confirmation_gate(controller, protocol, output, protocol_sha256)
         gate_sha = gate_binding.get(GATE_DIGEST)
         roster = protocol["map_specs"]
         manifest_path = output / "sealed_manifest.json"
@@ -705,11 +705,14 @@ def _execute(output, max_workers, *, controller=None, configuration=_CONFIRMATIO
         return manifest
 
 
-def _validate_gate_receipt(receipt, protocol):
+def _validate_gate_receipt(receipt, protocol, protocol_sha256=None):
     result = receipt["controller_result"]
     _require(result.get("allowed") is True and result.get("experiment_tier") == "confirmation"
              and result.get("has_head_tier1_audit") is True and result.get("has_head_tier2_audit") is True,
              "Confirmation gate must record both post-build audits on the frozen revision")
+    if protocol_sha256 is not None:
+        _require(_is_hex_digest(protocol_sha256, 64) and receipt.get("protocol_sha256") == protocol_sha256,
+                 "Confirmation gate protocol SHA-256 mismatch")
     _require(_is_hex_digest(protocol["git_head_sha"], 40)
              and receipt["actual_head_sha"] == protocol["git_head_sha"] == result.get("head_sha"),
              "Confirmation gate HEAD SHA mismatch")
@@ -721,11 +724,13 @@ def _validate_gate_receipt(receipt, protocol):
              "Invalid confirmation gate receipt provenance")
 
 
-def _check_confirmation_gate(controller, protocol, output_dir):
+def _check_confirmation_gate(controller, protocol, output_dir, protocol_sha256=None):
     controller = controller or shutil.which("loop_controller.py")
     _require(controller, "Provide the research relay loop_controller.py with --loop-controller")
     controller = Path(controller).resolve()
     controller_sha = _sha(controller)
+    if protocol_sha256 is None:
+        protocol_sha256 = _sha(output_dir / "protocol.json")
     gate = subprocess.run(
         [sys.executable, "-B", str(controller), "check-pre-experiment",
          str(ROOT), "--experiment-tier", "confirmation"],
@@ -735,17 +740,18 @@ def _check_confirmation_gate(controller, protocol, output_dir):
         raise ValueError(f"Confirmation gate denied execution: {gate.stdout or gate.stderr}")
     actual = _git_identity()
     receipt = {
+        "protocol_sha256": protocol_sha256,
         "controller_result": _read_json(StringIO(gate.stdout)), "controller_path": str(controller),
         "controller_sha256": controller_sha, "actual_head_sha": actual["git_head_sha"],
         "actual_tree_sha": actual["git_tree_sha"], "git_clean": actual["git_clean"],
         "checked_at_utc": datetime.now(timezone.utc).isoformat(),
     }
-    _validate_gate_receipt(receipt, protocol)
+    _validate_gate_receipt(receipt, protocol, protocol_sha256)
     _require(_sha(controller) == controller_sha, "Confirmation controller changed during the gate check")
     path = output_dir / GATE_RECEIPT
     if path.exists():
         raw = path.read_bytes()
-        _validate_gate_receipt(_read_json_bytes(raw), protocol)
+        _validate_gate_receipt(_read_json_bytes(raw), protocol, protocol_sha256)
         return _bytes_sha(raw)
     preexisting = sorted(
         p.name for p in output_dir.iterdir()

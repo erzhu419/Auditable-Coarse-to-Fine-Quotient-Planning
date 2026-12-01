@@ -2389,13 +2389,16 @@ def test_r3_02_initial_gate_rejects_preexisting_maps_and_verifier_checks_map_gat
         runner._seal_map(spec, output=output, fixed=protocol["fixed_environment_and_sample"], protocol_sha256=protocol_sha)
     assert not (output / runner.GATE_RECEIPT).exists()
     # Initial gated execute MUST fail closed on pre-existing maps with zero post-gate planning calls.
+    orig_plan_method = runner._plan_method
     monkeypatch.setattr(runner, "_plan_method", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Should not plan")))
     with pytest.raises(ValueError, match="Pre-existing map or manifest artifacts found before initial confirmation gate"):
         runner._execute(output, 1, configuration=configuration, controller=controller)
     assert not (output / runner.GATE_RECEIPT).exists()
+    monkeypatch.setattr(runner, "_plan_method", orig_plan_method)
 
     # Even if an attacker manually writes a valid gate receipt + manifest onto ungated map receipts, verifier MUST fail closed.
     gate_receipt = {
+        "protocol_sha256": protocol_sha,
         "controller_result": gate_result, "controller_path": str(controller.resolve()),
         "controller_sha256": runner._sha(controller), "actual_head_sha": git["git_head_sha"],
         "actual_tree_sha": git["git_tree_sha"], "git_clean": True,
@@ -2418,3 +2421,32 @@ def test_r3_02_initial_gate_rejects_preexisting_maps_and_verifier_checks_map_gat
     verified_bad_gate = verifier._verify(output, 1, configuration=configuration, min_wins=2,
                                          expected_gate_receipt_sha256="0" * 64)
     assert any("Expected confirmation gate receipt SHA-256 mismatch" in e for e in verified_bad_gate["integrity_error_details"])
+
+    # Cross-protocol gate receipt reuse on the same Git revision MUST also fail closed.
+    cross_gate = {**gate_receipt, "protocol_sha256": "f" * 64}
+    runner._write(output / runner.GATE_RECEIPT, cross_gate)
+    cross_sha = runner._sha(output / runner.GATE_RECEIPT)
+    runner._write(output / "sealed_manifest.json", {
+        "protocol_sha256": protocol_sha, runner.GATE_DIGEST: cross_sha, "files": files,
+    })
+    verified_cross = verifier._verify(output, 1, configuration=configuration, min_wins=2,
+                                      expected_gate_receipt_sha256=cross_sha)
+    assert verified_cross["confirmation"]["status"] == "FAIL"
+    assert any("Confirmation gate protocol SHA-256 mismatch" in e for e in verified_cross["integrity_error_details"])
+
+    # Archive decompression uses the exact hashed byte snapshot (no gzip.open reopen TOCTOU).
+    orig_gzip_open = verifier.gzip.open
+    monkeypatch.setattr(verifier.gzip, "open", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Should not reopen archive path")))
+    try:
+        output_clean = tmp_path / "r3-02-archive-snapshot"
+        clean_proto_sha = runner.freeze(output_clean)
+        clean_manifest = runner._execute(output_clean, 1, configuration=configuration, controller=controller)
+        clean_verified = verifier._verify(
+            output_clean, 1, configuration=configuration, min_wins=2,
+            expected_protocol_sha256=clean_proto_sha,
+            expected_gate_receipt_sha256=clean_manifest[runner.GATE_DIGEST],
+            expected_sealed_manifest_sha256=runner._sha(output_clean / "sealed_manifest.json"),
+        )
+        assert clean_verified["integrity_errors"] == 0, clean_verified["integrity_error_details"]
+    finally:
+        monkeypatch.setattr(verifier.gzip, "open", orig_gzip_open)

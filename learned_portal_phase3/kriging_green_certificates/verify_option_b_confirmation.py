@@ -398,11 +398,11 @@ def _verify_map(spec, *, output, protocol, protocol_sha256, file_hashes, gate_re
                      "Map receipt confirmation gate receipt SHA-256 mismatch")
         else:
             _require(GATE_DIGEST not in receipt, "Unexpected confirmation gate digest in ungated map receipt")
+        archive_raw = (output / archive_name).read_bytes()
         _require(receipt["sealed_policies_archive"] == archive_name
                  and receipt["sealed_policies_archive_sha256"] == file_hashes[archive_name]
-                 and _sha(output / archive_name) == file_hashes[archive_name], "Map archive binding mismatch")
-        with gzip.open(output / archive_name, "rb") as stream:
-            archive = _read_json(stream)
+                 and _bytes_sha(archive_raw) == file_hashes[archive_name], "Map archive binding mismatch")
+        archive = _read_json_bytes(gzip.decompress(archive_raw))
         _require(type(archive) is dict and len(archive) == receipt["sealed_policy_count"],
                  "Sealed policy count mismatch")
 
@@ -887,7 +887,7 @@ def _verify(output, max_workers=8, *, configuration=_configuration, min_wins=7,
                              "Expected confirmation gate receipt SHA-256 mismatch")
                 _require(manifest.get(GATE_DIGEST) == gate_binding[GATE_DIGEST],
                          "Confirmation gate receipt SHA-256 mismatch")
-                _validate_gate_receipt(_read_json_bytes(gate_raw), protocol)
+                _validate_gate_receipt(_read_json_bytes(gate_raw), protocol, protocol_sha256)
             names = [name for spec in protocol["map_specs"] for name in _artifact_names(spec)]
             file_hashes = {name: _sha(output / name) for name in names}
             _require(manifest == {"protocol_sha256": protocol_sha256, "files": file_hashes, **gate_binding},
