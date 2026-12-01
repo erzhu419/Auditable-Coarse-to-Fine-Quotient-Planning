@@ -1617,7 +1617,8 @@ def dual_audited_git_repo(monkeypatch, tmp_path):
             },
             "termination": {"stop_on_verdicts": ["pass", "code_stage_complete"]},
             "rounds": rounds if rounds is not None else [{
-                "round": 5, "commit_sha": audited_sha, "p0_count": 0, "p1_count": 0,
+                "round": 5, "commit_sha": audited_sha, "verdict": "pre_experiment_ok",
+                "p0_count": 0, "p1_count": 0,
                 "tests_verified": True, "tier1_verdict": "pass", "tier2_verdict": "approved",
             }],
         }
@@ -2534,20 +2535,26 @@ def test_r5_metadata_only_already_dual_covered_gate_and_real_git_diff(monkeypatc
         verify_option_b_confirmation as verifier,
     )
 
-    def _loop_state(audited_sha, *, rounds=None, web_enabled=True, codex_enabled=True, open_issues=None):
-        return {
+    def _loop_state(audited_sha, *, rounds=None, web_enabled=True, codex_enabled=True,
+                    open_issues=None, stop_on_verdicts=None, current_round=None):
+        st = {
             "loop_type": "code",
             "open_issues": [] if open_issues is None else open_issues,
             "steps": {
                 "codex_audit": {"enabled": codex_enabled},
                 "web_audit": {"enabled": web_enabled},
             },
-            "termination": {"stop_on_verdicts": ["pass", "code_stage_complete"]},
+            "termination": {"stop_on_verdicts": ["pass", "code_stage_complete"]
+                            if stop_on_verdicts is None else stop_on_verdicts},
             "rounds": rounds if rounds is not None else [{
-                "round": 5, "commit_sha": audited_sha, "p0_count": 0, "p1_count": 0,
+                "round": 5, "commit_sha": audited_sha, "verdict": "pre_experiment_ok",
+                "p0_count": 0, "p1_count": 0,
                 "tests_verified": True, "tier1_verdict": "pass", "tier2_verdict": "approved",
             }],
         }
+        if current_round is not None:
+            st["current_round"] = current_round
+        return st
 
     # 1. Real temporary git repository exercising _git_metadata_diff + _verify_committed_loop_state.
     repo = tmp_path / "repo"
@@ -2626,29 +2633,67 @@ def test_r5_metadata_only_already_dual_covered_gate_and_real_git_diff(monkeypatc
     git("commit", "-m", "bad workflow py")
     s_wf_py = git("rev-parse", "HEAD")
 
-    # Codex P1-1 negative controls: later P0 on S1, disabled web_audit, open issues, failed tests.
+    # Codex P1-1 + Tier-2 R5-01/R5-02 negative controls (plus valid remediation positive control).
     bad_state_commits = {}
     for tag, state_obj in (
         ("later_p0", _loop_state(s1, rounds=[
-            {"round": 4, "commit_sha": s1, "p0_count": 0, "p1_count": 0, "tests_verified": True,
-             "tier1_verdict": "pass", "tier2_verdict": "approved"},
-            {"round": 5, "commit_sha": s1, "p0_count": 1, "p1_count": 0, "tests_verified": True,
-             "tier1_verdict": "needs_surgical_fix", "tier2_verdict": "p0_blocker"},
+            {"round": 4, "commit_sha": s1, "verdict": "pre_experiment_ok", "p0_count": 0, "p1_count": 0,
+             "tests_verified": True, "tier1_verdict": "pass", "tier2_verdict": "approved"},
+            {"round": 5, "commit_sha": s1, "verdict": "needs_targeted_fix", "p0_count": 1, "p1_count": 0,
+             "tests_verified": True, "tier1_verdict": "needs_surgical_fix", "tier2_verdict": "p0_blocker"},
         ])),
         ("web_disabled", _loop_state(s1, web_enabled=False, rounds=[
-            {"round": 5, "commit_sha": s1, "p0_count": 0, "p1_count": 0, "tests_verified": True,
-             "tier1_verdict": "pass", "tier2_verdict": None},
+            {"round": 5, "commit_sha": s1, "verdict": "pre_experiment_ok", "p0_count": 0, "p1_count": 0,
+             "tests_verified": True, "tier1_verdict": "pass", "tier2_verdict": None},
         ])),
         ("open_issues", _loop_state(s1, open_issues=[{"id": "P1-X", "severity": "P1", "status": "open"}])),
         ("tests_unverified", _loop_state(s1, rounds=[
-            {"round": 5, "commit_sha": s1, "p0_count": 0, "p1_count": 0, "tests_verified": False,
-             "tier1_verdict": "pass", "tier2_verdict": "approved"},
+            {"round": 5, "commit_sha": s1, "verdict": "pre_experiment_ok", "p0_count": 0, "p1_count": 0,
+             "tests_verified": False, "tier1_verdict": "pass", "tier2_verdict": "approved"},
         ])),
         ("later_abbrev_fail", _loop_state(s1, rounds=[
-            {"round": 4, "commit_sha": s1, "p0_count": 0, "p1_count": 0, "tests_verified": True,
-             "tier1_verdict": "pass", "tier2_verdict": "approved"},
-            {"round": 5, "commit_sha": s1[:12], "p0_count": 0, "p1_count": 0, "tests_verified": False,
-             "tier1_verdict": "needs_surgical_fix", "tier2_verdict": "p1_blocker"},
+            {"round": 4, "commit_sha": s1, "verdict": "pre_experiment_ok", "p0_count": 0, "p1_count": 0,
+             "tests_verified": True, "tier1_verdict": "pass", "tier2_verdict": "approved"},
+            {"round": 5, "commit_sha": s1[:12], "verdict": "needs_targeted_fix", "p0_count": 0, "p1_count": 0,
+             "tests_verified": False, "tier1_verdict": "needs_surgical_fix", "tier2_verdict": "p1_blocker"},
+        ])),
+        ("r5_01_reject_in_stop_verdicts", _loop_state(s1, stop_on_verdicts=["reject", "pass"], rounds=[
+            {"round": 5, "commit_sha": s1, "verdict": "pre_experiment_ok", "p0_count": 0, "p1_count": 0,
+             "tests_verified": True, "tier1_verdict": "pass", "tier2_verdict": "reject"},
+        ])),
+        ("r5_01_role_swapped", _loop_state(s1, rounds=[
+            {"round": 5, "commit_sha": s1, "verdict": "pre_experiment_ok", "p0_count": 0, "p1_count": 0,
+             "tests_verified": True, "tier1_verdict": "approved", "tier2_verdict": "pass"},
+        ])),
+        ("r5_01_reject_round_verdict", _loop_state(s1, stop_on_verdicts=["reject"], rounds=[
+            {"round": 5, "commit_sha": s1, "verdict": "reject", "p0_count": 0, "p1_count": 0,
+             "tests_verified": True, "tier1_verdict": "pass", "tier2_verdict": "approved"},
+        ])),
+        ("r5_02_out_of_order_6_5", _loop_state(s1, rounds=[
+            {"round": 6, "commit_sha": s1, "verdict": "needs_targeted_fix", "p0_count": 0, "p1_count": 1,
+             "tests_verified": False, "tier1_verdict": "pass", "tier2_verdict": "p1_blocker"},
+            {"round": 5, "commit_sha": s1, "verdict": "pre_experiment_ok", "p0_count": 0, "p1_count": 0,
+             "tests_verified": True, "tier1_verdict": "pass", "tier2_verdict": "approved"},
+        ])),
+        ("r5_02_duplicate_5_5", _loop_state(s1, rounds=[
+            {"round": 5, "commit_sha": s1, "verdict": "needs_targeted_fix", "p0_count": 0, "p1_count": 1,
+             "tests_verified": False, "tier1_verdict": "pass", "tier2_verdict": "p1_blocker"},
+            {"round": 5, "commit_sha": s1, "verdict": "pre_experiment_ok", "p0_count": 0, "p1_count": 0,
+             "tests_verified": True, "tier1_verdict": "pass", "tier2_verdict": "approved"},
+        ])),
+        ("r5_02_non_positive_round", _loop_state(s1, rounds=[
+            {"round": 0, "commit_sha": s1, "verdict": "pre_experiment_ok", "p0_count": 0, "p1_count": 0,
+             "tests_verified": True, "tier1_verdict": "pass", "tier2_verdict": "approved"},
+        ])),
+        ("r5_02_stale_current_round", _loop_state(s1, current_round=4, rounds=[
+            {"round": 5, "commit_sha": s1, "verdict": "pre_experiment_ok", "p0_count": 0, "p1_count": 0,
+             "tests_verified": True, "tier1_verdict": "pass", "tier2_verdict": "approved"},
+        ])),
+        ("later_reject_after_pass", _loop_state(s1, rounds=[
+            {"round": 5, "commit_sha": s1, "verdict": "pre_experiment_ok", "p0_count": 0, "p1_count": 0,
+             "tests_verified": True, "tier1_verdict": "pass", "tier2_verdict": "approved"},
+            {"round": 6, "commit_sha": "0" * 40, "verdict": "reject", "p0_count": 0, "p1_count": 0,
+             "tests_verified": True, "tier1_verdict": "pass", "tier2_verdict": "reject"},
         ])),
     ):
         git("checkout", "-f", s1)
@@ -2656,6 +2701,18 @@ def test_r5_metadata_only_already_dual_covered_gate_and_real_git_diff(monkeypatc
         git("add", ".")
         git("commit", "-m", f"bad state {tag}")
         bad_state_commits[tag] = git("rev-parse", "HEAD")
+
+    # R5-02 legal remediation positive control: round 6 fails, round 7 remediates and passes cleanly.
+    git("checkout", "-f", s1)
+    (repo / "workflow" / "loop_state_code.json").write_text(json.dumps(_loop_state(s1, current_round=7, rounds=[
+        {"round": 6, "commit_sha": s1, "verdict": "needs_targeted_fix", "p0_count": 0, "p1_count": 1,
+         "tests_verified": False, "tier1_verdict": "pass", "tier2_verdict": "p1_blocker"},
+        {"round": 7, "commit_sha": s1, "verdict": "pre_experiment_ok", "p0_count": 0, "p1_count": 0,
+         "tests_verified": True, "tier1_verdict": "pass", "tier2_verdict": "approved"},
+    ])) + "\n")
+    git("add", ".")
+    git("commit", "-m", "good state remediated 6 fail 7 pass")
+    s_remediated_ok = git("rev-parse", "HEAD")
 
     # Submodule gitlink commit with diff.ignoreSubmodules=all configured locally.
     git("checkout", "-f", s1)
@@ -2675,6 +2732,7 @@ def test_r5_metadata_only_already_dual_covered_gate_and_real_git_diff(monkeypatc
         assert diff_files == ["workflow/loop_state_code.json", "workflow/notes.md"]
         assert all(runner._is_allowed_workflow_metadata_path(p) for p in diff_files)
         runner._verify_committed_loop_state(s2, s1)
+        runner._verify_committed_loop_state(s_remediated_ok, s1)
 
         for tag, pattern in (
             ("later_p0", "did not pass both tiers cleanly"),
@@ -2682,6 +2740,14 @@ def test_r5_metadata_only_already_dual_covered_gate_and_real_git_diff(monkeypatc
             ("open_issues", "still has open audit issues"),
             ("tests_unverified", "did not pass both tiers cleanly"),
             ("later_abbrev_fail", "did not pass both tiers cleanly"),
+            ("r5_01_reject_in_stop_verdicts", "did not pass both tiers cleanly"),
+            ("r5_01_role_swapped", "did not pass both tiers cleanly"),
+            ("r5_01_reject_round_verdict", "did not pass both tiers cleanly"),
+            ("r5_02_out_of_order_6_5", "unique strictly increasing positive integers"),
+            ("r5_02_duplicate_5_5", "unique strictly increasing positive integers"),
+            ("r5_02_non_positive_round", "unique strictly increasing positive integers"),
+            ("r5_02_stale_current_round", "current_round is inconsistent"),
+            ("later_reject_after_pass", "unresolved audit issues after dual-audited commit"),
         ):
             with pytest.raises(ValueError, match=pattern):
                 runner._verify_committed_loop_state(bad_state_commits[tag], s1)

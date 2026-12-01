@@ -66,10 +66,10 @@ SEED_RULE = (
 GATE_RECEIPT = "confirmation_gate_receipt.json"
 GATE_DIGEST = "confirmation_gate_receipt_sha256"
 GIT_FIELDS = ("git_head_sha", "git_tree_sha", "git_clean")
-PASSING_AUDIT_VERDICTS = frozenset({
-    "pass", "ok", "approved", "clean", "minor", "minor_revision",
-    "milestone_passed", "code_stage_complete", "ready_for_paper",
-    "pilot_ready", "pre_experiment_ok",
+TIER1_CONFIRMATION_VERDICTS = frozenset({"pass"})
+TIER2_CONFIRMATION_VERDICTS = frozenset({"approved"})
+ROUND_CONFIRMATION_VERDICTS = frozenset({
+    "pre_experiment_ok", "pass", "approved", "milestone_passed", "code_stage_complete",
 })
 STREAM_FIELDS = {"map": "map_seed", "acq": "acquisition_seed", "task": "task_seed"}
 
@@ -435,18 +435,28 @@ def _verify_committed_loop_state(head_sha, audited_sha):
     _require(state.get("open_issues") == [], "Committed loop state still has open audit issues")
     rounds = state.get("rounds")
     _require(isinstance(rounds, list) and bool(rounds), "Committed loop state has no recorded audit rounds")
-    term = state.get("termination") if isinstance(state.get("termination"), dict) else {}
-    stop_verdicts = {
-        v.strip().lower() for v in (term.get("stop_on_verdicts") or []) if isinstance(v, str)
-    }
-    passing = PASSING_AUDIT_VERDICTS | stop_verdicts
+    prev_round = 0
+    for entry in rounds:
+        _require(isinstance(entry, dict), "Committed loop state contains malformed round entry")
+        rnum = entry.get("round")
+        _require(
+            type(rnum) is int and rnum > prev_round,
+            "Committed loop state round numbers must be unique strictly increasing positive integers",
+        )
+        prev_round = rnum
+    if "current_round" in state and state["current_round"] is not None:
+        _require(
+            type(state["current_round"]) is int and state["current_round"] >= prev_round,
+            "Committed loop state current_round is inconsistent with recorded rounds",
+        )
     matching_indices = [
         idx for idx, entry in enumerate(rounds)
-        if isinstance(entry, dict) and _matches_commit(entry.get("commit_sha"), audited_sha)
+        if _matches_commit(entry.get("commit_sha"), audited_sha)
     ]
     _require(bool(matching_indices), f"Committed loop state has no audit round for {audited_sha}")
     last_idx = matching_indices[-1]
     latest = rounds[last_idx]
+    rv = latest.get("verdict")
     t1 = latest.get("tier1_verdict")
     t2 = latest.get("tier2_verdict")
     _require(
@@ -454,16 +464,20 @@ def _verify_committed_loop_state(head_sha, audited_sha):
         and type(latest.get("p0_count")) is int and latest["p0_count"] == 0
         and type(latest.get("p1_count")) is int and latest["p1_count"] == 0
         and latest.get("tests_verified") is True
-        and isinstance(t1, str) and t1.strip().lower() in passing
-        and isinstance(t2, str) and t2.strip().lower() in passing,
+        and isinstance(rv, str) and rv.strip().lower() in ROUND_CONFIRMATION_VERDICTS
+        and isinstance(t1, str) and t1.strip().lower() in TIER1_CONFIRMATION_VERDICTS
+        and isinstance(t2, str) and t2.strip().lower() in TIER2_CONFIRMATION_VERDICTS,
         f"Latest committed audit round for {audited_sha} did not pass both tiers cleanly",
     )
     for later in rounds[last_idx + 1:]:
+        l_rv, l_t1, l_t2 = later.get("verdict"), later.get("tier1_verdict"), later.get("tier2_verdict")
         _require(
-            isinstance(later, dict)
-            and type(later.get("p0_count")) is int and later["p0_count"] == 0
+            type(later.get("p0_count")) is int and later["p0_count"] == 0
             and type(later.get("p1_count")) is int and later["p1_count"] == 0
-            and not (_matches_commit(later.get("commit_sha"), head_sha) and later.get("tests_verified") is False),
+            and later.get("tests_verified") is not False
+            and (l_rv is None or isinstance(l_rv, str) and l_rv.strip().lower() in ROUND_CONFIRMATION_VERDICTS)
+            and (l_t1 is None or isinstance(l_t1, str) and l_t1.strip().lower() in TIER1_CONFIRMATION_VERDICTS)
+            and (l_t2 is None or isinstance(l_t2, str) and l_t2.strip().lower() in TIER2_CONFIRMATION_VERDICTS),
             "Committed loop state records unresolved audit issues after dual-audited commit",
         )
 
