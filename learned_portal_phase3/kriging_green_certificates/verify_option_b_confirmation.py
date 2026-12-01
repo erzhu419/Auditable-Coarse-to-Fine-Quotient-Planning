@@ -52,8 +52,9 @@ SUMMARY_METRICS = ("J", "regret", "U_minus_J", "L_direct", "L_row", "U", "W")
 FALLBACK_FIELDS = ("one_step_lower_fallback", "global_upper_fallback", "fallback_used")
 SHARED_LOWER_FIELDS = (*LOWERS, "cache_key_sha256", "lower_bound_ms", "one_step_lower_fallback")
 PRIMARY_REPLAY_FIELDS = (
-    *LOWERS, "U", "U_row_cand", "U_map_cand", "U_global", "U_struct_row", "U_tabular_row",
-    "selected_candidate", "cache_key_sha256", "width", "effective_polish_rounds",
+    *LOWERS, "U", "U_row", "U_row_cand", "U_map_cand", "U_map_global", "U_global",
+    "U_struct_row", "U_tabular_row", "selected_candidate", "row_cand_available",
+    "map_available", "cache_key_sha256", "width", "effective_polish_rounds",
 )
 
 
@@ -182,10 +183,14 @@ def _check_primary_replay(planner, entry, s0, gm, fixed):
     )
     actual = {key: _seal_value(replay[key]) for key in PRIMARY_REPLAY_FIELDS}
     claimed = {key: entry[key] for key in PRIMARY_REPLAY_FIELDS}
-    for role in ("deployed", "row_cand", "map_cand"):
+    for role in ("deployed", "row", "row_cand", "map_cand"):
         _, key = CANDIDATES[role]
         actual[key] = replay[key] or None
         claimed[key] = entry["policy_sha256s"][role]
+    for label, info_key in (("row_cand", "info_row"), ("map_cand", "info_map")):
+        for metric in ("U_row", "U_struct_row", "U_global", "U_tabular_row"):
+            actual[f"{label}.{metric}"] = _seal_value(replay[info_key].get(metric))
+            claimed[f"{label}.{metric}"] = entry["candidate_breakdown"][label].get(metric)
     mismatches = [key for key in actual if _json_bytes(actual[key]) != _json_bytes(claimed[key])]
     _require(not mismatches, f"Primary Coarse replay mismatch for {', '.join(mismatches)}")
 

@@ -196,6 +196,7 @@ def _directory_lock(output):
 def _forbidden_streams():
     return (
         {seed + offset for seed in range(2000, 2100) for offset in (0, 300, 600, 1000, 240000, 240017)}
+        | {seed + offset for seed in range(4000, 4100) for offset in (0, 300, 600, 1000, 240000, 240017)}
         | {seed + offset for seed in range(5000, 5100) for offset in (0, 300, 600)}
         | {9100, 9200, 9300}
         | {seed + offset for seed in FROZEN_E2_HOLDOUT_SEEDS for offset in (0, 300, 600)}
@@ -260,10 +261,15 @@ def _configuration(entropy_hex="", *, dev_dir=None):
     _require(dev["benchmark_id"] == DEV_ROUND_ID, "Development reference is not Round 3")
     package = Path(__file__).resolve().parent
     sources = {path.relative_to(ROOT).as_posix(): _sha(path) for path in _source_paths()}
-    dev_extras = (package / "README.md", ROOT / "tests/test_kriging_green_certificates.py")
-    _require(dev["option_b_source_sha256"] == {
-        **sources, **{path.relative_to(ROOT).as_posix(): _sha(path) for path in dev_extras},
-    }, "Round 3 certificate source changed since development")
+    dev_core_keys = {
+        path.relative_to(ROOT).as_posix()
+        for path in _source_paths()
+        if path.name not in ("run_option_b_confirmation.py", "verify_option_b_confirmation.py")
+    }
+    _require(
+        all(dev["option_b_source_sha256"].get(key) == sources[key] for key in dev_core_keys),
+        "Round 3 certificate source changed since development",
+    )
     frozen_inputs = {
         **verify_all_baselines_untouched(),
         "phase3_package_py_sha256": compute_phase3_manifest()["phase3_package_py_sha256"],

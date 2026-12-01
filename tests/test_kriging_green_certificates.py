@@ -1592,7 +1592,7 @@ def test_b08_confirmation_seed_roster_disjointness_and_protocol_schema(monkeypat
     from learned_portal_phase3.kriging_green_certificates import run_option_b_confirmation as runner
     from learned_portal_phase3.row_confidence_study.run_holdout_replanning import SEEDS
 
-    forbidden = {seed + offset for seed in range(2000, 2100)
+    forbidden = {seed + offset for seed in (*range(2000, 2100), *range(4000, 4100))
                  for offset in (0, 300, 600, 1000, 240000, 240017)}
     forbidden |= {seed + offset for seed in (*range(5000, 5100), *SEEDS) for offset in (0, 300, 600)}
     forbidden |= {9100, 9200, 9300}
@@ -2178,3 +2178,63 @@ def test_r2_04_triple_sha_gate_binding_and_external_digests_and_seed_hygiene(
                                  "files": {}})
     verified = verifier._verify(output, 1)
     assert any("HEAD SHA mismatch" in error for error in verified["integrity_error_details"])
+
+
+def test_r2_02_primary_replay_catches_mutated_row_only_policy(monkeypatch, tmp_path, round3_dev_reference):
+    from learned_portal_phase3.kriging_green_certificates import (
+        run_option_b_confirmation as runner,
+        verify_option_b_confirmation as verifier,
+    )
+
+    protocol = runner._configuration()
+    protocol["study"] = "Synthetic primary replay row-only policy mutation test"
+    protocol["map_specs"] = [
+        {"map_index": 0, "map_seed": 71, "acquisition_seed": 81, "task_seed": 95},
+    ]
+    protocol["fixed_environment_and_sample"].update(
+        gn=12, steps_per_map=5000, episode_len=12, tasks_per_map=1, goal_radius_nodes=2,
+    )
+
+    def configuration(entropy_hex):
+        assert entropy_hex == ""
+        return protocol
+
+    monkeypatch.setattr(runner, "_configuration", configuration)
+    monkeypatch.setattr(runner, "build_curved_3d_cave_env", _synthetic_confirmation_env)
+    monkeypatch.setattr(verifier, "build_curved_3d_cave_env", _synthetic_confirmation_env)
+    plan = runner._plan_method
+
+    def mutate_row_only(name, split, coords, support, tasks, fixed, policies):
+        receipt = plan(name, split, coords, support, tasks, fixed, policies)
+        if name == runner.TRACK_2A:
+            entry = receipt[runner.COARSE][0]
+            row = entry["candidate_breakdown"]["row_cand"]
+            map_cand = entry["candidate_breakdown"]["map_cand"]
+            row["U_row"] = row["U_struct_row"] = math.nextafter(float(map_cand["U_row"]), math.inf)
+            entry["U_row"] = map_cand["U_row"]
+            entry["policy_sha256s"]["row"] = entry["policy_sha256s"]["map_cand"]
+        return receipt
+
+    monkeypatch.setattr(runner, "_plan_method", mutate_row_only)
+    output = tmp_path / "row-only-drift"
+    runner.freeze(output)
+    runner._execute(output, 1, configuration=configuration)
+    verified = verifier._verify(output, 1, configuration=configuration, min_wins=1)
+    assert verified["confirmation"]["status"] == "FAIL"
+    assert verified["integrity_errors"] > 0
+    assert any("Primary Coarse replay mismatch" in error and "U_row" in error
+               for error in verified["integrity_error_details"])
+
+
+def test_r2_04_forbidden_streams_excludes_historical_option_a_e1_active_seeds():
+    from learned_portal_phase3.kriging_green_certificates import run_option_b_confirmation as runner
+
+    forbidden = runner._forbidden_streams()
+    for seed in range(4000, 4008):
+        assert seed in forbidden
+        assert seed + 240017 in forbidden
+    assert 244024 in forbidden
+    roster = runner._derive_map_specs("09de4ddd")
+    streams = {spec[field] for spec in roster for field in runner.STREAM_FIELDS.values()}
+    assert 244024 not in streams
+    assert streams.isdisjoint(forbidden)
