@@ -1,0 +1,624 @@
+{
+  "schema_version": 4,
+  "loop_id": "loop_72d73cbce9",
+  "state_version": 34,
+  "project_name": "Auditable Coarse-to-Fine Quotient Planning",
+  "wsl_project_root": "/home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning",
+  "roadmap_md": "/home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/workflow/ROADMAP.md",
+  "status": "active",
+  "current_round": 6,
+  "rounds_since_human_ack": 1,
+  "open_issues": [],
+  "rounds": [
+    {
+      "round": 1,
+      "batch": "03_diagnosis/batch_001_kriging_green_option_b_foundation",
+      "verdict": "needs_targeted_fix",
+      "p0_count": 5,
+      "p1_count": 4,
+      "ledger_p0_count": 5,
+      "ledger_p1_count": 4,
+      "unresolved_prev_count": 0,
+      "resolved_ids": [],
+      "added_issues": [
+        {
+          "id": "B-01",
+          "severity": "P0",
+          "source": "audit",
+          "summary": "cKDTree.query_pairs drops exact-distance boundary edge in radius graph",
+          "status": "open",
+          "opened_round": 1
+        },
+        {
+          "id": "B-02",
+          "severity": "P0",
+          "source": "audit",
+          "summary": "U_global filters Bohning curvature by p_ref_e>0 dropping underflowed legal softmax edges",
+          "status": "open",
+          "opened_round": 1
+        },
+        {
+          "id": "B-03",
+          "severity": "P0",
+          "source": "audit",
+          "summary": "certify_multistep_lower_bound defaults missing rho_unobs_hi to 0.0 on unknown-support tables",
+          "status": "open",
+          "opened_round": 1
+        },
+        {
+          "id": "B-04",
+          "severity": "P0",
+          "source": "audit",
+          "summary": "kriging_cost_certificate unscaled Euclidean norm squares underflow at 1e-200",
+          "status": "open",
+          "opened_round": 1
+        },
+        {
+          "id": "B-05",
+          "severity": "P0",
+          "source": "audit",
+          "summary": "Binary64 exact-Gram RKHS norm exceeds B_q; reformulate primary theorem to directly verified finite-feature existence contract",
+          "status": "open",
+          "opened_round": 1
+        },
+        {
+          "id": "B-06",
+          "severity": "P1",
+          "source": "audit",
+          "summary": "Explicit B_theta=2.0 silently overwritten to 1.3/1.4 and GoF framed too broadly",
+          "status": "open",
+          "opened_round": 1
+        },
+        {
+          "id": "B-07",
+          "severity": "P1",
+          "source": "audit",
+          "summary": "Add matched-information radius-only tabular baseline, same-policy attribution, and 4-map E2 50/50 vs 20/80 dev ablation",
+          "status": "open",
+          "opened_round": 1
+        },
+        {
+          "id": "B-08",
+          "severity": "P1",
+          "source": "audit",
+          "summary": "Pre-register 8 brand-new untouched E2 confirmation maps disjoint from dev and Option A holdout",
+          "status": "open",
+          "opened_round": 1
+        },
+        {
+          "id": "B-09",
+          "severity": "P1",
+          "source": "audit",
+          "summary": "Bind precomputed_lower cache to task/config digests and add sealed-artifact independent verifier",
+          "status": "open",
+          "opened_round": 1
+        }
+      ],
+      "new_issues_count": 9,
+      "new_direction_proposed": false,
+      "disagreement_status": "aligned",
+      "goal_achieved": false,
+      "roadmap_updated": false,
+      "strategic_fork": false,
+      "commit_sha": "7ecd1992392a1d11f006100de310a357f7ecef46",
+      "tests_verified": true,
+      "tier1_verdict": "needs_surgical_fix",
+      "tier2_verdict": "p0_blocker",
+      "evidence_files": [],
+      "summary": "Round 1 Codex audit + ChatGPT Web 6 Pro Max review completed on 7ecd199; 6 Pro found 4 concrete certificate-violation counterexamples (B-01..B-04), binary64 RKHS premise mismatch (B-05) with verified finite-feature fix, and 50/50 prefix probe cutting E2 seed 5000 Task 0 Track 2B width by 54.3%. All B-01..B-10 accepted for Round 2 before confirmation.",
+      "recorded_at": "2026-12-01T17:52:34+0800"
+    },
+    {
+      "round": 2,
+      "batch": "03_diagnosis/batch_002_option_b_b01_b10_and_50_50_dev",
+      "verdict": "needs_targeted_fix",
+      "p0_count": 1,
+      "p1_count": 4,
+      "ledger_p0_count": 1,
+      "ledger_p1_count": 4,
+      "unresolved_prev_count": 0,
+      "resolved_ids": [
+        "B-01",
+        "B-02",
+        "B-03",
+        "B-04",
+        "B-05",
+        "B-06",
+        "B-07",
+        "B-08",
+        "B-09"
+      ],
+      "added_issues": [
+        {
+          "id": "R2-01",
+          "severity": "P0",
+          "source": "audit",
+          "summary": "Align sampler, KL denominator, and both V*/J oracles on one exact normalized rational stochastic kernel P* (fixing negative KL on binary64 row sum != 1 and cumsum support loss on (1/2, 2^-54, 1/2-2^-54))",
+          "status": "open",
+          "opened_round": 2
+        },
+        {
+          "id": "R2-02",
+          "severity": "P1",
+          "source": "audit",
+          "summary": "Verify Full/Coarse shared lower-bound equality and independently replay both primary Coarse arms (Track 2A & known-support tabular) inside verify_option_b_confirmation.py",
+          "status": "open",
+          "opened_round": 2
+        },
+        {
+          "id": "R2-03",
+          "severity": "P1",
+          "source": "audit",
+          "summary": "Check policy support and properness strictly on non-goal rows reachable from s0 before hitting goal G",
+          "status": "open",
+          "opened_round": 2
+        },
+        {
+          "id": "R2-04",
+          "severity": "P1",
+          "source": "audit",
+          "summary": "Enforce exact triple-SHA equality (protocol == actual HEAD == controller head_sha) + clean worktree + external digest CLI flags + lowercase entropy_hex & unbiased modular seed derivation",
+          "status": "open",
+          "opened_round": 2
+        },
+        {
+          "id": "R2-05",
+          "severity": "P1",
+          "source": "audit",
+          "summary": "Eliminate 2^-53 grid bias in bounded cost sensor via exact dyadic refinement in basis_and_priors.py and add post-seal transition existence witness",
+          "status": "open",
+          "opened_round": 2
+        }
+      ],
+      "new_issues_count": 5,
+      "new_direction_proposed": false,
+      "disagreement_status": "aligned",
+      "goal_achieved": false,
+      "roadmap_updated": false,
+      "strategic_fork": false,
+      "commit_sha": "d634524a9f92b9b882766222a0f089ba74ebb00b",
+      "tests_verified": true,
+      "tier1_verdict": "pass_clean",
+      "tier2_verdict": "p0_blocker",
+      "evidence_files": [],
+      "summary": "Round 2 closed B-01..B-07 & B-10 (Codex Tier-1 PASS_CLEAN on d634524, 46/46 pytest -W error, 3232/3232 dev evals 0 viols, 50/50 Track 2B & 7/8 primary endpoint approved by 6 Pro). ChatGPT 6 Pro Max found 1 P0 (oracle/sampler passive-row normalization & cumsum alignment) + 4 P1 verifier/gate/cost-sensor bugs (R2-01..R2-05). All accepted for Round 3 before confirmation.",
+      "recorded_at": "2026-12-01T20:40:22+0800",
+      "p0_escalation_stage": "normal",
+      "perf_detour_stage": "normal"
+    },
+    {
+      "round": 3,
+      "batch": "03_diagnosis/batch_003_option_b_exact_kernel_and_verifier_hardening",
+      "verdict": "needs_targeted_fix",
+      "p0_count": 0,
+      "p1_count": 2,
+      "ledger_p0_count": 0,
+      "ledger_p1_count": 2,
+      "unresolved_prev_count": 0,
+      "resolved_ids": [
+        "R2-01",
+        "R2-02",
+        "R2-03",
+        "R2-04",
+        "R2-05"
+      ],
+      "added_issues": [
+        {
+          "id": "R3-01",
+          "severity": "P1",
+          "source": "audit",
+          "summary": "Verifier trusts self-reported cost_gof_fallback for cost-witness exemption instead of comparing reconstructed Track 2A & 2B cost_cert/trans_cert GoF fields",
+          "status": "open",
+          "opened_round": 3
+        },
+        {
+          "id": "R3-02",
+          "severity": "P1",
+          "source": "audit",
+          "summary": "Initial confirmation gate can retroactively ratify pre-existing map receipts; lock gate+execute, forbid pre-gate artifacts on initial launch, and bind gate receipt SHA into every map receipt",
+          "status": "open",
+          "opened_round": 3
+        }
+      ],
+      "new_issues_count": 2,
+      "new_direction_proposed": false,
+      "disagreement_status": "aligned",
+      "goal_achieved": false,
+      "roadmap_updated": false,
+      "strategic_fork": false,
+      "commit_sha": "faf715f011392df8c90ac61025594a8127173173",
+      "tests_verified": true,
+      "tier1_verdict": "pass_clean",
+      "tier2_verdict": "p1_blocker",
+      "evidence_files": [],
+      "summary": "Round 3 closed all R2-01..R2-05 P0/P1 issues (0 P0s remaining, 55/55 pytest -W error, SISC passed, 3232/3232 dev evals 0 viols, Codex PASS_CLEAN on faf715f). ChatGPT Web 6 Pro Max found 2 remaining confirmation-wrapper P1s (R3-01 verifier GoF trust, R3-02 pre-gate map ratification). Fixing strictly inside confirmation runner/verifier in Round 4.",
+      "recorded_at": "2026-12-01T22:50:15+0800",
+      "p0_escalation_stage": "normal",
+      "perf_detour_stage": "normal"
+    },
+    {
+      "round": 4,
+      "batch": "03_diagnosis/batch_004_option_b_r3_p1_final_signoff",
+      "verdict": "pre_experiment_ok",
+      "p0_count": 0,
+      "p1_count": 0,
+      "ledger_p0_count": 0,
+      "ledger_p1_count": 0,
+      "unresolved_prev_count": 0,
+      "resolved_ids": [
+        "R3-01",
+        "R3-02"
+      ],
+      "added_issues": [],
+      "new_issues_count": 0,
+      "new_direction_proposed": false,
+      "disagreement_status": "aligned",
+      "goal_achieved": false,
+      "roadmap_updated": false,
+      "strategic_fork": false,
+      "commit_sha": "8d12481e9db5605117fea8c81919909f754cd510",
+      "tests_verified": true,
+      "tier1_verdict": "pass",
+      "tier2_verdict": "approved",
+      "evidence_files": [
+        {
+          "path": "/home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/workflow/03_diagnosis/batch_004_option_b_r3_p1_final_signoff/02b_codex_reaudit.md",
+          "name": "02b_codex_reaudit.md",
+          "size_bytes": 3005,
+          "sha256": "6a8ab4365949c0611f145df6b73958820f7985656ffc3f871c6b0011882ea8a8",
+          "sha256_asserted": false,
+          "in_active_batch": true,
+          "cross_batch_violation": false,
+          "verified": true
+        },
+        {
+          "path": "/home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/workflow/03_diagnosis/batch_004_option_b_r3_p1_final_signoff/03_web_diagnosis.md",
+          "name": "03_web_diagnosis.md",
+          "size_bytes": 5977,
+          "sha256": "1838014c6c5171449ca469628385b04dc1a55ea0eb9f3607924d112b023d4a4c",
+          "sha256_asserted": false,
+          "in_active_batch": true,
+          "cross_batch_violation": false,
+          "verified": true
+        }
+      ],
+      "summary": "Round 4 closed R3-01 and R3-02 on 8d12481 (57/57 pytest -W error, SISC passed, 9 dev modules untouched). Codex Tier-1 PASS_CLEAN and ChatGPT Web 6 Pro Max READY_FOR_CONFIRMATION (0 P0, 0 P1). Pre-launch check uncovered a clean-worktree vs loop_state_code.json SHA-1 preimage catch-22 in _validate_gate_receipt vs loop_controller already_dual_covered; resolving cleanly in Round 5 via workflow-metadata-only diff check before confirmation.",
+      "recorded_at": "2026-12-02T00:04:05+0800",
+      "p0_escalation_stage": "normal",
+      "perf_detour_stage": "normal"
+    },
+    {
+      "round": 5,
+      "batch": "03_diagnosis/batch_005_option_b_gate_already_dual_covered_and_confirmat",
+      "verdict": "needs_targeted_fix",
+      "p0_count": 0,
+      "p1_count": 2,
+      "ledger_p0_count": 0,
+      "ledger_p1_count": 2,
+      "unresolved_prev_count": 0,
+      "resolved_ids": [],
+      "added_issues": [
+        {
+          "id": "R5-01",
+          "severity": "P1",
+          "source": "audit",
+          "summary": "Do not union untrusted termination.stop_on_verdicts into confirmation passing verdict sets; enforce fixed role-specific affirmative verdicts (Tier-1 pass, Tier-2 approved, affirmative round verdict)",
+          "status": "open",
+          "opened_round": 5,
+          "file": "learned_portal_phase3/kriging_green_certificates/run_option_b_confirmation.py"
+        },
+        {
+          "id": "R5-02",
+          "severity": "P1",
+          "source": "audit",
+          "summary": "Validate explicit round numbers are unique strictly increasing positive integers before selecting latest round in _verify_committed_loop_state so out-of-order [6,5] cannot hide newer failures",
+          "status": "open",
+          "opened_round": 5,
+          "file": "learned_portal_phase3/kriging_green_certificates/run_option_b_confirmation.py"
+        }
+      ],
+      "new_issues_count": 2,
+      "new_direction_proposed": false,
+      "disagreement_status": "aligned",
+      "goal_achieved": false,
+      "roadmap_updated": false,
+      "strategic_fork": false,
+      "commit_sha": "5ce84387cf8dbb5af8e90448d3cf94fe407b75c9",
+      "tests_verified": true,
+      "tier1_verdict": "pass",
+      "tier2_verdict": "p1_blocker",
+      "evidence_files": [
+        {
+          "path": "/home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/workflow/03_diagnosis/batch_005_option_b_gate_already_dual_covered_and_confirmat/02d_codex_final.md",
+          "name": "02d_codex_final.md",
+          "size_bytes": 1774,
+          "sha256": "edc99b8e86921a52534e4934cbca78c5d4895d3fc99b85ac1f0429326481d5c6",
+          "sha256_asserted": false,
+          "in_active_batch": true,
+          "cross_batch_violation": false,
+          "verified": true
+        },
+        {
+          "path": "/home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/workflow/03_diagnosis/batch_005_option_b_gate_already_dual_covered_and_confirmat/03_web_diagnosis.md",
+          "name": "03_web_diagnosis.md",
+          "size_bytes": 5626,
+          "sha256": "8cc99bec09cea7c57c1da27ad49996e944b3e30a2fe5a91128087c43ee86c439",
+          "sha256_asserted": false,
+          "in_active_batch": true,
+          "cross_batch_violation": false,
+          "verified": true
+        }
+      ],
+      "summary": "Round 5 unified committed-state S1->S2 gate passed Codex Tier-1 PASS_CLEAN (0 P0, 0 P1) and 58/58 pytest -W error. ChatGPT Web 6 Pro Max endorsed S1->S2 design and found 2 remaining gate-state P1s (R5-01 stop_on_verdicts unioning reject, R5-02 unvalidated round ordering). Fixing both in Round 6.",
+      "recorded_at": "2026-12-02T01:10:23+0800",
+      "p0_escalation_stage": "normal",
+      "perf_detour_stage": "normal"
+    },
+    {
+      "round": 6,
+      "batch": "03_diagnosis/batch_006_option_b_r5_gate_final_signoff",
+      "verdict": "pre_experiment_ok",
+      "p0_count": 0,
+      "p1_count": 0,
+      "ledger_p0_count": 0,
+      "ledger_p1_count": 0,
+      "unresolved_prev_count": 0,
+      "resolved_ids": [
+        "R5-01",
+        "R5-02"
+      ],
+      "added_issues": [],
+      "new_issues_count": 0,
+      "new_direction_proposed": false,
+      "disagreement_status": "aligned",
+      "goal_achieved": false,
+      "roadmap_updated": false,
+      "strategic_fork": false,
+      "commit_sha": "7a103e9bdfb3a5e0eabdb8eb1557dfce1ab4f905",
+      "tests_verified": true,
+      "tier1_verdict": "pass",
+      "tier2_verdict": "approved",
+      "evidence_files": [
+        {
+          "path": "/home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/workflow/03_diagnosis/batch_006_option_b_r5_gate_final_signoff/02b_codex_reaudit.md",
+          "name": "02b_codex_reaudit.md",
+          "size_bytes": 1654,
+          "sha256": "3fd5263aea25fc225bac7134b719ffcb12e60429384db3c33c057a16a165f074",
+          "sha256_asserted": false,
+          "in_active_batch": true,
+          "cross_batch_violation": false,
+          "verified": true
+        },
+        {
+          "path": "/home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/workflow/03_diagnosis/batch_006_option_b_r5_gate_final_signoff/03_web_diagnosis.md",
+          "name": "03_web_diagnosis.md",
+          "size_bytes": 4399,
+          "sha256": "d4ac0a5dbfeb6b68586665b3b9c6a198540c2e15989a78ece4cd85a4ec420db8",
+          "sha256_asserted": false,
+          "in_active_batch": true,
+          "cross_batch_violation": false,
+          "verified": true
+        }
+      ],
+      "summary": "Round 6 closed R5-01 and R5-02 on S1=7a103e9 (58/58 pytest -W error, SISC passed, 9 dev modules and 9 frozen inputs untouched, production loop_controller.py handshake verified). Codex Tier-1 PASS_CLEAN and ChatGPT Web 6 Pro Max READY_FOR_CONFIRMATION (0 P0, 0 P1). Launching pre-registered fresh 8-map E2 confirmation from clean detached metadata-only child commit S2.",
+      "recorded_at": "2026-12-02T01:59:11+0800",
+      "p0_escalation_stage": "normal",
+      "perf_detour_stage": "normal"
+    }
+  ],
+  "loop_type": "code",
+  "steps": {
+    "triage_and_plan": {
+      "channel": "antigravity",
+      "model": "Neon",
+      "effort": "xhigh",
+      "enabled": true
+    },
+    "implement_and_run": {
+      "channel": "antigravity",
+      "model": "Carbon",
+      "effort": "high",
+      "enabled": true
+    },
+    "codex_audit": {
+      "channel": "codex",
+      "model": "gpt-6.2-sol",
+      "effort": "xhigh",
+      "sandbox": "read-only",
+      "allow_scoped_numeric_write": false,
+      "enabled": true,
+      "account_routing": {
+        "enabled": true,
+        "mode": "auto",
+        "pinned_alias": null,
+        "voucher_mode": "manual_with_backup_auto_redeem",
+        "backup_auto_redeem": {
+          "enabled": true,
+          "min_all_natural_reset_hours": 24.0,
+          "min_candidate_natural_reset_hours": 36.0,
+          "min_expected_demand_windows": 0.25,
+          "min_used_pct_for_redeem": 100.0,
+          "rescue_imminent_voucher_hours": 120.0,
+          "cooldown_hours": 6.0
+        }
+      }
+    },
+    "handoff_and_push": {
+      "channel": "antigravity",
+      "model": "Neon",
+      "effort": "xhigh",
+      "auto_push": true,
+      "enabled": true
+    },
+    "web_audit": {
+      "channel": "web_relay",
+      "relay_mode": "auto_relay",
+      "provider": "chatgpt_web",
+      "alias": "SPQL-OptionB-code-gpt",
+      "expected_model": "6 Pro",
+      "expected_effort": "max",
+      "download_attachments": true,
+      "auto_rollover": true,
+      "enabled": true
+    }
+  },
+  "termination": {
+    "max_rounds": 8,
+    "min_rounds_for_completion": 1,
+    "remind_after_rounds": 4,
+    "require_zero_p0_and_prev_resolved": true,
+    "require_zero_p1": true,
+    "require_no_new_direction": true,
+    "require_zero_disagreement": true,
+    "require_goal_achieved": true,
+    "require_evidence_for_completion": true,
+    "require_dual_verdicts_for_completion": true,
+    "stop_on_verdicts": [
+      "ready_for_paper",
+      "milestone_passed",
+      "code_stage_complete",
+      "pass"
+    ],
+    "pause_on_ping_pong": true,
+    "pause_on_strategic_fork": true,
+    "pause_before_large_experiment": true,
+    "pause_each_round": false
+  },
+  "principles": {
+    "pi_final_authority": true,
+    "roadmap_anchor": "workflow/ROADMAP.md",
+    "note": "Antigravity (Gemini) drives breakthroughs & owns final decisions; GPT (Codex Tier-1 + ChatGPT 6 Pro Tier-2) guards rigor against cheating, leakage, and shortcuts. Concrete P0 bugs/leaks/ledger mismatches MUST be fixed; overly conservative scope cuts may be overruled with written rationale. Every round cross-checks workflow/ROADMAP.md and may explicitly propose a ROADMAP_UPDATE if an initial framing proved too vague or flawed."
+  },
+  "updated_at": "2026-12-02T01:59:11+0800",
+  "active_batch": "03_diagnosis/batch_006_option_b_r5_gate_final_signoff",
+  "codex_routing_last": {
+    "selected": {
+      "alias": "erzhu419-gmail",
+      "email": "erzhu419@gmail.com",
+      "codex_home": "/home/erzhu419/.codex-accounts/erzhu419-gmail",
+      "tier": 1,
+      "tier_label": "OPTIMAL_FREE",
+      "used_pct": 14.0,
+      "reserved_pct": 0.0,
+      "remaining_pct": 86.0,
+      "is_cold": false,
+      "bucket_type": "VOUCHER_UNLOCK",
+      "effective_deadline": 1796163932.0,
+      "effective_deadline_str": "12-02 06:25",
+      "resets_at": 1796682995,
+      "resets_at_str": "12-08 06:36",
+      "wave_index": 0,
+      "rho_natural_per_day": 0.1387,
+      "rho_voucher_chain_per_day": 4.4839,
+      "score": 108.1258,
+      "available_vouchers": 3,
+      "credits_balance": 36083.636399,
+      "alerts": [
+        "DRAIN_URGENT_VOUCHER: 1 voucher(s) expiring within 4d (earliest 12-02 06:25)"
+      ],
+      "reason": "[MANUAL_OVERRIDE:priority] wave 0 VOUCHER_UNLOCK (12-02 06:25), sunk=14% (rem 86% to unlock 100% reset), chain=448.4%/d, reset=12-08 06:36",
+      "error": null
+    },
+    "ranked_summary": [
+      {
+        "alias": "erzhu419-gmail",
+        "email": "erzhu419@gmail.com",
+        "used_pct": 14.0,
+        "reserved_pct": 0.0,
+        "remaining_pct": 86.0,
+        "tier_label": "OPTIMAL_FREE",
+        "bucket_type": "VOUCHER_UNLOCK",
+        "effective_deadline_str": "12-02 06:25"
+      },
+      {
+        "alias": "erzhu419-me",
+        "email": "erzhu419@me.com",
+        "used_pct": 66.0,
+        "reserved_pct": 0.0,
+        "remaining_pct": 34.0,
+        "tier_label": "OPTIMAL_FREE",
+        "bucket_type": "VOUCHER_UNLOCK",
+        "effective_deadline_str": "12-02 06:47"
+      },
+      {
+        "alias": "zl701465",
+        "email": "zl701465@gmail.com",
+        "used_pct": 35.0,
+        "reserved_pct": 0.5,
+        "remaining_pct": 64.5,
+        "tier_label": "OPTIMAL_FREE",
+        "bucket_type": "VOUCHER_UNLOCK",
+        "effective_deadline_str": "12-02 06:22"
+      }
+    ],
+    "expected_demand_windows": 0.675,
+    "auth_epoch": 170,
+    "backup_auto_redeem_policy": {
+      "enabled": true,
+      "min_all_natural_reset_hours": 24.0,
+      "min_candidate_natural_reset_hours": 36.0,
+      "min_expected_demand_windows": 0.25,
+      "min_used_pct_for_redeem": 100.0,
+      "rescue_imminent_voucher_hours": 120.0,
+      "cooldown_hours": 6.0
+    },
+    "backup_auto_redeem_event": null,
+    "advisory_alerts": [
+      {
+        "alias": "erzhu419-gmail",
+        "alert": "DRAIN_URGENT_VOUCHER: 1 voucher(s) expiring within 4d (earliest 12-02 06:25)"
+      },
+      {
+        "alias": "erzhu419-me",
+        "alert": "REDEEM_SOON_EXPIRING: 66% used, voucher expires in 4h58m"
+      },
+      {
+        "alias": "zl701465",
+        "alert": "DRAIN_URGENT_VOUCHER: 1 voucher(s) expiring within 4d (earliest 12-02 06:22)"
+      }
+    ],
+    "resolved_at": "2026-12-02T01:49:20+0800"
+  },
+  "last_stop_reasons": [],
+  "p0_escalation": {
+    "triggered": false,
+    "stage": "normal",
+    "loop_type": "code",
+    "max_carbon_p0_attempts": 2,
+    "max_astra_p0_attempts": 2,
+    "consecutive_p0_rounds": 0,
+    "failed_carbon_cycles": 0,
+    "astra_failed_cycles": 0,
+    "triggers": [],
+    "reasons": [],
+    "stuck_p0_ids": [],
+    "recommended_fixer": null,
+    "recommended_model": null,
+    "recommended_effort": null,
+    "recommended_sandbox": null,
+    "harness_owner": "Neon",
+    "escalate_to_web_or_human": false,
+    "trigger_strategic_fork": false,
+    "command": null
+  },
+  "perf_detour": {
+    "triggered": false,
+    "stage": "normal",
+    "loop_type": "code",
+    "threshold_seconds": 1200.0,
+    "warning_seconds": 600.0,
+    "bloat_ratio_threshold": 3.0,
+    "max_detour_attempts": 2,
+    "baseline_local_test_seconds": null,
+    "latest_local_test_seconds": null,
+    "latest_local_test_cmd": null,
+    "bloat_ratio": null,
+    "detour_attempts_used": 0,
+    "triggers": [],
+    "reasons": [],
+    "irreducible_waived": false,
+    "profile_command": null,
+    "resume_main_loop": true
+  },
+  "last_human_ack_at": "2026-12-02T01:33:39+0800"
+}

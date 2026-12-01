@@ -1,0 +1,7 @@
+# Round 6 Final Sign-Off Decision (`7a103e9`, `READY_FOR_CONFIRMATION`)
+
+- **Dual-Audited Code Commit (`S1`)**: `7a103e9bdfb3a5e0eabdb8eb1557dfce1ab4f905` (`feat/green-kriging-control-1a`, tree `42e024debbdd6613662b8810440bb2eedc3be28a`).
+- **Resolved Issues**: `R5-01` (fixed role-specific affirmative verdicts; zero `stop_on_verdicts` merging; strict affirmative later-round checks) and `R5-02` (unique strictly increasing positive-integer round numbers and unconditional non-null integer `current_round >= prev_round`).
+- **Tier-1 Codex (`gpt-6.2-sol xhigh`, `02b_codex_reaudit.md`)**: `TIER1_VERDICT: PASS_CLEAN` (`0 P0, 0 P1`; independently reproduced `PROD_HANDSHAKE_PASS` with production `loop_controller.py` and all 17 boundary negative controls).
+- **Tier-2 ChatGPT Web `6 Pro` Max (`03_web_diagnosis.md`, `model_downgrade_suspected=false`, `328.7s`)**: `READY_FOR_CONFIRMATION` (`0 P0, 0 P1`; independently tested 14 real metadata child commits on `7a103e9`, 12/12 negative controls rejected, 2/2 positive controls verified end-to-end, 58/58 `pytest -W error`, SISC `2,304` events / `900` tasks / `792` checks).
+- **Action**: Record Round 6 (`verdict=pre_experiment_ok`, `tier1_verdict=pass`, `tier2_verdict=approved`), commit metadata-only child `S2`, verify `loop_controller.py check-pre-experiment --experiment-tier confirmation` in a clean detached worktree at `S2`, and execute the pre-registered fresh 8-map E2 confirmation (`freeze -> pin PROTOCOL_SHA -> execute -> pin GATE_SHA & MANIFEST_SHA -> verify`).

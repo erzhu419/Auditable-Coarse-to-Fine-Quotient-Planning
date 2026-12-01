@@ -1,0 +1,8 @@
+Verified `7a103e9bdfb3a5e0eabdb8eb1557dfce1ab4f905` on `feat/green-kriging-control-1a` read-only. **0 P0, 0 P1.** The Round 5 P1 is closed.
+
+- **Git scope.** `18b5ded..7a103e9` changes `run_option_b_confirmation.py` and `tests/test_kriging_green_certificates.py` with 29 insertions and 19 deletions. `8d12481..7a103e9` additionally changes `verify_option_b_confirmation.py`. Both ranges passed `git diff --check`.
+- **`current_round`.** All four committed negative fixtures were rejected for the expected reason: null, missing, boolean, and stale. An additional check rejected `true` even when the last recorded round was `1`. [Gate validation](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/learned_portal_phase3/kriging_green_certificates/run_option_b_confirmation.py:447>)
+- **Later rounds.** Focused checks confirmed that later rounds require `tests_verified is True`, an affirmative round verdict, zero P0 and P1 counts, and role-correct tier verdicts when supplied. [Later-round validation](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/learned_portal_phase3/kriging_green_certificates/run_option_b_confirmation.py:471>)
+- **Production handshake.** Independently reproduced `PROD_HANDSHAKE_PASS` using the production controller on a clean metadata-only Git fixture with the receipt held in memory. State generated and serialized by the production controller also passed the runner’s validator. The 58/58 full-suite result is from the handoff. The independent checks above ran with `-W error`. [Production controller](</home/erzhu419/.aris/relay-dir/loop_controller.py:2783>)
+
+TIER1_VERDICT: PASS_CLEAN
