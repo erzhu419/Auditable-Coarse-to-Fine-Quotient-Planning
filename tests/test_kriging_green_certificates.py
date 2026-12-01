@@ -28,13 +28,19 @@ from learned_portal_phase3.kriging_green_certificates import (
     build_spatial_kriging_basis,
     build_transition_edge_features,
     certify_lower_triangular_min_sv,
+    certify_true_optimal_value_interval,
+    certify_true_policy_value_interval,
+    deserialize_policy_csr,
     collect_chronological_split_active,
     collect_chronological_split_passive,
     compute_bohning_global_hessian_bound,
     compute_kriging_cost_bounds,
     compute_median_observed_step,
     compute_row_bohning_matrix,
+    evaluate_global_coupled_policy_upper_bound,
     evaluate_kriging_green_policy_upper_bound,
+    serialize_policy_csr,
+    verify_finite_feature_cost_contract,
     select_public_entry_states,
     solve_multistep_optimistic_lower_bound,
     solve_whitened_with_residual_bound,
@@ -44,6 +50,7 @@ from learned_portal_phase3.kriging_green_certificates.kriging_transition_certifi
     _psi_self_concordant_lo,
     _signed_row_kl_lower,
 )
+from learned_portal_phase3.row_confidence_study.row_kl_certificates import RowKLConfidenceTable
 from learned_portal_phase3.row_confidence_study.run_fixed_data_row_confidence_study import (
     EXPECTED_P3_TOPLEVEL_SHA256,
     verify_all_baselines_untouched,
@@ -1069,11 +1076,44 @@ def test_r07_benchmark_reports_disjoint_split_and_fit_visits(monkeypatch, tmp_pa
             assert per_seed["regime_fit_visits"] == fit
     assert candidates == pytest.approx([1.05 * 2 / 39, 1.50 * 2 / 39, 1.50 * 2 / 37])
 
+    half = make_split(230_000, 230_000, 230_000, 230_000)
+    half = ChronologicalSplitDataset._from_collection(
+        half.warmup_dataset, half.inference_dataset, e2.full_dataset, 230_000, 230_000,
+    )
+
+    def paired_splits(*args, **kwargs):
+        assert kwargs["prefix_fracs"] == (0.20, 0.50)
+        assert kwargs["total_steps"] == 460_000
+        return e2, half
+
+    monkeypatch.setattr(benchmark, "_collect_passive_splits", paired_splits)
+    paired = benchmark._evaluate_single_seed_job({
+        "panel": "e2_3d_passive", "seed": 5000, "paired_prefix_ablation": True,
+    })
+    paired_keys = (benchmark.KNOWN_TABULAR, benchmark.RADIUS_TABULAR, "regime_b2_track2b", benchmark.PREFIX_50_KEY)
+    prefix_ablation = benchmark._aggregate_panel("e2_prefix_split_ablation_50_50", [paired], paired_keys)
+    by_regime = paired["regimes"]
+    a20, a50 = by_regime["regime_b2_track2b"], by_regime[benchmark.PREFIX_50_KEY]
+    assert (a20["effective_config"]["prefix_frac"], a50["effective_config"]["prefix_frac"]) == (0.20, 0.50)
+    assert (a20["raw_o1_hits"], a50["raw_o1_hits"]) == (368_000, 230_000)
+    # A single prefix successor contributes hits but gives no conditional comparison.
+    assert a20["effective_conditional_hits"] == a50["effective_conditional_hits"] == 0
+    assert a20["suffix_escape_rate"] == a50["suffix_escape_rate"] == 0.0
+    assert by_regime[benchmark.KNOWN_TABULAR]["effective_config"]["coords_sha256"] is None
+    assert by_regime[benchmark.RADIUS_TABULAR]["effective_config"]["known_support_sha256"] is None
+    for arm in (a20, a50):
+        rec = arm["coarse_spql_tasks"][0]
+        assert rec["L_tab_multistep"] == by_regime[benchmark.RADIUS_TABULAR]["coarse_spql_tasks"][0]["L"]
+        assert rec["U_struct_row"] in tuple(info["U_struct_row"] for info in rec["candidate_breakdown"].values())
+        assert rec["policy_sha256"] in paired["sealed_policy_csr_by_sha256"]
+        assert rec["J_interval"][1] <= rec["U"]
+
     summary = json.loads(json.dumps({
         "panels": {panel: benchmark._aggregate_panel(panel, [main]) for panel in (
             "e1_2d_passive", "e1_2d_active", "e2_3d_passive", "adversarial_cliff_2d",
         )},
         "track2b_radius_1p50_ablation": ablations,
+        "e2_prefix_split_ablation_50_50": prefix_ablation,
         "warmup_prefix_frac": 0.20,
         "total_zero_slack_violations": 0,
         "total_policy_evaluations": 1,
@@ -1087,6 +1127,8 @@ def test_r07_benchmark_reports_disjoint_split_and_fit_visits(monkeypatch, tmp_pa
     assert "460,000.00 | 92,000.00 | 368,000.00 | 368,000.00" in markdown
     assert "receives the full `delta=0.05` tabular budget" in markdown
     assert "in favor of the tabular baseline" in markdown
+    assert "E2 Paired 20/80 and 50/50 Prefix Splits" in markdown
+    assert "amortized_query_ms" in markdown
 
 
 def test_r08_reject_aliased_track2b_and_route_unverified_b1_to_tabular(monkeypatch):
@@ -1178,3 +1220,470 @@ def test_immutability_of_all_frozen_baselines_and_sisc_check():
     assert sisc_chk.returncode == 0, sisc_chk.stdout + sisc_chk.stderr
     assert "Sources and roster verified." in sisc_chk.stdout
     _ = hashlib
+
+
+
+def test_b01_radius_graph_boundary_counterexample():
+    x = np.array([0.8479130511848841, 0.5280743274752192, 0.046700773997172554])
+    coords = np.array([x * 0.0, x / 2.0, x])
+    radius_graph = build_local_radius_support_csr(coords, 1.0)
+    assert radius_graph[0, 2] == radius_graph[2, 0] == 1.0
+    assert build_local_radius_support_csr(coords, np.nextafter(1.0, 0.0))[0, 2] == 0.0
+    assert build_local_radius_support_csr(np.array([[1e-300], [2e-300]]), 1e-300)[0, 1] == 1.0
+    assert build_local_radius_support_csr(np.array([[-1e308], [1e308]]), 1e308)[0, 1] == 0.0
+    duplicates = build_local_radius_support_csr(np.array([[1e308], [1e308], [0.0]]), 0.0)
+    assert duplicates[0, 1] == 1.0 and duplicates[0, 2] == 0.0
+
+    true_p = sp.csr_matrix([[0., 0., 1.]] * 3)
+    env = UnknownDiscreteKLEnv("Radius boundary", 3, true_p, np.full(3, 1.05), 1.0, 1.1, 1.0, 0.0, coords)
+    split = collect_chronological_split_passive(
+        env, total_steps=10, prefix_frac=0.2, entry_states=np.array([2]), ambient_reset_prob=0.0,
+    )
+    planner = KrigingGreenSPQLPlanner(
+        split.inference_dataset, coords=coords, r_max=1.0, split_dataset=split,
+    )
+    assert planner.trans_cert.gof_passed
+    assert not planner.invalid_support_detected
+    bound = planner.certify_lower_bounds_pair(0, np.array([False, False, True]), include_row_kl_bound=True)
+    assert bound["L"] <= 1.05
+    tabular = KrigingGreenSPQLPlanner(
+        split.full_dataset, regime="regime_0_tabular_multistep_radius", coords=coords, r_max=1.0,
+    )
+    assert tabular.certify_lower_bound(0, np.array([False, False, True]))[0] <= 1.05
+
+
+def test_b02_u_global_extreme_underflow_counterexample():
+    coords = np.array([[0., 0.], [1., 0.]])
+    support = sp.csr_matrix(np.ones((2, 2)))
+    ds = _dataset_from_counts([[0, 1], [0, 0]])
+    q = np.full(2, 0.1)
+    cert = build_kriging_transition_certificate(
+        ds, coords, q, q, support_track="known_local_support", known_support_csr=support,
+        n_landmarks_drift=2, n_landmarks_self=0, self_base_logit=-800.0, eps_logit_inf=0.0,
+        prior_sigma0=400.0, prior_sigma0_self=400.0, B_theta=2.0, delta_trans=0.05,
+    )
+    assert cert.gof_passed
+    assert cert.kg_row_table.P_hat_csr[0, 0] == 0.0
+    theta_true = np.zeros_like(cert.theta_hat)
+    theta_true[-1] = 800.0
+    assert np.linalg.norm(cert.L_P.T @ (theta_true - cert.theta_hat)) <= cert.ellipsoid_radius_R
+    assert cert.P_lo_int_csr[0, 0] <= 0.5 <= cert.P_hi_int_csr[0, 0]
+    policy = sp.csr_matrix([[0., 1.]])
+    upper, info = evaluate_global_coupled_policy_upper_bound(
+        cert.tabular_row_table, None, cert, policy, np.array([False, True]), 0.0, 0, 1.0,
+    )
+    truth = 0.1 + math.log(2.0)
+    assert truth <= info["U_global"] < np.inf
+    assert truth <= upper
+    assert info["term2_kl_hi"] > 0.0
+
+
+def test_b03_multistep_lower_bound_missing_rho_unobs_counterexample():
+    support = sp.csr_matrix([[0., 1., 1.], [0., 0., 1.], [0., 0., 1.]])
+    empirical = sp.csr_matrix([[0., 1., 0.], [0., 0., 1.], [0., 0., 1.]])
+    ones = np.ones(3)
+    table = RowKLConfidenceTable(
+        3, 0.05, 0.5, 3, False, False, empirical, None, np.ones(3, dtype=int),
+        ones, ones, ones, ones, 0.0,
+    )
+    args = (support, sp.csr_matrix((3, 3)), support, ones, 1.0, 1.0, np.array([False, False, True]), 0)
+    truth = 1.0 - math.log((1.0 + math.exp(-1.0)) / 2.0)
+    assert solve_multistep_optimistic_lower_bound(*args, obs_row_kl_table=table)[0] <= truth
+    stale_support = replace(table, known_observed_support=True)
+    assert solve_multistep_optimistic_lower_bound(*args, obs_row_kl_table=stale_support)[0] <= truth
+    for invalid in ([0.0], [0., 0., np.nan], [-0.01, 0., 0.], [0., 1.01, 0.]):
+        with pytest.raises(ValueError, match="rho_unobs_hi"):
+            solve_multistep_optimistic_lower_bound(*args, obs_row_kl_table=table, rho_unobs_hi=invalid)
+
+
+def test_b04_cost_certificate_tiny_scale_counterexample():
+    from learned_portal_phase3.kriging_green_certificates.multistep_certificates_and_spql import _coupled_cost_functional_hi
+
+    q = 5.4e-200
+    ds = _dataset_from_counts([[40]], q_min=0.0, q_max=1e-199, q_obs=q)
+    cert = compute_kriging_cost_bounds(ds, np.array([[1e-200]]), B_q=0.5)
+    assert cert.gof_passed
+    assert cert.q_lo[0] <= q <= cert.q_hi[0]
+    nu = np.array([3.0])
+    assert _coupled_cost_functional_hi(cert, np.array([0]), nu, 0.0) > nu[0] * q
+    for intersect in (False, True):
+        overflow = compute_kriging_cost_bounds(ds, np.array([[1e308]]), B_q=0.5, intersect_tabular_kt=intersect)
+        assert overflow.gof_fallback_triggered
+        assert overflow.q_lo[0] <= q <= overflow.q_hi[0]
+
+
+def test_b05_finite_feature_cost_contract_verifier_on_dev_maps():
+    cases = (
+        (build_rotated_multiroom_2d_env(seed=2000, grid_n=40, angle_deg=37.0, door_half_width=0.10, add_baffles=True), 96, 0.28, 0.68),
+        (build_curved_3d_cave_env(seed=5000, gn=38), 180, 0.40, 0.50),
+    )
+    for env, n_basis, ell, bq in cases:
+        basis = build_spatial_kriging_basis(env.coords, n_basis, "rbf", ell, 0.25)
+        witness = verify_finite_feature_cost_contract(
+            env.q_true, 0.5 * (env.q_min + env.q_max), basis.Psi, basis.nystrom_tail_sd, bq,
+        )
+        assert witness["passed"], witness
+        assert witness["w_norm_hi"] < bq
+        assert witness["max_tail_ratio"] < 0.25
+
+
+def test_b06_explicit_b_theta_2_preserved_and_effective_config_logged():
+    ds = _dataset_from_counts([[1, 2], [2, 1]])
+    support = sp.csr_matrix(np.ones((2, 2)))
+    for dim, default in ((2, 1.4), (3, 1.3)):
+        coords = np.zeros((2, dim))
+        coords[1, 0] = 1.0
+        planners = [
+            KrigingGreenSPQLPlanner(ds, regime="regime_b2_track2a", coords=coords, known_support_csr=support, B_theta=b)
+            for b in (2.0, None)
+        ]
+        for planner, expected in zip(planners, (2.0, default)):
+            assert planner.trans_cert.B_theta == expected
+            assert planner.effective_config["B_theta"] == expected
+            assert planner.effective_config["dim"] == dim
+            assert len(planner.config_sha256) == 64
+        assert planners[0].config_sha256 != planners[1].config_sha256
+
+
+def test_b09_precomputed_lower_cache_binding_and_interval_verifier():
+    ds = _dataset_from_counts([[2, 3, 1], [0, 2, 3], [0, 0, 1]], 0.1, 0.5, q_obs=0.2)
+    pl = KrigingGreenSPQLPlanner(ds, regime="regime_0_tabular")
+    mask = np.array([False, False, True])
+    lower = pl.certify_lower_bounds_pair(0, mask, include_row_kl_bound=True)
+    assert len(lower["cache_key_sha256"]) == 64 and lower["lower_bound_ms"] >= 0
+    other = KrigingGreenSPQLPlanner(ds, regime="regime_0_tabular", delta=0.04)
+    other_data = KrigingGreenSPQLPlanner(replace(ds, total_steps=ds.total_steps + 1), regime="regime_0_tabular")
+    for method in ("solve_full_resolution_policy", "solve_coarse_spql_policy"):
+        mismatches = (
+            (pl, 1, mask, 0.0, True), (pl, 0, ~mask, 0.0, True), (pl, 0, mask, 0.1, True),
+            (pl, 0, mask, 0.0, False), (other, 0, mask, 0.0, True), (other_data, 0, mask, 0.0, True),
+        )
+        for planner, s0, gm, phi, row_kl in mismatches:
+            with pytest.raises(ValueError, match="precomputed_lower cache key mismatch"):
+                getattr(planner, method)(s0, gm, phi, precomputed_lower=lower, include_row_kl_lower=row_kl)
+        with pytest.raises(ValueError, match="precomputed_lower cache key mismatch"):
+            getattr(pl, method)(0, mask, precomputed_lower={})
+        result = getattr(pl, method)(0, mask, precomputed_lower=lower, include_row_kl_lower=True)
+        assert result["cache_key_sha256"] == lower["cache_key_sha256"]
+
+    P = sp.csr_matrix([[0.25, 0.5, 0.25], [0.0, 0.5, 0.5], [0.0, 0.0, 1.0]])
+    Pi = sp.csr_matrix([[0.0, 0.5, 0.5], [0.0, 0.25, 0.75]])
+    env = UnknownDiscreteKLEnv("Verification", 3, P, np.array([0.2, 0.3, 0.3]), 0.1, 0.5, 1.0, 0.0)
+    phi = 0.125
+    sealed = serialize_policy_csr(Pi)
+    recovered = deserialize_policy_csr(json.loads(json.dumps(sealed)))
+    assert serialize_policy_csr(recovered) == sealed
+    with pytest.raises(ValueError, match="digest mismatch"):
+        deserialize_policy_csr({**sealed, "sha256": "wrong"})
+    with mpmath.workdps(100):
+        m = mpmath.mpf
+        j1 = (m(0.3) + m(0.25) * mpmath.log(m(0.5)) + m(0.75) * mpmath.log(m(1.5))) / m(0.75)
+        j0 = m(phi) + m(0.2) + m(0.5) * mpmath.log(2) + m(0.5) * j1
+        z1 = m(0.5) / (mpmath.exp(m(0.3)) - m(0.5))
+        z0 = (m(0.25) + m(0.5) * z1) / (mpmath.exp(m(0.2)) - m(0.25))
+        v0 = m(phi) - mpmath.log(z0)
+        # Both endpoints force the interval-verified high precision path.
+        ji = certify_true_policy_value_interval(env, recovered, mask, phi, 0, endpoints=(float(j0),))
+        vi = certify_true_optimal_value_interval(env, mask, phi, 0, endpoints=(float(v0),))
+        assert m(ji[0]) <= j0 <= m(ji[1])
+        assert m(vi[0]) <= v0 <= m(vi[1])
+        assert ji[1] - ji[0] < 1e-12 and vi[1] - vi[0] < 1e-12
+    assert certify_true_policy_value_interval(env, sp.csr_matrix([[1., 0., 0.], [0., 0., 1.]]), mask, 0.0, 0) == (np.inf, np.inf)
+    assert certify_true_policy_value_interval(env, sp.csr_matrix([[0., 1., 0.], [1., 0., 0.]]), mask, 0.0, 0) == (np.inf, np.inf)
+
+
+def test_b10_explicit_improvement_rounds_and_separate_timings(monkeypatch):
+    from learned_portal_phase3.kriging_green_certificates import multistep_certificates_and_spql as module
+
+    n = 5000
+    counts = sp.csr_matrix(([20.0], ([0], [1])), shape=(n, n))
+    visits = np.zeros(n, dtype=int)
+    visits[0] = 20
+    ds = EmpiricalTrajectoryDataset(n, 20, visits, counts, visits * 0.1, 0.1, 0.1, 1.0)
+    pl = KrigingGreenSPQLPlanner(ds, regime="regime_0_tabular")
+    mask = np.arange(n) != 0
+    original = module.solve_kriging_green_robust_policy
+    observed_rounds = []
+
+    def capture(*args, **kwargs):
+        observed_rounds.append(kwargs["improvement_rounds"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(module, "solve_kriging_green_robust_policy", capture)
+    lo = pl.certify_lower_bounds_pair(0, mask)
+    full = pl.solve_full_resolution_policy(0, mask, precomputed_lower=lo, improvement_rounds=2)
+    default = pl.solve_full_resolution_policy(0, mask)
+    coarse = pl.solve_coarse_spql_policy(0, mask, precomputed_lower=lo, polish_rounds=1)
+    assert observed_rounds == [2, 1, 1]
+    assert full["effective_improvement_rounds"] == 2
+    assert full["improvement_proposals_evaluated"] == 2
+    assert default["effective_improvement_rounds"] == 1
+    assert coarse["effective_polish_rounds"] == 1
+    for result in (full, coarse, default):
+        assert result["policy_solve_ms"] >= 0.0
+        assert result["single_query_ms"] == result["lower_bound_ms"] + result["policy_solve_ms"]
+        assert result["amortized_query_ms"] == result["policy_solve_ms"] + 0.5 * result["lower_bound_ms"]
+        assert "U_tabular_row" in result["info_row"] and "q_global_hi" in result["info_map"]
+    assert full["lower_bound_ms"] == coarse["lower_bound_ms"] == lo["lower_bound_ms"]
+    assert full["query_ms"] == full["policy_solve_ms"]
+    assert default["query_ms"] == default["single_query_ms"]
+
+
+def test_b08_confirmation_seed_roster_disjointness_and_protocol_schema(monkeypatch):
+    from types import SimpleNamespace
+
+    from learned_portal_phase3.kriging_green_certificates import run_option_b_confirmation as runner
+    from learned_portal_phase3.row_confidence_study.run_holdout_replanning import SEEDS
+
+    forbidden = {seed + offset for seed in range(2000, 2100)
+                 for offset in (0, 300, 600, 1000, 240000, 240017)}
+    forbidden |= {seed + offset for seed in (*range(5000, 5100), *SEEDS) for offset in (0, 300, 600)}
+    forbidden |= {9100, 9200, 9300}
+    protocol = runner._configuration()
+    roster = protocol["map_specs"]
+    assert roster == runner._derive_map_specs()
+    assert [spec["map_index"] for spec in roster] == list(range(8))
+    assert runner._forbidden_streams() == forbidden
+    for specs in (roster, runner._derive_map_specs("a08F42")):
+        streams = [spec[field] for spec in specs for field in runner.STREAM_FIELDS.values()]
+        assert all(type(seed) is int and 0 <= seed <= 2**31 - 1000 for seed in streams)
+        assert len(set(streams)) == len(streams) == 24
+        assert set(streams).isdisjoint(forbidden)
+        assert set(streams).isdisjoint(range(9100, 9301))
+    assert roster != runner._derive_map_specs("a08F42")
+    assert runner._derive_map_specs("a08F42") == runner._derive_map_specs("a08F42")
+    expected_first = hashlib.sha256(f"{runner.SEED_DOMAIN}map/0".encode("ascii")).digest()
+    assert roster[0]["map_seed"] == int.from_bytes(expected_first[:4], "big") & (2**31 - 1000)
+    with pytest.raises(ValueError, match="hex-encoded"):
+        runner._derive_map_specs("xyz")
+
+    prior_forbidden = runner._forbidden_streams()
+    monkeypatch.setattr(runner, "_forbidden_streams", lambda: prior_forbidden | {roster[0]["map_seed"]})
+    recovered = runner._derive_map_specs()
+    retry = hashlib.sha256(f"{runner.SEED_DOMAIN}map/0:r1".encode("ascii")).digest()
+    assert recovered[0]["map_seed"] == int.from_bytes(retry[:4], "big") & (2**31 - 1000)
+    assert recovered[1:] == roster[1:]
+
+    assert protocol["fixed_environment_and_sample"] == {
+        "gn": 38, "steps_per_map": 460000, "episode_len": 100, "tasks_per_map": 24,
+        "goal_radius_nodes": 12, "avoid_states": None, "delta_per_map": 0.05,
+        "eps_tol": 0.15, "max_degree_bound": 8, "public_radius_mult": 1.05,
+        "track2b_prefix_frac": 0.50, "full_improvement_rounds": 1, "coarse_polish_rounds": 0,
+        "tie_break_rule": "row_robust_on_tie",
+    }
+    assert protocol["methods"] == list(runner.METHODS)
+    assert "at least 7 of 8" in protocol["primary_endpoint"]["decision_rule"]
+    assert "family-wise" in protocol["certificate_event_declaration"]
+    package = Path(runner.__file__).parent
+    option_a = package.parent / "row_confidence_study"
+    expected_files = set(package.glob("*.py")) | {
+        option_a / name for name in ("row_kl_certificates.py", "row_robust_planner.py",
+                                     "run_fixed_data_row_confidence_study.py")
+    }
+    assert protocol["source_sha256"] == {
+        str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in expected_files
+    }
+    assert protocol["frozen_inputs"] == verify_all_baselines_untouched()
+    assert protocol["frozen_inputs"]["phase3_package_py_sha256"] == compute_phase3_manifest()["phase3_package_py_sha256"]
+    assert protocol["dev_round2_reference"] == {
+        name: hashlib.sha256((runner.DEV_DIR / name).read_bytes()).hexdigest()
+        for name in ("summary.json", "REPORT_OPTION_B_DEV.md")
+    }
+    original_sha = runner._sha
+    monkeypatch.setattr(runner, "verify_all_baselines_untouched",
+                        lambda: {**protocol["frozen_inputs"], "p3_v1": "0" * 64})
+    with pytest.raises(ValueError, match="Frozen inputs differ"):
+        runner._configuration()
+    monkeypatch.setattr(runner, "_sha", lambda path: "0" * 64
+                        if path.name == "run_option_b_dev_benchmark.py" else original_sha(path))
+    with pytest.raises(ValueError, match="certificate source changed"):
+        runner._configuration()
+    monkeypatch.setattr(runner, "_sha", lambda path: "0" * 64
+                        if path == runner.DEV_DIR / "summary.json" else original_sha(path))
+    with pytest.raises(ValueError, match="development reference changed"):
+        runner._configuration()
+
+    gate = {
+        "allowed": True, "experiment_tier": "confirmation", "head_sha": "abc1234",
+        "has_head_tier1_audit": True, "has_head_tier2_audit": False,
+        "last_dual_audited_sha": "abc1234",
+    }
+
+    def relay_gate(command, **kwargs):
+        assert command[-4:] == ["check-pre-experiment", str(ROOT), "--experiment-tier", "confirmation"]
+        return SimpleNamespace(returncode=0, stdout=json.dumps(gate))
+
+    monkeypatch.setattr(runner.subprocess, "run", relay_gate)
+    with pytest.raises(ValueError, match="both post-build audits"):
+        runner._check_confirmation_gate(Path("loop_controller.py"))
+    gate["has_head_tier2_audit"] = True
+    runner._check_confirmation_gate(Path("loop_controller.py"))
+
+
+def test_b08_b09_sealed_learner_and_independent_verifier_end_to_end_synthetic(monkeypatch, tmp_path):
+    import gzip
+    import weakref
+
+    from learned_portal_phase3.kriging_green_certificates import (
+        run_option_b_confirmation as runner,
+        verify_option_b_confirmation as verifier,
+    )
+
+    roster = [
+        {"map_index": 0, "map_seed": 71, "acquisition_seed": 81, "task_seed": 95},
+        {"map_index": 1, "map_seed": 72, "acquisition_seed": 82, "task_seed": 92},
+    ]
+    protocol = runner._configuration()
+    protocol["map_specs"] = roster
+    protocol["study"] = "Synthetic two-map confirmation"
+    protocol["fixed_environment_and_sample"].update(
+        gn=12, steps_per_map=1200, episode_len=12, tasks_per_map=2, goal_radius_nodes=2,
+    )
+    fixed = protocol["fixed_environment_and_sample"]
+
+    def configuration(entropy_hex):
+        assert entropy_hex == ""
+        return protocol
+
+    learner_envs = []
+    replayed_maps = []
+
+    def synthetic_env(seed, gn):
+        assert seed in {71, 72} and gn == 12
+        n = 16
+        transitions = np.diag(np.ones(n - 1), 1) + np.diag(np.ones(n - 1), -1)
+        transitions += np.eye(n) * math.exp(-1.75)
+        transitions /= transitions.sum(axis=1, keepdims=True)
+        env = UnknownDiscreteKLEnv("synthetic", n, sp.csr_matrix(transitions), np.full(n, 0.1),
+                                   0.1, 0.1, 1.0, 0.0)
+        env.coords = np.column_stack((np.arange(n) * 0.16, np.full(n, seed * 0.001)))
+        return env
+
+    def learner_env(seed, gn):
+        env = synthetic_env(seed, gn)
+        learner_envs.append(weakref.ref(env))
+        return env
+
+    def verifier_env(seed, gn):
+        assert (tmp_path / "synthetic" / "sealed_manifest.json").exists()
+        assert all(ref() is None for ref in learner_envs)
+        replayed_maps.append(seed)
+        return synthetic_env(seed, gn)
+
+    plan = runner._plan_method
+
+    def isolated_plan(name, split, coords, known_support, tasks, settings, policies):
+        assert all(ref() is None for ref in learner_envs)
+        assert split.full_dataset.total_steps == 1200 and len(tasks) == 2
+        if name in (runner.KNOWN, runner.TRACK_2A):
+            assert known_support is not None and np.all(known_support.data == 1.0)
+        else:
+            assert known_support is None
+        assert (coords is not None) is (name in (runner.RADIUS, runner.TRACK_2A, runner.TRACK_2B))
+        return plan(name, split, coords, known_support, tasks, settings, policies)
+
+    monkeypatch.setattr(runner, "_configuration", configuration)
+    monkeypatch.setattr(runner, "build_curved_3d_cave_env", learner_env)
+    monkeypatch.setattr(runner, "_plan_method", isolated_plan)
+    monkeypatch.setattr(verifier, "build_curved_3d_cave_env", verifier_env)
+    output = tmp_path / "synthetic"
+    protocol_sha = runner.freeze(output)
+    assert learner_envs == []
+    with pytest.raises(FileNotFoundError, match="Sealed manifest is missing"):
+        verifier._verify(output, 1, configuration=configuration, min_wins=2)
+    assert not (output / "summary_verified.json").exists()
+    # Start from one completed map and verify that resume preserves its exact bytes.
+    runner._seal_map(roster[0], output=output, fixed=fixed, protocol_sha256=protocol_sha)
+    first = {name: (output / name).read_bytes() for name in runner._artifact_names(roster[0])}
+    manifest = runner._execute(output, 1, configuration=configuration)
+    assert len(learner_envs) == 2 and replayed_maps == []
+    assert len(manifest["files"]) == 4
+    assert all((output / name).read_bytes() == data for name, data in first.items())
+    assert runner._execute(output, 1, configuration=configuration) == manifest
+    assert len(learner_envs) == 2
+
+    summary = verifier._verify(output, 1, configuration=configuration, min_wins=2)
+    assert replayed_maps == [71, 72]
+    assert summary["integrity_errors"] == 0, summary["integrity_error_details"]
+    assert summary["zero_slack_violations"] == summary["undecided_checks"] == 0
+    assert summary["confirmation"] == {"status": "PASS", "full_roster_valid": True}
+    assert summary["primary_endpoint"]["n_maps_lt_0p50"] == 2
+    assert summary["primary_endpoint"]["p_value"] == 0.25
+    assert all(item["primary_ratio"] < 0.5 for item in summary["per_map"])
+    assert set(summary["verified_map_sha256"]) == {f"map_{seed}_verified.json" for seed in (71, 72)}
+    assert verifier._sign_test_p_value(7, 8) == 9 / 256
+    assert verifier._sign_test_p_value(8, 8) == 1 / 256
+    assert all(runner._load(output / f"map_{seed}_verified.json")["check_counts"]["PASS"] > 0 for seed in (71, 72))
+    assert (output / "REPORT_OPTION_B_CONFIRMATION.md").is_file()
+    assert runner._load(output / "summary_verified.json") == summary
+    with pytest.raises(FileExistsError, match="verification summary"):
+        runner._execute(output, 1, configuration=configuration)
+
+    receipt_name, archive_name = runner._artifact_names(roster[0])
+    receipt_path, archive_path = output / receipt_name, output / archive_name
+    manifest_path = output / "sealed_manifest.json"
+    paths = receipt_path, archive_path, manifest_path
+    original = {path: path.read_bytes() for path in paths}
+
+    def verify():
+        return verifier._verify(output, 1, configuration=configuration, min_wins=2)
+
+    def rehash():
+        receipt = runner._load(receipt_path)
+        receipt["sealed_policies_archive_sha256"] = runner._sha(archive_path)
+        runner._write(receipt_path, receipt)
+        new_hashes = {name: runner._sha(output / name) for name in manifest["files"]}
+        runner._write(manifest_path, {**manifest, "files": new_hashes})
+
+    receipt_path.write_bytes(original[receipt_path] + b" ")
+    result = verify()
+    assert result["confirmation"]["status"] == "FAIL"
+    assert any("SHA-256 mismatch" in detail for detail in result["integrity_error_details"])
+    assert replayed_maps == [71, 72]
+
+    for field, expected in (
+        ("policy_csr", "policy"), ("selected_candidate", "frozen selection"),
+        ("goal_mask_sha256", "task_specs"), ("U", "frozen selection"),
+    ):
+        for path, content in original.items():
+            path.write_bytes(content)
+        receipt = runner._load(receipt_path)
+        entry = receipt["methods"][runner.TRACK_2A][runner.COARSE][0]
+        if field == "policy_csr":
+            with gzip.open(archive_path, "rb") as stream:
+                policies = runner._read_json(stream)
+            digest = entry["policy_sha256s"]["deployed"]
+            policies[digest]["data"] = "!"
+            runner._write_archive(archive_path, policies)
+        elif field == "selected_candidate":
+            entry[field] = "row_robust" if entry[field] == "map" else "map"
+        elif field == "goal_mask_sha256":
+            receipt["task_specs"][0][field] = "0" * 64
+        else:
+            entry[field] += 1.0
+        runner._write(receipt_path, receipt)
+        rehash()
+        result = verify()
+        assert result["confirmation"]["status"] == "FAIL"
+        assert result["integrity_errors"] > 0
+        assert any(expected in detail for detail in result["integrity_error_details"]), result
+
+    for path, content in original.items():
+        path.write_bytes(content)
+    receipt = runner._load(receipt_path)
+    entry = receipt["methods"][runner.TRACK_2A][runner.COARSE][0]
+    winner = "map_cand" if entry["selected_candidate"] == "map" else "row_cand"
+    # A hash-consistent forgery that preserves the choice still fails the oracle check.
+    entry["U_tabular_row"] = entry["candidate_breakdown"][winner]["U_tabular_row"] = -1.0
+    runner._write(receipt_path, receipt)
+    rehash()
+    result = verify()
+    assert result["confirmation"]["status"] == "FAIL"
+    assert result["integrity_errors"] == result["undecided_checks"] == 0
+    assert result["zero_slack_violations"] > 0
+    verified_entry = runner._load(output / "map_71_verified.json")["methods"][runner.TRACK_2A][runner.COARSE][0]
+    assert verified_entry["policies"]["deployed"]["upper_checks"]["U_tabular_row"] == "VIOLATION"
+    assert verifier._lower_check(2.0, (1.0, 2.0)) == "UNDECIDED"
+    assert verifier._upper_check((1.0, 2.0), 1.0) == "UNDECIDED"
+    neighbor = math.nextafter(1.0, math.inf)
+    assert any(1.0 < probe < neighbor for probe in verifier._escalation_endpoints([1.0], math.inf))

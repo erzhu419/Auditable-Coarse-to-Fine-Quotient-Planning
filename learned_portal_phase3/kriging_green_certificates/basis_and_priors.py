@@ -32,6 +32,7 @@ for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB
     os.environ[_k] = "1"
 
 from dataclasses import dataclass, field
+from fractions import Fraction
 import math
 import time
 from typing import Dict, List, Optional, Tuple
@@ -278,12 +279,27 @@ def collect_chronological_split_passive(
     and partitions the single realized stream chronologically at `T_1 = int(round(prefix_frac * total_steps))`
     into `(warmup_dataset, inference_dataset, full_dataset)` with **ZERO** extra samples!
     """
-    if not (0.0 < float(prefix_frac) < 1.0):
-        raise ValueError(f"prefix_frac must lie in (0, 1), got {prefix_frac}")
+    return _collect_passive_splits(
+        env, total_steps, (prefix_frac,), episode_len, seed, entry_states, ambient_reset_prob,
+    )[0]
+
+
+def _collect_passive_splits(
+    env: UnknownDiscreteKLEnv,
+    total_steps: int,
+    prefix_fracs: Tuple[float, ...],
+    episode_len: int,
+    seed: int,
+    entry_states: Optional[np.ndarray] = None,
+    ambient_reset_prob: float = 0.12,
+) -> List[ChronologicalSplitDataset]:
+    """Partition one passive stream at each requested cut."""
+    if any(not 0.0 < float(frac) < 1.0 for frac in prefix_fracs):
+        raise ValueError("prefix fractions must lie in (0, 1).")
     tot = int(total_steps)
     if tot < 2:
         raise ValueError(f"total_steps must be >= 2 for chronological split, got {tot}")
-    warm_steps = max(1, min(tot - 1, int(round(tot * float(prefix_frac)))))
+    cuts = [max(1, min(tot - 1, int(round(tot * float(frac))))) for frac in prefix_fracs]
 
     rng = np.random.default_rng(seed)
     N = env.n_states
@@ -293,14 +309,11 @@ def collect_chronological_split_passive(
     row_cols = [indices[indptr[i] : indptr[i + 1]] for i in range(N)]
     entry_arr = np.asarray(entry_states, dtype=np.int64) if (entry_states is not None and len(entry_states) > 0) else None
 
-    v1 = np.zeros(N, dtype=np.int64)
-    v2 = np.zeros(N, dtype=np.int64)
+    visits = np.zeros((len(cuts), 2, N), dtype=np.int64)
     vf = np.zeros(N, dtype=np.int64)
-    c1 = np.zeros(N, dtype=float)
-    c2 = np.zeros(N, dtype=float)
+    costs = np.zeros((len(cuts), 2, N), dtype=float)
     cf = np.zeros(N, dtype=float)
-    e1: Dict[Tuple[int, int], int] = {}
-    e2: Dict[Tuple[int, int], int] = {}
+    edges = [({}, {}) for _ in cuts]
     ef: Dict[Tuple[int, int], int] = {}
 
     def _sample_episode_start() -> int:
@@ -322,20 +335,27 @@ def collect_chronological_split_passive(
         vf[s] += 1
         cf[s] += q_obs
         ef[(s, s_nxt)] = ef.get((s, s_nxt), 0) + 1
-        if step < warm_steps:
-            v1[s] += 1
-            c1[s] += q_obs
-            e1[(s, s_nxt)] = e1.get((s, s_nxt), 0) + 1
-        else:
-            v2[s] += 1
-            c2[s] += q_obs
-            e2[(s, s_nxt)] = e2.get((s, s_nxt), 0) + 1
+        for k, cut in enumerate(cuts):
+            window = int(step >= cut)
+            visits[k, window, s] += 1
+            costs[k, window, s] += q_obs
+            window_edges = edges[k][window]
+            window_edges[(s, s_nxt)] = window_edges.get((s, s_nxt), 0) + 1
         s = s_nxt
 
-    ds_warm = EmpiricalTrajectoryDataset(N, warm_steps, v1, _edge_dict_to_csr(e1, N), c1, env.q_min, env.q_max, env.lam)
-    ds_inf = EmpiricalTrajectoryDataset(N, tot - warm_steps, v2, _edge_dict_to_csr(e2, N), c2, env.q_min, env.q_max, env.lam)
-    ds_full = EmpiricalTrajectoryDataset(N, tot, vf, _edge_dict_to_csr(ef, N), cf, env.q_min, env.q_max, env.lam)
-    return ChronologicalSplitDataset._from_collection(ds_warm, ds_inf, ds_full, warm_steps, tot - warm_steps)
+    full = EmpiricalTrajectoryDataset(N, tot, vf, _edge_dict_to_csr(ef, N), cf, env.q_min, env.q_max, env.lam)
+    splits = []
+    for k, cut in enumerate(cuts):
+        prefix = EmpiricalTrajectoryDataset(
+            N, cut, visits[k, 0].copy(), _edge_dict_to_csr(edges[k][0], N),
+            costs[k, 0].copy(), env.q_min, env.q_max, env.lam,
+        )
+        suffix = EmpiricalTrajectoryDataset(
+            N, tot - cut, visits[k, 1].copy(), _edge_dict_to_csr(edges[k][1], N),
+            costs[k, 1].copy(), env.q_min, env.q_max, env.lam,
+        )
+        splits.append(ChronologicalSplitDataset._from_collection(prefix, suffix, full, cut, tot - cut))
+    return splits
 
 
 def collect_chronological_split_active(
@@ -942,15 +962,58 @@ def build_local_radius_support_csr(coords: np.ndarray, r_max: float) -> sp.csr_m
         raise ValueError("coords must be a finite 2D array.")
     if not (math.isfinite(r_max) and r_max >= 0.0):
         raise ValueError(f"r_max must be finite and non-negative, got {r_max}")
-    N = X.shape[0]
-    tree = cKDTree(X)
-    pairs = tree.query_pairs(r=float(r_max), output_type="ndarray")
-    if len(pairs) > 0:
-        r_idx = np.concatenate([pairs[:, 0], pairs[:, 1], np.arange(N, dtype=np.int64)])
-        c_idx = np.concatenate([pairs[:, 1], pairs[:, 0], np.arange(N, dtype=np.int64)])
-    else:
-        r_idx = np.arange(N, dtype=np.int64)
-        c_idx = np.arange(N, dtype=np.int64)
+    N, dim = X.shape
+    states = np.arange(N, dtype=np.int64)
+    if dim == 0:
+        return sp.csr_matrix(np.ones((N, N), dtype=float))
+
+    # A Euclidean neighbor differs by at most r_max along every axis.
+    # Sort along the widest axis and round each search endpoint upward.
+    # An overflowing endpoint only enlarges the candidate set.
+    with np.errstate(over="ignore", under="ignore"):
+        axis = int(np.argmax(X.max(axis=0) - X.min(axis=0)))
+        order = np.argsort(X[:, axis], kind="stable")
+        x_axis = X[order, axis]
+        upper = x_axis if r_max == 0.0 else np.nextafter(x_axis + r_max, np.inf)
+    stops = np.searchsorted(x_axis, upper, side="right")
+    exact_radius_sq = Fraction(float(r_max)) ** 2
+    blocks = []
+    # Bound temporary storage even when the axis sweep admits dense blocks.
+    block_rows = max(1, min(128, 262144 // max(1, N * dim)))
+    for start in range(0, N, block_rows):
+        begin = states[start:start + block_rows] + 1
+        counts = stops[start:start + block_rows] - begin
+        left = order[np.repeat(begin - 1, counts)]
+        right = order[np.repeat(begin - (np.cumsum(counts) - counts), counts) + np.arange(counts.sum())]
+        if not len(left):
+            continue
+        if r_max == 0.0:
+            keep = np.all(X[left] == X[right], axis=1)
+        else:
+            # Enclose each |x-y| / r_max directly. Working in radius units
+            # avoids squaring tiny or huge physical distances. A rounded
+            # subtraction overflow yields [max_float, +inf] before scaling.
+            with np.errstate(over="ignore", under="ignore"):
+                distance = np.abs(X[left] - X[right])
+                lo = np.nextafter(np.nextafter(distance, 0.0) / r_max, 0.0)
+                hi = np.nextafter(np.nextafter(distance, np.inf) / r_max, np.inf)
+                lo2 = np.nextafter(lo * lo, 0.0)
+                hi2 = np.nextafter(hi * hi, np.inf)
+                pad = (2.0 * dim + 4.0) * U_MACH_F64
+                if pad >= 0.25:
+                    raise ArithmeticError("Cannot enclose radius distance sum")
+                sq_lo = np.nextafter(np.sum(lo2, axis=1) * (1.0 - pad), 0.0)
+                sq_hi = np.nextafter(np.sum(hi2, axis=1) * (1.0 + pad), np.inf)
+            keep = sq_hi <= 1.0
+            for k in np.flatnonzero(~keep & (sq_lo <= 1.0)):
+                keep[k] = sum(
+                    (Fraction(float(a)) - Fraction(float(b))) ** 2
+                    for a, b in zip(X[left[k]], X[right[k]])
+                ) <= exact_radius_sq
+        blocks.append(np.column_stack((left[keep], right[keep])))
+    pairs = np.concatenate(blocks) if blocks else np.empty((0, 2), dtype=np.int64)
+    r_idx = np.concatenate([pairs[:, 0], pairs[:, 1], states])
+    c_idx = np.concatenate([pairs[:, 1], pairs[:, 0], states])
     ones = np.ones(len(r_idx), dtype=float)
     C_csr = sp.csr_matrix((ones, (r_idx, c_idx)), shape=(N, N))
     C_csr.sum_duplicates()

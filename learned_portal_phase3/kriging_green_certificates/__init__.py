@@ -27,6 +27,7 @@ from .basis_and_priors import (
 from .kriging_cost_certificate import (
     KrigingCostCertificate,
     compute_kriging_cost_bounds,
+    verify_finite_feature_cost_contract,
 )
 from .kriging_transition_certificate import (
     KrigingTransitionCertificate,
@@ -38,6 +39,10 @@ from .kriging_transition_certificate import (
 )
 from .multistep_certificates_and_spql import (
     KrigingGreenSPQLPlanner,
+    certify_true_optimal_value_interval,
+    certify_true_policy_value_interval,
+    deserialize_policy_csr,
+    serialize_policy_csr,
     evaluate_global_coupled_policy_upper_bound,
     evaluate_kriging_green_policy_upper_bound,
     solve_kriging_green_robust_policy,
@@ -62,6 +67,7 @@ __all__ = [
     "select_public_entry_states",
     "KrigingCostCertificate",
     "compute_kriging_cost_bounds",
+    "verify_finite_feature_cost_contract",
     "KrigingTransitionCertificate",
     "build_kriging_transition_certificate",
     "certify_lower_triangular_min_sv",
@@ -69,6 +75,10 @@ __all__ = [
     "compute_row_bohning_matrix",
     "solve_whitened_with_residual_bound",
     "KrigingGreenSPQLPlanner",
+    "certify_true_optimal_value_interval",
+    "certify_true_policy_value_interval",
+    "deserialize_policy_csr",
+    "serialize_policy_csr",
     "evaluate_global_coupled_policy_upper_bound",
     "evaluate_kriging_green_policy_upper_bound",
     "solve_kriging_green_robust_policy",

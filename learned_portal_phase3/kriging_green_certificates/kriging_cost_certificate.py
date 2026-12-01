@@ -7,7 +7,15 @@ Let `q^*(i) in [q_min, q_max]` be the unknown state cost field, centered around
 `q_mid = 0.5 * (q_min + q_max)` as `y^*(i) = q^*(i) - q_mid in [-sigma_q, +sigma_q]`
 with exact Hoeffding sub-Gaussian parameter `sigma_q = 0.5 * (q_max - q_min)`.
 
-Suppose `y^*(i) = psi(i)^T w^* + r_trunc(i)` where `||w^*||_2 <= B_q` and `|r_trunc(i)| <= eps_i`,
+The Finite-Feature Existence Condition requires a single `w^* in R^p` with
+`||w^*||_2 <= B_q` and `|q^*(i) - q_mid - Psi[i] @ w^*| <= B_q * tau_i + eps_trunc_q`
+for every state (with a statewise truncation budget when supplied). A full RKHS
+norm at most `B_q` suffices via the Nyström Cauchy–Schwarz tail. In the ideal
+real E2 generator that norm is at most 0.491122. Rounding the generator output
+to binary64 can amplify exact-Gram norms near singularity. On the stored E2 dev
+basis the audited witnesses have norm below 0.438 and use under 8.6% of the tail.
+
+Write `y^*(i) = psi(i)^T w^* + r_trunc(i)` with `|r_trunc(i)| <= eps_i`,
 with `eps_i = B_q * tau_nys(i) + eps_trunc_vec[i]` (`tau_nys(i)` IEEE-754 certified by
 `build_spatial_kriging_basis`, or `eps_trunc_vec` explicitly specified).
 
@@ -17,7 +25,7 @@ Using ONLY sufficient statistics `(visit_counts n_i, cost_sums S_i)`:
   2. Exact forward error identity (absorbing any floating-point Cholesky residual `V_T z_i - psi(i)`):
          `z_i^T (Psi^T y_sum_exact) - y^*(i) = z_i^T E_T + ((V_T - lam_reg I_p) z_i - psi(i))^T w^*`
          `                                     + sum_j n_j (z_i^T psi(j)) r_trunc(j) - r_trunc(i)`.
-  3. Goodness-of-Fit (GoF) safety gate:
+  3. Goodness-of-Fit (GoF) misspecification detector. Its tests can falsify the model on logged data and cannot certify unvisited states.
      - When `intersect_tabular_kt=True`: falls back to `[q_lo_kt, q_hi_kt]` on any GoF rejection.
      - When `intersect_tabular_kt=False`: falls back to `[q_min, q_max]` on any GoF rejection
        (NEVER returning the rejected structural interval `[q_lo_kg, q_hi_kg]`!).
@@ -31,6 +39,7 @@ for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB
 from dataclasses import dataclass
 import math
 import time
+import warnings
 from typing import Optional
 
 import numpy as np
@@ -90,6 +99,121 @@ class KrigingCostCertificate:
     eps_vec: Optional[np.ndarray] = None
     err_sum_vec: Optional[np.ndarray] = None
     visit_counts: Optional[np.ndarray] = None
+
+
+def _scaled_row_l2_hi(values):
+    scaled = np.abs(values)
+    scale = np.max(scaled, axis=-1)
+    np.divide(scaled, np.where(scale > 0.0, scale, 1.0)[..., None], out=scaled)
+    np.square(scaled, out=scaled)
+    unit_norm = np.sqrt(np.sum(scaled, axis=-1))
+    pad = (2.0 * values.shape[-1] + 8.0) * U_MACH_F64
+    hi = np.nextafter(scale * (unit_norm * (1.0 + pad)), np.inf)
+    return np.where(scale == 0.0, 0.0, hi)
+
+
+def _scaled_col_l2_hi(values):
+    return _scaled_row_l2_hi(values.T)
+
+
+def _scaled_frob_hi(values):
+    return float(_scaled_row_l2_hi(np.ravel(values)))
+
+
+def _weighted_l2_hi(values, weights):
+    """Bound ||diag(sqrt(weights)) values|| along the last axis."""
+    if not len(weights):
+        return np.zeros(values.shape[:-1], dtype=float)
+    weighted_hi = np.nextafter(
+        np.abs(values) * np.nextafter(np.sqrt(weights), np.inf), np.inf
+    )
+    return _scaled_row_l2_hi(weighted_hi)
+
+
+def _leverage_hi(z_norm_hi, data_norm_hi, lam_reg):
+    ridge_norm_hi = np.nextafter(_up1(math.sqrt(lam_reg)) * z_norm_hi, np.inf)
+    return _scaled_row_l2_hi(np.stack([ridge_norm_hi, data_norm_hi], axis=-1))
+
+
+def _nonnegative_dot_hi(raw, n_terms):
+    return np.nextafter(raw * (1.0 + (2.0 * n_terms + 4.0) * U_MACH_F64)
+                        + (n_terms + 1.0) * ETA_SUB_F64, np.inf)
+
+
+def _gram_action_error_hi(abs_G, Z, n_vis):
+    """Enclose the Gram assembly and action errors, including lost subnormals."""
+    p = abs_G.shape[0]
+    abs_Z = np.abs(Z)
+    mag = _nonnegative_dot_hi(abs_G @ abs_Z, p)
+    z_l1 = _nonnegative_dot_hi(np.sum(abs_Z, axis=0), p)
+    return np.nextafter(
+        (2.0 * n_vis + 2.0 * p + 16.0) * U_MACH_F64 * mag
+        + (2.0 * n_vis + 4.0) * ETA_SUB_F64 * z_l1 + (p + 2.0) * ETA_SUB_F64,
+        np.inf,
+    )
+
+
+def verify_finite_feature_cost_contract(q_true, q_mid, Psi, nystrom_tail_sd, B_q, eps_trunc_q=0.0):
+    """Post-seal only. Check an explicit witness against the stored finite basis."""
+    q = np.asarray(q_true, dtype=float)
+    basis = np.asarray(Psi, dtype=float)
+    tail = np.asarray(nystrom_tail_sd, dtype=float)
+    if (q.ndim != 1 or not len(q) or basis.ndim != 2 or basis.shape[0] != len(q)
+            or basis.shape[1] == 0 or tail.shape != q.shape or np.any(tail < 0.0)
+            or not np.all(np.isfinite(q)) or not np.all(np.isfinite(basis))
+            or not np.all(np.isfinite(tail)) or not math.isfinite(q_mid)
+            or not math.isfinite(B_q) or B_q < 0.0
+            or not math.isfinite(eps_trunc_q) or eps_trunc_q < 0.0):
+        raise ValueError("Invalid finite-feature cost contract inputs.")
+    with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
+        centered = q - q_mid
+        scale = float(np.max(np.abs(basis)))
+        allowance_lo = np.nextafter(np.nextafter(B_q * tail, 0.0) + eps_trunc_q, 0.0)
+
+        def assess(w):
+            norm_hi = float(_scaled_row_l2_hi(w))
+            if norm_hi > B_q and math.isfinite(norm_hi):
+                w *= np.nextafter(B_q / norm_hi, 0.0) * (1.0 - 8.0 * U_MACH_F64)
+                norm_hi = float(_scaled_row_l2_hi(w))
+            pred = basis @ w
+            p = len(w)
+            abs_dot = _nonnegative_dot_hi(np.abs(basis) @ np.abs(w), p)
+            dot_err = (p + 4.0) * U_MACH_F64 * abs_dot + (p + 1.0) * ETA_SUB_F64
+            residual = centered - pred
+            rounding = 2.0 * U_MACH_F64 * (np.abs(centered) + np.abs(residual))
+            residual_hi = np.nextafter(np.abs(residual) + dot_err + rounding + 2.0 * ETA_SUB_F64, np.inf)
+            residual_hi = np.where((q == q_mid) & np.all((basis == 0.0) | (w == 0.0), axis=1), 0.0, residual_hi)
+            ratio = np.where(residual_hi == 0.0, 0.0,
+                             np.where(allowance_lo > 0.0, np.nextafter(residual_hi / allowance_lo, np.inf), np.inf))
+            ratio = np.where(np.isfinite(residual_hi), ratio, np.inf)
+            return norm_hi, residual_hi, ratio
+
+        w_norm_hi, residual_hi, ratio = assess(np.zeros(basis.shape[1]))
+        if scale > 0.0 and B_q > 0.0:
+            # The smallest tails include the tight Nyström landmark equations
+            # on the dev maps. Certify on all states regardless of fit subset.
+            tight_rows = np.argsort(allowance_lo, kind="stable")[:basis.shape[1]]
+            rhs = centered / scale
+            if np.all(np.isfinite(rhs)):
+                for idx in (tight_rows, slice(None)):
+                    try:
+                        w = la.lstsq(basis[idx] / scale, rhs[idx], lapack_driver="gelsd")[0]
+                    except la.LinAlgError:
+                        continue
+                    norm_try, residual_try, ratio_try = assess(w)
+                    if norm_try <= B_q and np.max(ratio_try) <= np.max(ratio):
+                        w_norm_hi, residual_hi, ratio = norm_try, residual_try, ratio_try
+                    if np.all(residual_hi <= allowance_lo):
+                        break
+
+    return {
+        "passed": bool(w_norm_hi <= B_q and np.all(np.isfinite(residual_hi)) and np.all(residual_hi <= allowance_lo)),
+        "w_norm_hi": w_norm_hi,
+        "B_q": float(B_q),
+        "max_abs_residual_hi": float(np.max(residual_hi)),
+        "max_tail_ratio": float(np.max(ratio)),
+        "worst_state": int(np.argmax(ratio)),
+    }
 
 
 def _deterministic_audit_patches(Psi: np.ndarray, coords: Optional[np.ndarray], n_patches: int = 32) -> np.ndarray:
@@ -182,15 +306,36 @@ def compute_kriging_cost_bounds(
     if intersect_tabular_kt:
         delta_kt = 0.5 * float(delta_cost)
         delta_kg = 0.5 * float(delta_cost)
-        q_lo_kt, q_hi_kt = compute_continuous_kt_cost_bounds(kt_ds, delta_cost=delta_kt)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
+            q_lo_kt, q_hi_kt = compute_continuous_kt_cost_bounds(kt_ds, delta_cost=delta_kt)
+        if not (np.all(np.isfinite(q_lo_kt)) and np.all(np.isfinite(q_hi_kt))):
+            q_lo_kt, q_hi_kt = np.full(N, q_min), np.full(N, q_max)
     else:
         delta_kt = 0.0
         delta_kg = float(delta_cost)
         q_lo_kt, q_hi_kt = None, None
 
-    span = q_max - q_min
-    sigma_q = _up1(0.5 * span)
-    q_mid = 0.5 * (q_min + q_max)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        span = q_max - q_min
+        sigma_q = _up1(0.5 * span)
+        q_mid = 0.5 * q_min + 0.5 * q_max
+
+    def fallback(reason):
+        range_lo, range_hi = np.full(N, q_min), np.full(N, q_max)
+        return KrigingCostCertificate(
+            n_states=N, n_basis=p, delta_cost_total=float(delta_cost),
+            delta_cost_kg=delta_kg, delta_cost_kt=delta_kt, lam_reg=float(lam_reg),
+            B_q=float(B_q), eps_trunc_q=float(eps_trunc_q), sigma_q=sigma_q,
+            logdet_ratio_hi=np.inf, beta_noise_hi=np.inf,
+            q_hat_kg=np.full(N, q_mid), radius_kg=np.full(N, np.inf),
+            q_lo_kg=range_lo, q_hi_kg=range_hi, q_lo_kt=q_lo_kt, q_hi_kt=q_hi_kt,
+            q_lo=q_lo_kt.copy() if q_lo_kt is not None else range_lo.copy(),
+            q_hi=q_hi_kt.copy() if q_hi_kt is not None else range_hi.copy(),
+            gof_passed=False, gof_fallback_triggered=True, gof_reason=reason,
+            gof_n_empty_state_intersections=0, gof_max_patch_z_ratio=0.0,
+            build_ms=1000.0 * (time.perf_counter() - t0),
+            q_mid=q_mid, q_min=q_min, q_max=q_max,
+        )
 
     if span == 0.0:
         c_vec = np.full(N, q_min, dtype=float)
@@ -206,13 +351,15 @@ def compute_kriging_cost_bounds(
             gof_passed=True, gof_fallback_triggered=False, gof_reason="zero_span",
             gof_n_empty_state_intersections=0, gof_max_patch_z_ratio=0.0,
             build_ms=1000.0 * (time.perf_counter() - t0),
+            q_mid=q_mid, q_min=q_min, q_max=q_max,
         )
 
     if eps_trunc_vec is not None:
         base_eps = np.asarray(eps_trunc_vec, dtype=float)
         if base_eps.shape != (N,) or np.any(~np.isfinite(base_eps)) or np.any(base_eps < 0.0):
             raise ValueError("eps_trunc_vec must be a non-negative finite array of shape (N,).")
-        base_eps = np.nextafter(base_eps + float(eps_trunc_q), float("inf")) if eps_trunc_q > 0.0 else base_eps.copy()
+        with np.errstate(over="ignore", under="ignore"):
+            base_eps = np.nextafter(base_eps + float(eps_trunc_q), np.inf) if eps_trunc_q > 0.0 else base_eps.copy()
     else:
         base_eps = np.full(N, float(eps_trunc_q), dtype=float)
 
@@ -221,24 +368,34 @@ def compute_kriging_cost_bounds(
         if tau_arr.shape != (N,) or np.any(np.isnan(tau_arr)) or np.any(tau_arr < 0.0):
             raise ValueError("nystrom_tail_sd must be a non-negative array of shape (N,).")
         if np.any(np.isposinf(tau_arr)):
-            q_lo = q_lo_kt if intersect_tabular_kt else np.full(N, q_min)
-            q_hi = q_hi_kt if intersect_tabular_kt else np.full(N, q_max)
-            return KrigingCostCertificate(
-                n_states=N, n_basis=p, delta_cost_total=float(delta_cost),
-                delta_cost_kg=delta_kg, delta_cost_kt=delta_kt, lam_reg=float(lam_reg),
-                B_q=float(B_q), eps_trunc_q=float(eps_trunc_q), sigma_q=sigma_q,
-                logdet_ratio_hi=np.inf, beta_noise_hi=np.inf,
-                q_hat_kg=np.full(N, q_mid), radius_kg=np.full(N, np.inf),
-                q_lo_kg=np.full(N, q_min), q_hi_kg=np.full(N, q_max),
-                q_lo_kt=q_lo_kt, q_hi_kt=q_hi_kt, q_lo=q_lo.copy(), q_hi=q_hi.copy(),
-                gof_passed=False, gof_fallback_triggered=True, gof_reason="unverified_nystrom_basis",
-                gof_n_empty_state_intersections=0, gof_max_patch_z_ratio=0.0,
-                build_ms=1000.0 * (time.perf_counter() - t0),
-            )
-        eps_vec = np.nextafter(np.nextafter(float(B_q) * tau_arr, float("inf")) + base_eps, float("inf"))
+            return fallback("unverified_nystrom_basis")
+        with np.errstate(over="ignore", under="ignore"):
+            eps_vec = np.nextafter(np.nextafter(float(B_q) * tau_arr, np.inf) + base_eps, np.inf)
     else:
         eps_vec = base_eps
 
+    if not (math.isfinite(span) and math.isfinite(sigma_q) and np.all(np.isfinite(eps_vec))):
+        return fallback("unverified_cost_arithmetic")
+    try:
+        with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", la.LinAlgWarning)
+                return _compute_kriging_cost_band(
+                    Psi_arr, v_cnt, c_sums, q_min, q_max, q_mid, sigma_q, span, eps_vec,
+                    q_lo_kt, q_hi_kt, B_q, eps_trunc_q, lam_reg, delta_cost, delta_kg, delta_kt,
+                    enable_gof_gate, coords_for_audit_patches, delta_gof_audit, chunk_size, t0,
+                )
+    except (FloatingPointError, OverflowError, la.LinAlgError, la.LinAlgWarning):
+        return fallback("unverified_cost_arithmetic")
+
+
+def _compute_kriging_cost_band(
+    Psi_arr, v_cnt, c_sums, q_min, q_max, q_mid, sigma_q, span, eps_vec,
+    q_lo_kt, q_hi_kt, B_q, eps_trunc_q, lam_reg, delta_cost, delta_kg, delta_kt,
+    enable_gof_gate, coords_for_audit_patches, delta_gof_audit, chunk_size, t0,
+):
+    N, p = Psi_arr.shape
+    intersect_tabular_kt = q_lo_kt is not None
     n_float = v_cnt.astype(float)
     vis = v_cnt > 0
     vis_idx = np.flatnonzero(vis)
@@ -264,11 +421,11 @@ def compute_kriging_cost_bounds(
         n_vis = n_float[vis_idx]
         w_Psi_vis = Psi_vis * np.sqrt(n_vis)[:, None]
         G_hat = w_Psi_vis.T @ w_Psi_vis
-        G_hat = 0.5 * (G_hat + G_hat.T)
+        G_hat = 0.5 * G_hat + 0.5 * G_hat.T
         y_sum_vis = c_sums[vis_idx] - n_vis * q_mid
         b_T = Psi_vis.T @ y_sum_vis
         b_T_err = np.nextafter(
-            ((len(vis_idx) + 4.0) * U_MACH_F64) * (np.abs(Psi_vis.T) @ np.abs(y_sum_vis)) + p * ETA_SUB_F64,
+            ((len(vis_idx) + 4.0) * U_MACH_F64) * _nonnegative_dot_hi(np.abs(Psi_vis.T) @ np.abs(y_sum_vis), len(vis_idx)) + (len(vis_idx) + 1.0) * ETA_SUB_F64,
             float("inf"),
         )
     else:
@@ -281,11 +438,16 @@ def compute_kriging_cost_bounds(
     if len(vis_idx) > 0:
         abs_w = np.abs(w_Psi_vis)
         abs_G = abs_w.T @ abs_w
-        frob_err_G = float(np.linalg.norm(abs_G, ord="fro")) * ((len(vis_idx) + 4.0) * U_MACH_F64)
+        frob_err_G = _up2(
+            _scaled_frob_hi(abs_G) * ((2.0 * len(vis_idx) + 8.0) * U_MACH_F64)
+            + p * (2.0 * len(vis_idx) + 4.0) * ETA_SUB_F64
+        )
     else:
         abs_G = np.zeros((p, p), dtype=float)
         frob_err_G = 0.0
 
+    if not (np.all(np.isfinite(G_hat)) and np.all(np.isfinite(b_T)) and math.isfinite(frob_err_G)):
+        raise FloatingPointError("Nonfinite cost sufficient statistics")
     eig_G = np.maximum(la.eigvalsh(G_hat), 0.0)
     eig_G_hi = np.nextafter(eig_G + frob_err_G + 64.0 * p * U_MACH_F64 * (1.0 + float(np.max(eig_G))), float("inf"))
     logdet_terms_hi = np.nextafter(np.log1p(np.nextafter(eig_G_hi / float(lam_reg), float("inf"))), float("inf"))
@@ -296,29 +458,30 @@ def compute_kriging_cost_bounds(
     beta_noise_hi = _up2(sigma_q * math.sqrt(rad_arg_hi))
 
     V_hat = float(lam_reg) * np.eye(p, dtype=float) + G_hat
-    try:
-        c_fac, low = la.cho_factor(V_hat, lower=True)
-        Z = la.cho_solve((c_fac, low), Psi_arr.T)
-        w_hat = la.cho_solve((c_fac, low), b_T)
-    except la.LinAlgError:
-        Z = la.lstsq(V_hat, Psi_arr.T)[0]
-        w_hat = la.lstsq(V_hat, b_T)[0]
+    if not np.all(np.isfinite(V_hat)):
+        raise FloatingPointError("Nonfinite cost system")
+    c_fac, low = la.cho_factor(V_hat, lower=True)
+    Z = la.cho_solve((c_fac, low), Psi_arr.T)
+    w_hat = la.cho_solve((c_fac, low), b_T)
+    if not (np.all(np.isfinite(Z)) and np.all(np.isfinite(w_hat))):
+        raise FloatingPointError("Nonfinite cost solve")
 
     # Point estimate q_hat_kg[i] = q_mid + z_i^T b_T, enclosing BOTH z_i^T b_T dot-product error AND b_T assembly error!
     zb_raw = Z.T @ b_T
     abs_ZT = np.abs(Z.T)
-    zb_dot_err = ((p + 4.0) * U_MACH_F64) * (abs_ZT @ np.abs(b_T)) + p * ETA_SUB_F64
-    zb_bt_err = np.nextafter((abs_ZT @ b_T_err) * (1.0 + (p + 4.0) * U_MACH_F64), float("inf"))
+    zb_dot_err = ((p + 4.0) * U_MACH_F64) * _nonnegative_dot_hi(abs_ZT @ np.abs(b_T), p) + (p + 1.0) * ETA_SUB_F64
+    zb_bt_err = _nonnegative_dot_hi(abs_ZT @ b_T_err, p)
     zb_err = np.nextafter(zb_dot_err + zb_bt_err, float("inf"))
     q_hat_kg = q_mid + zb_raw
     q_hat_round_err = np.nextafter(zb_err + 2.0 * U_MACH_F64 * (abs(q_mid) + np.abs(zb_raw)), float("inf"))
 
     # Term 2: Exact RKHS norm bias ||G z_i - psi(i)||_2 * B_q
     GZ = G_hat @ Z
-    GZ_err_mat = ((len(vis_idx) + p + 8.0) * U_MACH_F64) * (abs_G @ np.abs(Z))
+    GZ_err_mat = _gram_action_error_hi(abs_G, Z, len(vis_idx))
     bias_vec = GZ - Psi_arr.T
     bias_norm_hi = np.nextafter(
-        np.linalg.norm(bias_vec, axis=0) + np.linalg.norm(GZ_err_mat, axis=0) + p * ETA_SUB_F64,
+        _scaled_col_l2_hi(bias_vec) * (1.0 + 4.0 * U_MACH_F64)
+        + _scaled_col_l2_hi(GZ_err_mat) + p * ETA_SUB_F64,
         float("inf"),
     )
     term_rkhs_hi = np.nextafter(float(B_q) * bias_norm_hi, float("inf"))
@@ -327,61 +490,49 @@ def compute_kriging_cost_bounds(
     term_trunc_hi = np.zeros(N, dtype=float)
     term_sum_err_hi = np.zeros(N, dtype=float)
 
-    z_sq_hi = np.nextafter(np.sum(Z * Z, axis=0) * (1.0 + (p + 4.0) * U_MACH_F64), float("inf"))
-    lam_z_sq_hi = np.nextafter(float(lam_reg) * z_sq_hi, float("inf"))
-
+    z_norm_hi = _scaled_col_l2_hi(Z)
     eps_vis = eps_vec[vis_idx]
     err_sum_vis = err_sum_vec[vis_idx]
-    l2_trunc_vis_hi = (
-        _up2(math.sqrt(float(np.sum(n_vis * (eps_vis * eps_vis))) * (1.0 + (len(vis_idx) + 4.0) * U_MACH_F64)))
-        if len(vis_idx) > 0
-        else 0.0
-    )
+    l2_trunc_vis_hi = float(_weighted_l2_hi(eps_vis, n_vis))
 
     for s0 in range(0, N, chunk_size):
         s1 = min(N, s0 + chunk_size)
         Z_blk = Z[:, s0:s1]
         if len(vis_idx) == 0:
-            quad_v_hi = lam_z_sq_hi[s0:s1]
-            term_noise_hi[s0:s1] = np.nextafter(np.sqrt(quad_v_hi) * beta_noise_hi, float("inf"))
+            lev_hi = _leverage_hi(z_norm_hi[s0:s1], np.zeros(s1-s0), lam_reg)
+            term_noise_hi[s0:s1] = np.nextafter(lev_hi * beta_noise_hi, np.inf)
             term_trunc_hi[s0:s1] = eps_vec[s0:s1]
             continue
 
         K_blk = Z_blk.T @ Psi_vis.T
-        K_err = ((p + 4.0) * U_MACH_F64) * (np.abs(Z_blk.T) @ np.abs(Psi_vis.T)) + p * ETA_SUB_F64
+        K_err = np.nextafter(
+            (p + 4.0) * U_MACH_F64 * _nonnegative_dot_hi(np.abs(Z_blk.T) @ np.abs(Psi_vis.T), p)
+            + (p + 1.0) * ETA_SUB_F64, np.inf,
+        )
         abs_K_hi = np.nextafter(np.abs(K_blk) + K_err, float("inf"))
 
-        quad_data_hi = np.nextafter(
-            ((abs_K_hi * abs_K_hi) @ n_vis) * (1.0 + (len(vis_idx) + 4.0) * U_MACH_F64),
-            float("inf"),
-        )
-        quad_tot_hi = np.nextafter(lam_z_sq_hi[s0:s1] + quad_data_hi, float("inf"))
-        lev_hi = np.nextafter(np.sqrt(quad_tot_hi), float("inf"))
-        term_noise_hi[s0:s1] = np.nextafter(lev_hi * beta_noise_hi, float("inf"))
-
-        term_sum_err_hi[s0:s1] = np.nextafter(
-            (abs_K_hi @ err_sum_vis) * (1.0 + (len(vis_idx) + 4.0) * U_MACH_F64),
-            float("inf"),
-        )
+        data_norm_hi = _weighted_l2_hi(abs_K_hi, n_vis)
+        lev_hi = _leverage_hi(z_norm_hi[s0:s1], data_norm_hi, lam_reg)
+        term_noise_hi[s0:s1] = np.nextafter(lev_hi * beta_noise_hi, np.inf)
+        term_sum_err_hi[s0:s1] = _nonnegative_dot_hi(abs_K_hi @ err_sum_vis, len(vis_idx))
 
         if np.any(eps_vec > 0.0):
-            weighted_eps_vis = n_vis * eps_vis
-            tot_l1 = (abs_K_hi @ weighted_eps_vis) * (1.0 + (len(vis_idx) + 4.0) * U_MACH_F64)
-            blk_states = np.arange(s0, s1, dtype=np.int64)
-            blk_vis_mask = vis[blk_states]
-            diag_corr = eps_vec[s0:s1].copy()
-            if np.any(blk_vis_mask):
-                vis_locs = np.searchsorted(vis_idx, blk_states[blk_vis_mask])
-                rows_b = np.flatnonzero(blk_vis_mask)
-                k_diag = K_blk[rows_b, vis_locs]
-                k_diag_err = K_err[rows_b, vis_locs]
+            coeff_hi = np.nextafter(abs_K_hi * n_vis, np.inf)
+            rows_b = np.flatnonzero(vis[s0:s1])
+            if len(rows_b):
+                vis_locs = np.searchsorted(vis_idx, s0 + rows_b)
                 n_d = n_vis[vis_locs]
-                e_d = eps_vis[vis_locs]
-                old_term = n_d * abs_K_hi[rows_b, vis_locs] * e_d * (1.0 - (len(vis_idx) + 4.0) * U_MACH_F64)
-                new_term = (np.abs(n_d * k_diag - 1.0) + n_d * k_diag_err) * e_d
-                diag_corr[rows_b] = new_term - np.minimum(old_term, tot_l1[rows_b])
-            trunc_l1_hi = np.nextafter(np.maximum(0.0, tot_l1 + diag_corr), float("inf"))
-            trunc_cs_hi = np.nextafter(eps_vec[s0:s1] + np.nextafter(lev_hi * l2_trunc_vis_hi, float("inf")), float("inf"))
+                raw_diag = n_d * K_blk[rows_b, vis_locs]
+                diag_pad = 4.0 * U_MACH_F64 * (np.abs(raw_diag) + 1.0) + 2.0 * ETA_SUB_F64
+                coeff_hi[rows_b, vis_locs] = np.nextafter(
+                    np.abs(raw_diag - 1.0) + np.nextafter(n_d * K_err[rows_b, vis_locs], np.inf) + diag_pad,
+                    np.inf,
+                )
+            trunc_l1_hi = np.nextafter(
+                _nonnegative_dot_hi(coeff_hi @ eps_vis, len(vis_idx))
+                + np.where(vis[s0:s1], 0.0, eps_vec[s0:s1]), np.inf,
+            )
+            trunc_cs_hi = np.nextafter(eps_vec[s0:s1] + np.nextafter(lev_hi * l2_trunc_vis_hi, np.inf), np.inf)
             term_trunc_hi[s0:s1] = np.minimum(trunc_l1_hi, trunc_cs_hi)
 
     radius_kg = np.nextafter(
@@ -390,6 +541,8 @@ def compute_kriging_cost_bounds(
         float("inf"),
     )
 
+    if not (np.all(np.isfinite(radius_kg)) and np.all(np.isfinite(q_hat_kg))):
+        raise FloatingPointError("Nonfinite cost bounds")
     q_lo_kg = np.clip(np.nextafter(q_hat_kg - radius_kg, -float("inf")), q_min, q_max)
     q_hi_kg = np.clip(np.nextafter(q_hat_kg + radius_kg, float("inf")), q_min, q_max)
 
@@ -402,28 +555,30 @@ def compute_kriging_cost_bounds(
 
     # (GoF Check 1) Self-normalized V_T-ellipsoid distance from w_hat to declared RKHS ball {||w||_2 <= B_q}
     w_ball_ratio = 0.0
-    if len(vis_idx) > 0 and float(np.linalg.norm(w_hat)) > float(B_q) + 1e-12:
+    if len(vis_idx) > 0 and float(_scaled_row_l2_hi(w_hat)) > float(B_q) + 1e-12:
         eig_V, Q_V = la.eigh(V_hat)
         eig_V = np.maximum(eig_V, float(lam_reg))
         wh_q = Q_V.T @ w_hat
         d_wh = eig_V * wh_q
         if float(B_q) <= 0.0:
-            dist_vt = float(np.sqrt(np.sum(eig_V * (wh_q * wh_q))))
+            dist_vt = float(_weighted_l2_hi(wh_q, eig_V))
         else:
-            mu_lo_b, mu_hi_b = 0.0, max(1.0, float(np.max(eig_V)) * (float(np.linalg.norm(w_hat)) / float(B_q)))
-            while float(np.linalg.norm(d_wh / (eig_V + mu_hi_b))) > float(B_q):
+            mu_lo_b, mu_hi_b = 0.0, max(1.0, float(np.max(eig_V)) * (float(_scaled_row_l2_hi(w_hat)) / float(B_q)))
+            while float(_scaled_row_l2_hi(d_wh / (eig_V + mu_hi_b))) > float(B_q):
+                if not math.isfinite(mu_hi_b):
+                    raise FloatingPointError("Nonfinite GoF projection")
                 mu_hi_b *= 2.0
             for _ in range(36):
                 mu_m = 0.5 * (mu_lo_b + mu_hi_b)
-                if float(np.linalg.norm(d_wh / (eig_V + mu_m))) > float(B_q):
+                if float(_scaled_row_l2_hi(d_wh / (eig_V + mu_m))) > float(B_q):
                     mu_lo_b = mu_m
                 else:
                     mu_hi_b = mu_m
             w_proj_q = d_wh / (eig_V + mu_hi_b)
             diff_q = wh_q - w_proj_q
-            dist_vt = float(np.sqrt(max(0.0, float(np.sum(eig_V * (diff_q * diff_q))))))
+            dist_vt = float(_weighted_l2_hi(diff_q, eig_V))
         err_b_norm = (
-            float(np.sum(err_sum_vis)) * float(np.max(np.linalg.norm(Psi_vis, axis=1))) + float(np.linalg.norm(b_T_err))
+            float(np.sum(err_sum_vis)) * float(np.max(_scaled_row_l2_hi(Psi_vis))) + float(_scaled_row_l2_hi(b_T_err))
         ) / math.sqrt(float(lam_reg))
         allow_vt = (
             math.sqrt(float(lam_reg)) * float(B_q)
@@ -449,15 +604,21 @@ def compute_kriging_cost_bounds(
         s_obs = float(np.sum(c_sums[pm]))
         s_pred = float(np.sum(n_float[pm] * q_hat_kg[pm]))
         u_pm = Psi_arr[pm].T @ n_float[pm]
-        try:
-            z_pm = la.cho_solve((c_fac, low), u_pm) if len(vis_idx) > 0 else (u_pm / float(lam_reg))
-        except Exception:
-            z_pm = la.lstsq(V_hat, u_pm)[0]
+        z_pm = la.cho_solve((c_fac, low), u_pm)
+        kz_pm = Psi_vis @ z_pm
+        kz_pad = (p + 4.0) * U_MACH_F64 * _nonnegative_dot_hi(np.abs(Psi_vis) @ np.abs(z_pm), p) + p * ETA_SUB_F64
+        lev_pm = float(_leverage_hi(_scaled_row_l2_hi(z_pm),
+                                   _weighted_l2_hi(np.nextafter(np.abs(kz_pm) + kz_pad, np.inf), n_vis), lam_reg))
+        u_pm_err = (np.count_nonzero(pm) + 4.0) * U_MACH_F64 * _nonnegative_dot_hi(
+            np.abs(Psi_arr[pm].T) @ n_float[pm], np.count_nonzero(pm)
+        ) + np.count_nonzero(pm) * ETA_SUB_F64
+        bias_pm = G_hat @ z_pm - u_pm
         allowed_bias = (
-            math.sqrt(max(0.0, float(u_pm @ z_pm))) * beta_noise_hi
-            + float(np.linalg.norm(G_hat @ z_pm - u_pm)) * float(B_q)
+            lev_pm * beta_noise_hi
+            + (float(_scaled_row_l2_hi(bias_pm)) * (1.0 + 4.0 * U_MACH_F64)
+               + float(_scaled_row_l2_hi(_gram_action_error_hi(abs_G, z_pm, len(vis_idx)) + u_pm_err))) * float(B_q)
             + float(np.sum(n_float[pm] * eps_vec[pm]))
-            + math.sqrt(max(0.0, float(u_pm @ z_pm))) * l2_trunc_vis_hi
+            + lev_pm * l2_trunc_vis_hi
             + float(np.sum(err_sum_vec[pm]))
             + float(np.dot(np.abs(z_pm), b_T_err))
         )
@@ -476,28 +637,28 @@ def compute_kriging_cost_bounds(
         ell_tube = (q_lo_kt - q_mid) - eps_vec - 1e-9
         u_tube = (q_hi_kt - q_mid) + eps_vec + 1e-9
         w_c = w_hat.copy()
-        nw_c = float(np.linalg.norm(w_c))
+        nw_c = float(_scaled_row_l2_hi(w_c))
         if nw_c > float(B_q) and nw_c > 0.0:
             w_c *= float(B_q) / nw_c
         tube_infeasible = False
         pred_0 = Psi_arr @ w_c
         res_0 = np.minimum(0.0, pred_0 - ell_tube) + np.maximum(0.0, pred_0 - u_tube)
-        if 0.5 * float(np.dot(res_0, res_0)) > 1e-14:
+        if float(_scaled_row_l2_hi(res_0)) > math.sqrt(2e-14):
             w_iter = w_c.copy()
             for mu_pen in (1e-3, 5e-2, 0.5, 5.0, 50.0):
                 def _pen_tube(wv: np.ndarray, _mu: float = mu_pen):
                     pr = Psi_arr @ wv
                     rv = np.minimum(0.0, pr - ell_tube) + np.maximum(0.0, pr - u_tube)
-                    return 0.5 * float(np.dot(rv, rv)) + 0.5 * _mu * float(np.dot(wv, wv)), (Psi_arr.T @ rv) + _mu * wv
+                    return 0.5 * float(_scaled_row_l2_hi(rv)) ** 2 + 0.5 * _mu * float(_scaled_row_l2_hi(wv)) ** 2, (Psi_arr.T @ rv) + _mu * wv
                 opt_t = minimize(_pen_tube, w_iter, jac=True, method="L-BFGS-B", options={"maxiter": 35, "gtol": 1e-8})
                 w_iter = np.asarray(opt_t.x, dtype=float)
                 pr_i = Psi_arr @ w_iter
                 rv_i = np.minimum(0.0, pr_i - ell_tube) + np.maximum(0.0, pr_i - u_tube)
-                j_val = 0.5 * float(np.dot(rv_i, rv_i))
+                j_val = 0.5 * float(_scaled_row_l2_hi(rv_i)) ** 2
                 if j_val <= 1e-15:
                     break
                 grad_i = Psi_arr.T @ rv_i
-                dual_lb = j_val - float(np.dot(grad_i, w_iter)) - float(B_q) * float(np.linalg.norm(grad_i))
+                dual_lb = j_val - float(np.dot(grad_i, w_iter)) - float(B_q) * float(_scaled_row_l2_hi(grad_i))
                 if dual_lb > 1e-10:
                     tube_infeasible = True
                     max_patch_ratio = max(max_patch_ratio, 1.0 + math.sqrt(2.0 * dual_lb))
@@ -542,6 +703,8 @@ def compute_kriging_cost_bounds(
             q_lo_final = q_lo_kg.copy()
             q_hi_final = q_hi_kg.copy()
 
+    if not (math.isfinite(max_patch_ratio) and math.isfinite(logdet_ratio_hi) and math.isfinite(beta_noise_hi)):
+        raise FloatingPointError("Nonfinite cost diagnostic")
     return KrigingCostCertificate(
         n_states=N,
         n_basis=p,

@@ -6,18 +6,23 @@ Evaluates across:
   2. `e1_2d_active`:  E1 Rotated Multiroom 2D (`seeds 2000..2003`, `240k` portal-directed active, `4 x 16 = 64` tasks)
   3. `e2_3d_passive`: E2 Curved 3D Cave (`seeds 5000..5003`, `460k` passive, `4 x 24 = 96` tasks — ZERO holdout seeds!)
   4. `adversarial_cliff_2d`: Non-smooth discontinuous cost & shear-vortex cliff (`seed 9100`, `60k`, `16` tasks)
-  5. `track2b_radius_1p50_ablation`: Conservative diagonal-inclusive step radius `r_max = 1.50 * h_grid` on E1 `2000` Active & E2 `5000`
+  5. `e2_prefix_split_ablation_50_50`: Paired 20/80 and 50/50 on the same E2 logs and tasks
+  6. `track2b_radius_1p50_ablation`: Conservative diagonal-inclusive step radius `r_max = 1.50 * h_grid` on E1 `2000` Active & E2 `5000`
 
 Saves strict JSON (`allow_nan=False`) `summary.json` and `REPORT_OPTION_B_DEV.md` in
-`retained_evidence/green_kriging_option_b_dev_20261201/`.
+`retained_evidence/green_kriging_option_b_dev_round2/`.
 """
 from __future__ import annotations
 
+import argparse
 import os
-for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
-    os.environ[_k] = "1"
+
+from green_response.core import enforce_single_thread_env
+
+enforce_single_thread_env(force=True)
 
 from concurrent.futures import ProcessPoolExecutor, as_completed
+import gzip
 import hashlib
 import json
 import math
@@ -32,16 +37,21 @@ from learned_portal_phase3 import compute_phase3_manifest
 from learned_portal_phase3.baselines_and_contracts import PlugInCEFullGraphPlanner
 from learned_portal_phase3.kriging_green_certificates import (
     KrigingGreenSPQLPlanner,
+    certify_true_optimal_value_interval,
+    certify_true_policy_value_interval,
+    deserialize_policy_csr,
+    serialize_policy_csr,
+    verify_finite_feature_cost_contract,
     collect_chronological_split_active,
     collect_chronological_split_passive,
     select_public_entry_states,
 )
+from learned_portal_phase3.kriging_green_certificates.basis_and_priors import _collect_passive_splits
+from learned_portal_phase3.kriging_green_certificates.multistep_certificates_and_spql import _dataset_sha256
 from learned_portal_phase3.row_confidence_study.run_fixed_data_row_confidence_study import (
     EXPECTED_P3_TOPLEVEL_SHA256,
+    same_event_value_lower_bound,
     verify_all_baselines_untouched,
-)
-from learned_portal_phase3.row_confidence_study.run_holdout_replanning import (
-    SEEDS as FROZEN_E2_HOLDOUT_SEEDS,
 )
 from learned_portal_phase3.spql_core import (
     SPQLPlanner,
@@ -52,16 +62,21 @@ from learned_portal_phase3.spql_core import (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
-OUT_DIR = ROOT / "retained_evidence" / "green_kriging_option_b_dev_20261201"
+OUT_DIR = ROOT / "retained_evidence" / "green_kriging_option_b_dev_round2"
 
 REGIMES = (
     "regime_0_tabular",
-    "regime_0_tabular_multistep",
+    "regime_0_tabular_multistep_known",
+    "regime_0_tabular_multistep_radius",
     "regime_b1_graph_green",
     "regime_b2_track2a",
     "regime_b2_track2b",
 )
 WARMUP_PREFIX_FRAC = 0.20
+PREFIX_50_KEY = "regime_b2_track2b_prefix_50_50"
+KNOWN_TABULAR = "regime_0_tabular_multistep_known"
+RADIUS_TABULAR = "regime_0_tabular_multistep_radius"
+TIMING_FIELDS = ("query_ms", "lower_bound_ms", "policy_solve_ms", "single_query_ms", "amortized_query_ms")
 SPLIT_FIELDS = (
     "interaction_budget_steps",
     "disjoint_prefix_visits",
@@ -124,7 +139,7 @@ def build_adversarial_cliff_2d_env(seed: int = 9100, grid_n: int = 24) -> Unknow
 def _finite_float_or_str(val: float):
     if math.isfinite(val):
         return float(val)
-    return "+inf" if val > 0 else "-inf"
+    return "nan" if math.isnan(val) else "+inf" if val > 0 else "-inf"
 
 
 def _finite_float_or_none(val: Optional[float]) -> Optional[float]:
@@ -134,12 +149,20 @@ def _finite_float_or_none(val: Optional[float]) -> Optional[float]:
 
 
 def _evaluate_single_seed_job(job: dict) -> dict:
-    """Worker entrypoint evaluating all 5 regimes (Full-Res & Coarse-SPQL) on one `(panel, seed)`."""
+    """Evaluate Coarse and Full on one dev map with shared logs and tasks."""
+    enforce_single_thread_env(force=True)
     panel = job["panel"]
     sd = int(job["seed"])
     delta = float(job.get("delta", 0.05))
     eps_tol = float(job.get("eps_tol", 0.15))
-    r_max_mult = job.get("r_max_mult", None)
+    r_max_mult = job.get("r_max_mult")
+    split_50 = None
+    dev_seeds = {
+        "e1_2d_passive": range(2000, 2004), "e1_2d_active": range(2000, 2004),
+        "e2_3d_passive": range(5000, 5004), "adversarial_cliff_2d": (9100,),
+    }
+    if sd not in dev_seeds.get(panel, ()):
+        raise ValueError(f"Invalid Option B dev map {panel}, seed {sd}.")
 
     if panel in ("e1_2d_passive", "e1_2d_active"):
         grid_n = 40
@@ -158,17 +181,17 @@ def _evaluate_single_seed_job(job: dict) -> dict:
                 entry_states=es, ambient_reset_prob=0.10, warmup_frac=WARMUP_PREFIX_FRAC,
             )
     elif panel == "e2_3d_passive":
-        # Finding 14: Reuse exact frozen holdout roster formula & stream-disjointness check from run_holdout_replanning.py!
-        holdout_seeds_set = set(int(s) for s in FROZEN_E2_HOLDOUT_SEEDS)
-        holdout_streams = {int(s) + off for s in FROZEN_E2_HOLDOUT_SEEDS for off in (0, 300, 600)}
-        cand_streams = {sd, sd + 300, sd + 600}
-        if (sd in holdout_seeds_set) or bool(cand_streams & holdout_streams) or not (5000 <= sd <= 5099):
-            raise RuntimeError(f"Forbidden E2 holdout seed or stream overlap on seed {sd}!")
         grid_n = 38
         env = build_curved_3d_cave_env(seed=sd, gn=grid_n)
-        split = collect_chronological_split_passive(
-            env, total_steps=460000, prefix_frac=WARMUP_PREFIX_FRAC, episode_len=100, seed=sd + 300
-        )
+        if job.get("paired_prefix_ablation"):
+            split, split_50 = _collect_passive_splits(
+                env, total_steps=460000, prefix_fracs=(WARMUP_PREFIX_FRAC, 0.50),
+                episode_len=100, seed=sd + 300,
+            )
+        else:
+            split = collect_chronological_split_passive(
+                env, total_steps=460000, prefix_frac=WARMUP_PREFIX_FRAC, episode_len=100, seed=sd + 300,
+            )
         tasks = sample_unseen_goal_tasks(env, n_tasks=24, seed=sd + 600, goal_radius_nodes=12, avoid_states=None)
     elif panel == "adversarial_cliff_2d":
         grid_n = 24
@@ -180,139 +203,182 @@ def _evaluate_single_seed_job(job: dict) -> dict:
     else:
         raise ValueError(f"Unknown panel: {panel}")
 
-    ds_warm = split.warmup_dataset
-    ds_inf = split.inference_dataset
     ds_full = split.full_dataset
-    assert int(np.sum(ds_warm.visit_counts)) + int(np.sum(ds_inf.visit_counts)) == int(np.sum(ds_full.visit_counts))
-
     sup_true = (env.P_true > 0).astype(float).tocsr()
     sup_true.sort_indices()
-
-    v_stars = [float(env.true_desirability_and_value(gm, 0.0)[1][s0]) for s0, gm in tasks]
-
-    # Reference frozen baselines (PlugIn_CE and Frozen Tabular SPQL on full 100% budget)
-    pl_ce = PlugInCEFullGraphPlanner(ds_full)
-    pl_sp_froz = SPQLPlanner(ds_full, delta=delta, eps_tol=eps_tol, max_rooms=10, max_degree_bound=8)
-    j_ce_list, j_sp_froz_list = [], []
-    for s0, gm in tasks:
-        r_ce = pl_ce.solve_unseen_goal(s0, gm)
-        r_sp = pl_sp_froz.solve_unseen_goal(s0, gm, materialize_policy=True)
-        j_ce_list.append(float(env.evaluate_deployed_policy_true_cost(r_ce["Pi_ext_csr"], gm, 0.0, s0)))
-        j_sp_froz_list.append(float(env.evaluate_deployed_policy_true_cost(r_sp["Pi_ext_csr"], gm, 0.0, s0)))
-
-    regimes_to_run = ("regime_0_tabular_multistep", "regime_b2_track2b") if r_max_mult is not None else REGIMES
+    regimes = (RADIUS_TABULAR, "regime_b2_track2b") if r_max_mult is not None else REGIMES
+    regime_splits = [(reg, reg, split) for reg in regimes]
+    if split_50 is not None:
+        regime_splits.append((PREFIX_50_KEY, "regime_b2_track2b", split_50))
     regime_out: Dict[str, dict] = {}
+    v_intervals = {}
+    policies = {}
+    task_specs = [
+        {"s0": int(s0), "phi_goal": 0.0, "n_states": len(gm),
+         "goal_mask_bits_hex": np.packbits(gm, bitorder="little").tobytes().hex(),
+         "goal_mask_sha256": hashlib.sha256(np.asarray(gm, dtype=bool).tobytes()).hexdigest()}
+        for s0, gm in tasks
+    ]
 
     # The public lattice has axis-neighbor steps. The cliff grid spans 1.7,
     # so the same public 2.0 span also bounds its axis-neighbor steps.
     h_grid = 2.0 / (grid_n - 1)
     r_max_arg = (1.05 if r_max_mult is None else float(r_max_mult)) * h_grid
 
-    for reg in regimes_to_run:
+    for reg_key, reg, reg_split in regime_splits:
+        ds_warm, ds_inf = reg_split.warmup_dataset, reg_split.inference_dataset
         use_split = reg in ("regime_b1_graph_green", "regime_b2_track2b")
         ds_in = ds_inf if use_split else ds_full
-
-        if reg == "regime_0_tabular_multistep":
-            c_in = env.coords if r_max_mult is not None else None
-            s_in = None if r_max_mult is not None else sup_true
-        else:
-            c_in = env.coords if "b2" in reg else None
-            s_in = sup_true if reg in ("regime_b1_graph_green", "regime_b2_track2a") else None
-
+        c_in = env.coords if reg.startswith("regime_b2") or reg == RADIUS_TABULAR else None
+        s_in = sup_true if reg in (KNOWN_TABULAR, "regime_b1_graph_green", "regime_b2_track2a") else None
+        public_r = r_max_arg if reg in (RADIUS_TABULAR, "regime_b2_track2b") else None
         pl = KrigingGreenSPQLPlanner(
-            ds_in, regime=reg, coords=c_in, known_support_csr=s_in, r_max=r_max_arg,
-            split_dataset=split if use_split else None, delta=delta, eps_tol=eps_tol,
+            ds_in, regime=reg, coords=c_in, known_support_csr=s_in, r_max=public_r,
+            split_dataset=reg_split if use_split else None, delta=delta, eps_tol=eps_tol,
         )
 
-        full_records = []
-        coarse_records = []
-        for task_idx, ((s0, gm), vs) in enumerate(zip(tasks, v_stars)):
-            t_lo = time.perf_counter()
+        full_records, coarse_records = [], []
+        for task_idx, (s0, gm) in enumerate(tasks):
             lo_pair = pl.certify_lower_bounds_pair(s0, gm, include_row_kl_bound=True)
-            lo_ms = 1000.0 * (time.perf_counter() - t_lo)
+            rf = pl.solve_full_resolution_policy(s0, gm, precomputed_lower=lo_pair, include_row_kl_lower=True)
+            rc = pl.solve_coarse_spql_policy(s0, gm, precomputed_lower=lo_pair, include_row_kl_lower=True)
+            for result in (rf, rc):
+                for matrix_key, hash_key in (
+                    ("Pi_ext_csr", "policy_sha256"), ("Pi_row_csr", "row_policy_sha256"),
+                    ("Pi_row_cand_csr", "row_cand_policy_sha256"), ("Pi_map_csr", "map_policy_sha256"),
+                ):
+                    if result[matrix_key] is None:
+                        continue
+                    digest = result[hash_key]
+                    if digest not in policies:
+                        policy = serialize_policy_csr(result[matrix_key])
+                        if digest != policy["sha256"]:
+                            raise AssertionError("Policy changed before sealing.")
+                        policies[digest] = policy
 
-            rf = pl.solve_full_resolution_policy(s0, gm, precomputed_lower=lo_pair)
-            rc = pl.solve_coarse_spql_policy(s0, gm, precomputed_lower=lo_pair)
+            # The verifier consumes only the sealed policy and query after both
+            # planners have selected and certified their candidates.
+            lowers = (lo_pair["L"], lo_pair["L_direct"], lo_pair["L_row"])
+            v_interval = v_intervals.get(task_idx)
+            if v_interval is None or any(v_interval[0] < lower <= v_interval[1] for lower in lowers):
+                v_interval = certify_true_optimal_value_interval(env, gm, 0.0, s0, endpoints=lowers)
+                v_intervals[task_idx] = v_interval
+            vs = 0.5 * v_interval[0] + 0.5 * v_interval[1]
+            verified = {}
 
+            def verify_policy(digest, *endpoints):
+                if not digest:
+                    return (0.0, 0.0) if gm[s0] else (np.inf, np.inf)
+                interval = verified.get(digest)
+                if interval is None or any(interval[0] <= endpoint < interval[1] for endpoint in endpoints):
+                    policy = deserialize_policy_csr(policies[digest])
+                    interval = certify_true_policy_value_interval(env, policy, gm, 0.0, s0, endpoints=endpoints)
+                    verified[digest] = interval
+                return interval
+
+            one_step = regime_out.get("regime_0_tabular") or regime_out.get(RADIUS_TABULAR)
+            lo_1 = (one_step["full_res_tasks"][task_idx]["L_1step_tabular"] if one_step is not None else
+                    same_event_value_lower_bound(pl.tabular_table, gm, s0, pl.lam))
+            matched = RADIUS_TABULAR if reg == "regime_b2_track2b" else KNOWN_TABULAR
+            matched_result = regime_out.get(matched)
+            matched_lower = (matched_result["full_res_tasks"][task_idx]["L"] if matched_result is not None
+                             else lo_pair["L"] if reg in (KNOWN_TABULAR, RADIUS_TABULAR) else None)
             for mode_name, mode_list, res in (("full_res", full_records, rf), ("coarse_spql", coarse_records, rc)):
-                j_dep = float(env.evaluate_deployed_policy_true_cost(res["Pi_ext_csr"], gm, 0.0, s0)) if res["Pi_ext_csr"] is not None else float("inf")
-                j_row = float(env.evaluate_deployed_policy_true_cost(res["Pi_row_csr"], gm, 0.0, s0)) if res["Pi_row_csr"] is not None else j_dep
-                j_row_cand = float(env.evaluate_deployed_policy_true_cost(res["Pi_row_cand_csr"], gm, 0.0, s0)) if res.get("Pi_row_cand_csr") is not None else float("inf")
-                j_map = float(env.evaluate_deployed_policy_true_cost(res["Pi_map_csr"], gm, 0.0, s0)) if res["Pi_map_csr"] is not None else float("inf")
+                j_dep_iv = verify_policy(
+                    res["policy_sha256"], res["U"], res["U_struct_row"], res["U_global"], res["U_tabular_row"]
+                )
+                j_row_iv = verify_policy(res["row_policy_sha256"], res["U_row"])
+                j_rc_iv = verify_policy(res["row_cand_policy_sha256"], res["U_row_cand"],
+                                        *[res["info_row"].get(k, np.inf) for k in ("U_row", "U_global", "U_tabular_row")])
+                j_map_iv = verify_policy(res["map_policy_sha256"], res["U_map_cand"],
+                                         *[res["info_map"].get(k, np.inf) for k in ("U_row", "U_global", "U_tabular_row")])
 
-                # Finding 13: Strict finiteness + ALL 4 zero-slack inequalities `L <= V* <= J <= U`!
-                finite_ok = (
-                    math.isfinite(vs)
-                    and math.isfinite(float(res["L"]))
-                    and math.isfinite(float(res["L_direct"]))
-                    and math.isfinite(float(res["L_row"]))
-                    and math.isfinite(j_dep)
-                    and math.isfinite(float(res["U"]))
-                    and math.isfinite(j_row)
-                    and math.isfinite(float(res["U_row"]))
-                )
-                viol_L = bool(float(res["L"]) > vs)
-                viol_L_dir = bool(float(res["L_direct"]) > vs)
-                viol_L_row = bool(float(res["L_row"]) > vs)
-                viol_V_J = bool(vs > j_dep)
-                viol_U = bool(j_dep > float(res["U"]))
-                viol_U_glob = bool(math.isfinite(float(res["U_global"])) and j_dep > float(res["U_global"]) and res["selected_candidate"] == "map" and float(res["U"]) == float(res["U_global"]))
-                viol_U_row = bool(vs > j_row or j_row > float(res["U_row"]))
-                viol_row_cand = bool(
-                    res.get("row_cand_available", False)
-                    and (not math.isfinite(j_row_cand) or not math.isfinite(float(res["U_row_cand"])) or vs > j_row_cand or j_row_cand > float(res["U_row_cand"]))
-                )
-                viol_U_map = bool(
-                    res.get("map_available", False)
-                    and (
-                        not math.isfinite(j_map)
-                        or not math.isfinite(float(res["U_map_cand"]))
-                        or vs > j_map
-                        or j_map > float(res["U_map_cand"])
-                        or (math.isfinite(float(res["U_map_global"])) and j_map > float(res["U_map_global"]))
-                    )
-                )
-                if (not finite_ok) or viol_L or viol_L_dir or viol_L_row or viol_V_J or viol_U or viol_U_glob or viol_U_row or viol_row_cand or viol_U_map:
-                    raise AssertionError(
-                        f"Certificate/finiteness violation on {panel} seed={sd} task={task_idx} {reg} ({mode_name}): "
-                        f"finite_ok={finite_ok}, L={res['L']}, L_dir={res['L_direct']}, L_row={res['L_row']}, V*={vs}, "
-                        f"J={j_dep}, U={res['U']}, U_glob={res['U_global']}, J_row={j_row}, U_row={res['U_row']}, "
-                        f"J_row_cand={j_row_cand}, U_row_cand={res.get('U_row_cand')}, "
-                        f"J_map={j_map}, U_map_cand={res.get('U_map_cand')}, U_map_glob={res['U_map_global']}"
-                    )
+                def midpoint(interval):
+                    return 0.5 * interval[0] + 0.5 * interval[1]
 
+                checks = [
+                    (j_dep_iv, (res["U"], res["U_struct_row"], res["U_global"], res["U_tabular_row"])),
+                    (j_row_iv, (res["U_row"],)),
+                ]
+                for available, interval, info, upper in (
+                    (res["row_cand_available"], j_rc_iv, res["info_row"], res["U_row_cand"]),
+                    (res["map_available"], j_map_iv, res["info_map"], res["U_map_cand"]),
+                ):
+                    if available:
+                        checks.append((interval, (upper, info["U_row"], info["U_global"], info["U_tabular_row"])))
+                primary_finite = np.all(np.isfinite([*lowers, *v_interval, *j_dep_iv, *j_row_iv, res["U"], res["U_row"]]))
+                # Optimality supplies V* <= J for an admissible policy. The
+                # interval test also rejects any discrepancy between the solvers.
+                violated = (not primary_finite or max(lowers) > v_interval[0] or any(
+                    not all(map(math.isfinite, interval)) or v_interval[0] > interval[1]
+                    or any(interval[1] > upper for upper in uppers if math.isfinite(upper))
+                    for interval, uppers in checks
+                ))
+                if violated:
+                    print(
+                        f"Zero-slack verification failed on {panel} seed={sd} task={task_idx} "
+                        f"{reg_key} ({mode_name}), L={lowers}, V*={v_interval}, J and U={checks}", flush=True
+                    )
+                selected_info = res["info_map"] if res["selected_candidate"] == "map" else res["info_row"]
+                breakdown = {
+                    label: {key: _finite_float_or_str(float(value)) if value is not None else None
+                            for key, value in info.items()}
+                    for label, info in (("row_cand", res["info_row"]), ("map_cand", res["info_map"]))
+                }
                 mode_list.append({
-                    "task_index": int(task_idx),
-                    "s0": int(s0),
-                    "V_star": vs,
-                    "L": float(res["L"]),
-                    "L_direct": float(res["L_direct"]),
-                    "L_row": float(res["L_row"]),
-                    "J": j_dep,
-                    "J_row": j_row,
-                    "J_row_cand": _finite_float_or_none(j_row_cand),
-                    "J_map": _finite_float_or_none(j_map),
-                    "U": float(res["U"]),
-                    "U_global": _finite_float_or_str(float(res["U_global"])),
-                    "U_row": float(res["U_row"]),
-                    "U_row_cand": _finite_float_or_none(float(res["U_row_cand"])),
-                    "U_map_cand": _finite_float_or_none(float(res["U_map_cand"])),
-                    "U_map_global": _finite_float_or_none(float(res["U_map_global"])),
-                    "selected_candidate": str(res["selected_candidate"]),
-                    "row_cand_available": bool(res.get("row_cand_available", False)),
-                    "map_available": bool(res.get("map_available", False)),
-                    "policy_sha256": str(res["policy_sha256"]),
-                    "row_policy_sha256": str(res["row_policy_sha256"]),
-                    "row_cand_policy_sha256": str(res.get("row_cand_policy_sha256", "")),
-                    "map_policy_sha256": str(res["map_policy_sha256"]),
-                    "width": float(res["width"]),
-                    "width_row": float(res["width_row"]),
-                    "query_ms": float(res["query_ms"]) + 0.5 * lo_ms,
+                    "task_index": int(task_idx), "s0": int(s0), "V_star": _finite_float_or_str(vs),
+                    "V_star_interval": [_finite_float_or_str(value) for value in v_interval],
+                    "J_interval": [_finite_float_or_str(value) for value in j_dep_iv],
+                    "J_row_interval": [_finite_float_or_str(value) for value in j_row_iv],
+                    "J_row_cand_interval": [_finite_float_or_str(value) for value in j_rc_iv] if res["row_cand_available"] else None,
+                    "J_map_interval": [_finite_float_or_str(value) for value in j_map_iv] if res["map_available"] else None,
+                    "L": _finite_float_or_str(res["L"]), "L_direct": _finite_float_or_str(res["L_direct"]), "L_row": _finite_float_or_str(res["L_row"]),
+                    "L_1step_tabular": float(lo_1), "L_tab_multistep": matched_lower,
+                    "J": _finite_float_or_str(midpoint(j_dep_iv)), "J_row": _finite_float_or_str(midpoint(j_row_iv)),
+                    "J_row_cand": _finite_float_or_none(midpoint(j_rc_iv)),
+                    "J_map": _finite_float_or_none(midpoint(j_map_iv)),
+                    "U": _finite_float_or_str(res["U"]), "U_global": _finite_float_or_str(res["U_global"]),
+                    "U_row": _finite_float_or_str(res["U_row"]), "U_tabular_row": _finite_float_or_str(res["U_tabular_row"]),
+                    "U_struct_row": _finite_float_or_str(res["U_struct_row"]),
+                    "U_global_coupled": _finite_float_or_str(res["U_global"]),
+                    "U_row_cand": _finite_float_or_none(res["U_row_cand"]),
+                    "U_map_cand": _finite_float_or_none(res["U_map_cand"]),
+                    "U_map_global": _finite_float_or_none(res["U_map_global"]),
+                    "occupancy_unobs_kl_hi": selected_info.get("unobs_kl_hi"),
+                    "candidate_breakdown": breakdown,
+                    "selected_candidate": res["selected_candidate"],
+                    "row_cand_available": res["row_cand_available"], "map_available": res["map_available"],
+                    **{key: res[key] for key in ("policy_sha256", "row_policy_sha256", "row_cand_policy_sha256",
+                                               "map_policy_sha256", "cache_key_sha256")},
+                    "width": _finite_float_or_str(res["width"]), "width_row": _finite_float_or_str(res["width_row"]),
+                    **{field: float(res[field]) for field in TIMING_FIELDS},
+                    "query_ms": float(res["amortized_query_ms"]),
+                    "offline_init_ms": float(pl.offline_init_ms),
+                    "effective_improvement_rounds": res.get("effective_improvement_rounds"),
+                    "effective_polish_rounds": res.get("effective_polish_rounds"),
                     "active_portal_dofs": int(res.get("active_portal_dofs", 0)),
                     "full_portal_dofs": int(res.get("full_portal_dofs", pl.pes_portal_chan.n_g)),
-                    "viol_any": False,
+                    "one_step_lower_fallback": lo_pair["status"] == "same_event_1step_fallback",
+                    "global_upper_fallback": not math.isfinite(res["U_global"]),
+                    "viol_any": bool(violated),
                 })
 
+        audit = None
+        if pl.spatial_cost_basis is not None and np.all(np.isfinite(pl.spatial_cost_basis.nystrom_tail_sd)):
+            audit = verify_finite_feature_cost_contract(
+                env.q_true, pl.cost_cert.q_mid, pl.spatial_cost_basis.Psi,
+                pl.spatial_cost_basis.nystrom_tail_sd, pl.cost_cert.B_q, pl.cost_cert.eps_trunc_q,
+            )
+            audit = {key: _finite_float_or_str(value) if isinstance(value, float) else value for key, value in audit.items()}
+        elif pl.spatial_cost_basis is not None:
+            audit = {"passed": False, "reason": "unverified_nystrom_basis"}
+        o1_mask = ds_warm.trans_counts.astype(bool).tocsr()
+        o1_mask.eliminate_zeros()
+        row_deg_warm = np.diff(o1_mask.indptr)
+        hits_csr = ds_inf.trans_counts.multiply(o1_mask).tocsr()
+        raw_o1_hits = int(hits_csr.sum())
+        effective_hits = int(hits_csr[row_deg_warm >= 2].sum())
+        suffix_visits = int(ds_inf.visit_counts.sum())
         vis_m = ds_full.visit_counts > 0
         if pl.kg_row_table is not None:
             fin_r = pl.kg_row_table.kl_radii_hi[np.isfinite(pl.kg_row_table.kl_radii_hi)]
@@ -321,10 +387,18 @@ def _evaluate_single_seed_job(job: dict) -> dict:
             r_kl_med = float(np.median(pl.tabular_table.kl_radii_hi[vis_m]))
         qw_med = float(np.median(pl.q_hi - pl.q_lo))
 
-        regime_out[reg] = {
+        regime_out[reg_key] = {
             "seed": sd,
+            "effective_config": pl.effective_config, "config_sha256": pl.config_sha256,
+            "dataset_sha256": pl.dataset_sha256,
+            "post_seal_finite_feature_cost_contract": audit,
+            "median_prefix_visits": float(np.median(ds_warm.visit_counts)),
+            "median_prefix_degree": float(np.median(row_deg_warm)),
+            "raw_o1_hits": raw_o1_hits,
+            "effective_conditional_hits": effective_hits,
+            "suffix_escape_rate": (suffix_visits - raw_o1_hits) / suffix_visits if suffix_visits else 0.0,
             "n_states": int(env.n_states),
-            "interaction_budget_steps": split.warmup_budget_steps + split.inference_budget_steps,
+            "interaction_budget_steps": reg_split.warmup_budget_steps + reg_split.inference_budget_steps,
             "disjoint_prefix_visits": int(np.sum(ds_warm.visit_counts)),
             "disjoint_suffix_visits": int(np.sum(ds_inf.visit_counts)),
             "regime_fit_visits": int(np.sum(ds_in.visit_counts)),
@@ -343,13 +417,26 @@ def _evaluate_single_seed_job(job: dict) -> dict:
             "coarse_spql_tasks": coarse_records,
         }
 
+    # Reference frozen baselines use the same full interaction log.
+    pl_ce = PlugInCEFullGraphPlanner(ds_full)
+    pl_sp_froz = SPQLPlanner(ds_full, delta=delta, eps_tol=eps_tol, max_rooms=10, max_degree_bound=8)
+    j_ce_list, j_sp_froz_list = [], []
+    for s0, gm in tasks:
+        r_ce = pl_ce.solve_unseen_goal(s0, gm)
+        r_sp = pl_sp_froz.solve_unseen_goal(s0, gm, materialize_policy=True)
+        j_ce_list.append(float(env.evaluate_deployed_policy_true_cost(r_ce["Pi_ext_csr"], gm, 0.0, s0)))
+        j_sp_froz_list.append(float(env.evaluate_deployed_policy_true_cost(r_sp["Pi_ext_csr"], gm, 0.0, s0)))
+
     return {
         "panel": panel,
         "seed": sd,
         "r_max_mult": r_max_mult,
         "j_plugin_ce": j_ce_list,
         "j_frozen_spql": j_sp_froz_list,
-        "v_stars": v_stars,
+        "v_stars": [0.5 * lo + 0.5 * hi for lo, hi in (v_intervals[i] for i in range(len(tasks)))],
+        "task_specs": task_specs,
+        "full_log_sha256": _dataset_sha256(ds_full),
+        "sealed_policy_csr_by_sha256": policies,
         "regimes": regime_out,
     }
 
@@ -358,10 +445,11 @@ def _parse_float_field(v) -> float:
     if v is None:
         return float("inf")
     if isinstance(v, str):
-        return float("inf") if "+" in v or "inf" in v.lower() else float(v)
+        return float(v)
     return float(v)
 
 
+@np.errstate(invalid="ignore", over="ignore")
 def _aggregate_mode_records(records: List[dict]) -> dict:
     n = len(records)
     vs = np.array([r["V_star"] for r in records], dtype=float)
@@ -371,13 +459,13 @@ def _aggregate_mode_records(records: List[dict]) -> dict:
     J_dep = np.array([r["J"] for r in records], dtype=float)
     J_row = np.array([r["J_row"] for r in records], dtype=float)
     J_map_vals = [r["J_map"] for r in records if r.get("map_available", False) and r.get("J_map") is not None]
-    vs_map_vals = [r["V_star"] for r in records if r.get("map_available", False) and r.get("J_map") is not None]
+    vs_map_vals = [float(r["V_star"]) for r in records if r.get("map_available", False) and r.get("J_map") is not None]
     U_best = np.array([r["U"] for r in records], dtype=float)
     U_glob = np.array([_parse_float_field(r["U_global"]) for r in records], dtype=float)
     U_row = np.array([r["U_row"] for r in records], dtype=float)
     W_best = np.array([r["width"] for r in records], dtype=float)
     W_row = np.array([r["width_row"] for r in records], dtype=float)
-    q_ms = np.array([r["query_ms"] for r in records], dtype=float)
+    occupancy_penalties = [r["occupancy_unobs_kl_hi"] for r in records if r["occupancy_unobs_kl_hi"] is not None]
     act_dofs = np.array([r["active_portal_dofs"] for r in records], dtype=float)
     full_dofs = np.array([r["full_portal_dofs"] for r in records], dtype=float)
     map_sel_cnt = int(sum(1 for r in records if r.get("selected_candidate") == "map"))
@@ -399,7 +487,7 @@ def _aggregate_mode_records(records: List[dict]) -> dict:
         "zero_slack_violations": int(np.sum([1 for r in records if r["viol_any"]])),
         "map_available_tasks": map_avail_cnt,
         "map_selected_tasks": map_sel_cnt,
-        "mean_V_star": float(np.mean(vs)),
+        "mean_V_star": _finite_float_or_str(float(np.mean(vs))),
         # Coupled / Best certified metrics (`L = max(L_direct, L_row)`, `U = min(U_global, U_row)`)
         "mean_L": _finite_float_or_str(float(np.mean(L_best))),
         "mean_L_direct": _finite_float_or_str(float(np.mean(L_dir))),
@@ -422,21 +510,26 @@ def _aggregate_mode_records(records: List[dict]) -> dict:
         "mean_J_map": float(np.mean(J_map_vals)) if has_map else None,
         "mean_regret_map": float(np.mean(np.array(J_map_vals) - np.array(vs_map_vals))) if has_map else None,
         # Efficiency & Portal DOFs
-        "mean_query_ms": float(np.mean(q_ms)),
+        **{f"mean_{field}": float(np.mean([r[field] for r in records])) for field in TIMING_FIELDS},
+        "mean_occupancy_unobs_kl_hi": float(np.mean(occupancy_penalties)) if occupancy_penalties else None,
+        "occupancy_unobs_kl_available_tasks": len(occupancy_penalties),
+        "one_step_lower_fallback_tasks": sum(r["one_step_lower_fallback"] for r in records),
+        "global_upper_fallback_tasks": sum(r["global_upper_fallback"] for r in records),
         "mean_active_portal_dofs": float(np.mean(act_dofs)),
         "mean_full_portal_dofs": float(np.mean(full_dofs)),
         "pass_rates": pass_rates,
     }
 
 
-def _aggregate_panel(panel_name: str, seed_results: List[dict]) -> dict:
+@np.errstate(invalid="ignore", over="ignore")
+def _aggregate_panel(panel_name: str, seed_results: List[dict], regimes=None) -> dict:
     seed_results = sorted(seed_results, key=lambda d: d["seed"])
     seeds = [d["seed"] for d in seed_results]
-    all_vs = [v for d in seed_results for v in d["v_stars"]]
+    all_vs = np.array([v for d in seed_results for v in d["v_stars"]], dtype=float)
     all_ce = [v for d in seed_results for v in d["j_plugin_ce"]]
     all_sp_froz = [v for d in seed_results for v in d["j_frozen_spql"]]
 
-    reg_keys = list(seed_results[0]["regimes"].keys())
+    reg_keys = regimes if regimes is not None else seed_results[0]["regimes"]
     regimes_summary = {}
     for rk in reg_keys:
         r_seeds = [d["regimes"][rk] for d in seed_results]
@@ -461,7 +554,12 @@ def _aggregate_panel(panel_name: str, seed_results: List[dict]) -> dict:
             "coarse_spql": _aggregate_mode_records(coarse_all),
             "per_seed_tasks": {
                 str(rs["seed"]): {
-                    **{field: rs[field] for field in SPLIT_FIELDS},
+                    **{field: rs[field] for field in (*SPLIT_FIELDS, "offline_init_ms", "effective_config",
+                       "config_sha256", "dataset_sha256", "post_seal_finite_feature_cost_contract",
+                       "median_prefix_visits", "effective_conditional_hits", "suffix_escape_rate",
+                       "cost_gof_fallback", "trans_gof_fallback")},
+                    "full_resolution_summary": _aggregate_mode_records(rs["full_res_tasks"]),
+                    "coarse_spql_summary": _aggregate_mode_records(rs["coarse_spql_tasks"]),
                     "full_resolution": rs["full_res_tasks"],
                     "coarse_spql": rs["coarse_spql_tasks"],
                 }
@@ -473,12 +571,14 @@ def _aggregate_panel(panel_name: str, seed_results: List[dict]) -> dict:
         "panel": panel_name,
         "seeds": seeds,
         "n_tasks_total": len(all_vs),
-        "mean_V_star": float(np.mean(all_vs)),
-        "reference_plugin_ce_mean_J": float(np.mean(all_ce)),
-        "reference_plugin_ce_mean_regret": float(np.mean(np.array(all_ce) - np.array(all_vs))),
-        "reference_frozen_spql_mean_J": float(np.mean(all_sp_froz)),
-        "reference_frozen_spql_mean_regret": float(np.mean(np.array(all_sp_froz) - np.array(all_vs))),
+        "mean_V_star": _finite_float_or_str(float(np.mean(all_vs))),
+        "reference_plugin_ce_mean_J": _finite_float_or_str(float(np.mean(all_ce))),
+        "reference_plugin_ce_mean_regret": _finite_float_or_str(float(np.mean(np.array(all_ce) - np.array(all_vs, dtype=float)))),
+        "reference_frozen_spql_mean_J": _finite_float_or_str(float(np.mean(all_sp_froz))),
+        "reference_frozen_spql_mean_regret": _finite_float_or_str(float(np.mean(np.array(all_sp_froz) - np.array(all_vs, dtype=float)))),
         "regimes": regimes_summary,
+        "task_specs_by_seed": {str(r["seed"]): r["task_specs"] for r in seed_results},
+        "full_log_sha256_by_seed": {str(r["seed"]): r["full_log_sha256"] for r in seed_results},
     }
 
 
@@ -522,7 +622,7 @@ def _write_markdown_report(summary: dict, out_path: Path) -> None:
         "",
         "---",
         "",
-        "## 1. Side-by-Side Comparison Across All 5 Regimes (`1`-Step & Matched Multi-Step Tabular vs B1, Track 2A, Track 2B)",
+        "## 1. Side-by-Side Comparison Across All 6 Regimes (`1`-Step & Matched Multi-Step Tabular vs B1, Track 2A, Track 2B)",
         "",
     ]
 
@@ -538,9 +638,9 @@ def _write_markdown_report(summary: dict, out_path: Path) -> None:
         lines.extend([
             f"### {panel_titles[pk]}",
             "",
-            f"- Ground-truth optimal mean $V^* = \\mathbf{{{p['mean_V_star']:.3f}}}$ | Reference uncertified `PlugIn_CE` $J = {p['reference_plugin_ce_mean_J']:.3f}$ (regret `{p['reference_plugin_ce_mean_regret']:.3f}`) | Frozen tabular `SPQL` $J = {p['reference_frozen_spql_mean_J']:.3f}$ (regret `{p['reference_frozen_spql_mean_regret']:.3f}`)",
+            f"- Ground-truth optimal mean $V^* = \\mathbf{{{_fmt(p['mean_V_star'])}}}$ | Reference uncertified `PlugIn_CE` $J = {_fmt(p['reference_plugin_ce_mean_J'])}$ (regret `{_fmt(p['reference_plugin_ce_mean_regret'])}`) | Frozen tabular `SPQL` $J = {_fmt(p['reference_frozen_spql_mean_J'])}$ (regret `{_fmt(p['reference_frozen_spql_mean_regret'])}`)",
             "",
-            "| Regime | Mode | GoF (`q`/`P`) | Med `q_w` / `r_kl` | Row $L_{\\mathrm{row}}$ | Row $U_{\\mathrm{row}}$ | **Best $L$** *(Direct)* | **Deployed $J$** *(Regret)* | **Mean $U_{\\mathrm{glob}}$** | **Best $U$** | **Best Width $U - L$** *(Med)* | `<=10` / `<=15` / `<=20` | Query ms |",
+            "| Regime | Mode | GoF (`q`/`P`) | Med `q_w` / `r_kl` | Row $L_{\\mathrm{row}}$ | Row $U_{\\mathrm{row}}$ | **Best $L$** *(Direct)* | **Deployed $J$** *(Regret)* | **Mean $U_{\\mathrm{glob}}$** | **Best $U$** | **Best Width $U - L$** *(Med)* | `<=10` / `<=15` / `<=20` | Single query ms |",
             "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
         ])
         for rk in REGIMES:
@@ -558,7 +658,7 @@ def _write_markdown_report(summary: dict, out_path: Path) -> None:
                     f"{_fmt(m['mean_L_row'])} | {_fmt(m['mean_U_row'])} | "
                     f"**{_fmt(m['mean_L'])}** (`{_fmt(m['mean_L_direct'])}`) | **{_fmt(m['mean_J'])}** (`{_fmt(m['mean_regret'])}`) | "
                     f"`{_fmt(m['mean_U_global'])}` | **{_fmt(m['mean_U'])}** | **{_fmt(m['mean_width'])}** (`{_fmt(m['median_width'])}`) | "
-                    f"`{p10}/{nt}` / `{p15}/{nt}` / `{p20}/{nt}` | `{m['mean_query_ms']:.1f}` |"
+                    f"`{p10}/{nt}` / `{p15}/{nt}` / `{p20}/{nt}` | `{m['mean_single_query_ms']:.1f}` |"
                 )
         lines.append("")
 
@@ -599,22 +699,50 @@ def _write_markdown_report(summary: dict, out_path: Path) -> None:
             counts = " | ".join(f"{record[f'mean_{field}']:,.2f}" for field in SPLIT_FIELDS)
             lines.append(f"| `{panel_key}` | `{regime}` | {counts} |")
 
+    paired = summary.get("e2_prefix_split_ablation_50_50")
+    if paired is not None:
+        lines.extend([
+            "",
+            "## 4. E2 Paired 20/80 and 50/50 Prefix Splits",
+            "",
+            "The four E2 maps use the same 460,000-interaction passive log and 24 queries per map in both splits. "
+            "Occupancy penalties are reported over policies with a coupled bound. Fallbacks count cost and transition "
+            "GoF, one-step lower bounds, and unavailable global upper bounds in that order.",
+            "",
+            "| Map | Regime | Mode | Median prefix visits | Conditional hits | Suffix escape rate | Mean occupancy escape KL | Mean L | Mean J | Mean U | Mean W | Fallbacks | 0-slack violations |",
+            "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for regime, aggregate in paired["regimes"].items():
+            for seed, map_info in aggregate["per_seed_tasks"].items():
+                for mode in ("coarse_spql", "full_resolution"):
+                    m = map_info[f"{mode}_summary"]
+                    fallbacks = "/".join(map(str, (int(map_info["cost_gof_fallback"]), int(map_info["trans_gof_fallback"]),
+                                                   m["one_step_lower_fallback_tasks"], m["global_upper_fallback_tasks"])))
+                    lines.append(
+                        f"| {seed} | `{regime}` | {mode} | {map_info['median_prefix_visits']:.1f} | "
+                        f"{map_info['effective_conditional_hits']:,} | {map_info['suffix_escape_rate']:.2%} | "
+                        f"{_fmt4(m['mean_occupancy_unobs_kl_hi'])} | {_fmt(m['mean_L'])} | {_fmt(m['mean_J'])} | "
+                        f"{_fmt(m['mean_U'])} | {_fmt(m['mean_width'])} | {fallbacks} | {m['zero_slack_violations']} |"
+                    )
+
     lines.extend([
         "",
-        "---",
+        "## 5. Attribution and Timing",
         "",
-        "## 4. Mechanisms and Attribution",
+        "The known-support comparator matches B1 and Track 2A. The radius-only comparator matches Track 2B. "
+        "Each matched comparator receives the full `delta=0.05` tabular budget. B2 allocates the same total "
+        "budget across structural and tabular certificates, in favor of the tabular baseline.",
         "",
-        "1. **Separating Multi-Step Continuation (`regime_0_tabular_multistep`) from Kriging–Green Tightening (`B1, B2-2A, B2-2B`)**:",
-        "   - The two tabular regimes show the effect of multi-step continuation. The matched multi-step comparison "
-        "with B2 shows the combined effect of cross-state Kriging–Green and the coupled upper bound. "
-        "`regime_0_tabular_multistep` receives the full `delta=0.05` tabular budget. B2 splits the same "
-        "`delta=0.05` across structural and tabular intersection certificates, making the comparison conservative "
-        "in favor of the tabular baseline.",
-        "2. **Prefix-Frozen Conditional-IIA (`Track 2B`) Eliminates Wall-Blocked Radius Bias (`1.50 * h_grid`)**:",
-        "   - Freezing observed outgoing sets $O_1(i) \\subseteq S^*(i)$ on the chronological `20%` warmup prefix guarantees **zero blocked wall edges** enter the Phase-2 conditional softmax denominator, while Softmax IIA cancels all unknown walls and unobserved edges outside $O_1(i)$ identically and `mpmath.iv`-verified Clopper–Pearson bounds Phase-2 escape mass $P^*(S^*(i) \\setminus O_1(i) \\mid i)$.",
-        "3. **Adversarial Cliff Misspecification Safety (`Panel D`)**:",
-        "   - On `AdversarialCliffShear2D` (`0.045 <-> 0.585` step cliffs + discontinuous shear vortex), both cost and transition Goodness-of-Fit (GoF) safety gates fire (`0/1` GoF passed), falling back cleanly to pure tabular `Row-KL cap CP + KT-Cost` (`rho_fb` computed purely from tabular quantities) with **0 violations at 0.0 slack**.",
+        "The JSON records tabular Row-KL plus CP with KT costs, structural row, and occupancy-coupled bounds "
+        "on each deployed policy. Candidate breakdowns and sealed CSR digests identify the source of MAP and row flips. "
+        "The report uses true-value intervals to check the certificates at zero slack. GoF can reveal "
+        "misspecification supported by the logged observations. The finite-feature witness is checked after sealing.",
+        "",
+        "`offline_init_ms` measures planner initialization. `lower_bound_ms` measures the shared lower bound. "
+        "`policy_solve_ms` covers synthesis and upper certification. `single_query_ms` adds the entire lower-bound time. "
+        "`amortized_query_ms` adds half of it when Full and Coarse share the lower bound. "
+        "The benchmark's legacy `query_ms` aliases `amortized_query_ms`. "
+        "The planner API's `query_ms` measures work performed by the call.",
         "",
     ])
 
@@ -635,7 +763,7 @@ def run_benchmark(max_workers: int = 0) -> dict:
         jobs.append({"panel": "e1_2d_passive", "seed": sd})
         jobs.append({"panel": "e1_2d_active", "seed": sd})
     for sd in (5000, 5001, 5002, 5003):
-        jobs.append({"panel": "e2_3d_passive", "seed": sd})
+        jobs.append({"panel": "e2_3d_passive", "seed": sd, "paired_prefix_ablation": True})
     jobs.append({"panel": "adversarial_cliff_2d", "seed": 9100})
     jobs.append({"panel": "e1_2d_active", "seed": 2000, "r_max_mult": 1.50})
     jobs.append({"panel": "e2_3d_passive", "seed": 5000, "r_max_mult": 1.50})
@@ -657,13 +785,18 @@ def run_benchmark(max_workers: int = 0) -> dict:
 
     panels_out = {}
     for pk in ("e1_2d_passive", "e1_2d_active", "e2_3d_passive", "adversarial_cliff_2d"):
-        panels_out[pk] = _aggregate_panel(pk, [r for r in main_res if r["panel"] == pk])
+        panels_out[pk] = _aggregate_panel(pk, [r for r in main_res if r["panel"] == pk], REGIMES)
 
     ablation_out = {}
     for r in abl_res:
         ab_k = f"{r['panel']}_seed{r['seed']}"
         ablation_out[ab_k] = _aggregate_panel(ab_k, [r])
 
+    prefix_ablation = _aggregate_panel(
+        "e2_prefix_split_ablation_50_50", [r for r in main_res if r["panel"] == "e2_3d_passive"],
+        (KNOWN_TABULAR, RADIUS_TABULAR, "regime_b2_track2b", PREFIX_50_KEY),
+    )
+    prefix_ablation["prefix_fracs"] = {"regime_b2_track2b": 0.20, PREFIX_50_KEY: 0.50}
     tot_evals = 0
     tot_viols = 0
     for pk_d in list(panels_out.values()) + list(ablation_out.values()):
@@ -672,12 +805,26 @@ def run_benchmark(max_workers: int = 0) -> dict:
                 tot_evals += rk_d[mk]["n_tasks"]
                 tot_viols += rk_d[mk]["zero_slack_violations"]
 
+    paired_50 = prefix_ablation["regimes"][PREFIX_50_KEY]
+    for mode in ("full_resolution", "coarse_spql"):
+        tot_evals += paired_50[mode]["n_tasks"]
+        tot_viols += paired_50[mode]["zero_slack_violations"]
+
     # Post-run immutability verification
     post_manifest = verify_all_baselines_untouched()
     assert post_manifest["phase3_package_py_sha256"] == EXPECTED_P3_TOPLEVEL_SHA256
 
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    sealed_policies = {
+        digest: sealed for result in results for digest, sealed in result["sealed_policy_csr_by_sha256"].items()
+    }
+    sealed_path = OUT_DIR / "sealed_policies.json.gz"
+    with gzip.open(sealed_path, "wt", encoding="utf-8", compresslevel=6) as gz_stream:
+        json.dump(sealed_policies, gz_stream, allow_nan=False)
+    sealed_archive_sha256 = hashlib.sha256(sealed_path.read_bytes()).hexdigest()
+
     summary = {
-        "benchmark_id": "green_kriging_option_b_dev_20261201",
+        "benchmark_id": "green_kriging_option_b_dev_round2",
         "delta_total": 0.05,
         "warmup_prefix_frac": WARMUP_PREFIX_FRAC,
         "eps_tol_reference": 0.15,
@@ -689,20 +836,32 @@ def run_benchmark(max_workers: int = 0) -> dict:
         "option_b_source_sha256": _compute_option_b_source_manifest(),
         "panels": panels_out,
         "track2b_radius_1p50_ablation": ablation_out,
+        "e2_prefix_split_ablation_50_50": prefix_ablation,
+        "sealed_policies_archive": sealed_path.name,
+        "sealed_policies_archive_sha256": sealed_archive_sha256,
+        "sealed_policy_count": len(sealed_policies),
+        "sealed_policy_seal_sha256_by_policy_sha256": {
+            digest: sealed["seal_sha256"] for digest, sealed in sealed_policies.items()
+        },
     }
 
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
     json_path = OUT_DIR / "summary.json"
     md_path = OUT_DIR / "REPORT_OPTION_B_DEV.md"
-    json_path.write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
+    with json_path.open("w", encoding="utf-8") as stream:
+        json.dump(summary, stream, indent=2, allow_nan=False)
     _write_markdown_report(summary, md_path)
     print(
         f"[OptionB-Dev] DONE in {summary['wall_clock_sec']:.1f}s | evals={tot_evals} | "
         f"0-slack violations={tot_viols} | saved {json_path}",
         flush=True,
     )
+    if tot_viols:
+        raise AssertionError(f"{tot_viols} zero-slack verification failures recorded in {json_path}")
     return summary
 
 
 if __name__ == "__main__":
-    run_benchmark()
+    parser = argparse.ArgumentParser(description="Run the Option B development benchmark on its fixed dev roster.")
+    parser.add_argument("--max-workers", type=int, default=0, help="number of per-map workers (default is up to eight)")
+    args = parser.parse_args()
+    run_benchmark(max_workers=args.max_workers)

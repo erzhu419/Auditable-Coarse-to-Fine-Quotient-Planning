@@ -14,6 +14,13 @@ Mathematical Soundness Summary
      local support (`invalid_support_detected == True`), plus pure tabular `rho_fb` on all GoF fallbacks.
 
 2. **Global Coupled Occupancy-Measure Upper Bound `U_global(Pi)` (`Closes Finding 10a-d`)**:
+   - The cost component assumes the Finite-Feature Existence Condition: a single
+     `w in R^p` with `||w||_2 <= B_q` and
+     `|q*(i) - q_mid - Psi[i] @ w| <= B_q * tau_i + eps_trunc_q` for all states.
+     The full RKHS norm bound suffices via Nyström Cauchy–Schwarz. Ideal real E2
+     satisfies a 0.491122 RKHS norm bound, while binary64 rounding can amplify
+     exact-Gram norms. The audited E2 witnesses on the stored basis have norm
+     below 0.438 and use less than 8.6% of the Nyström tail.
    - Propagates `b_T` assembly roundoff in `_coupled_cost_functional_hi`, source-row degree normalization
      error in `(Pi_rr^T nu_hat)`, row-feature expectation roundoff in `bar_phi_ref / bar_phi_pi`, and
      forward-residual-certified SVD whitening `||L_P Y - B|| / sigma_min_LP_lo` (zero `diag(L_P)` heuristic!).
@@ -33,11 +40,14 @@ for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB
     os.environ[_k] = "1"
 
 from dataclasses import replace
+import base64
 import hashlib
+import json
 import math
 import time
 from typing import Dict, Optional, Tuple
 import warnings
+import zlib
 
 import numpy as np
 import scipy.linalg as la
@@ -56,6 +66,7 @@ from learned_portal_phase3.row_confidence_study.row_robust_planner import _greed
 from learned_portal_phase3.spql_core import (
     ETA_SUB_F64,
     EmpiricalTrajectoryDataset,
+    UnknownDiscreteKLEnv,
     U_MACH_F64,
     _SingleMMatrixPortalChannel,
     _dn1,
@@ -70,13 +81,23 @@ from learned_portal_phase3.spql_core import (
 )
 from .basis_and_priors import (
     ChronologicalSplitDataset,
+    _exp_neg_bounds,
     _require_independent_datasets,
     _scaled_l2_bounds,
     build_graph_green_basis,
     build_local_radius_support_csr,
     build_spatial_kriging_basis,
 )
-from .kriging_cost_certificate import KrigingCostCertificate, compute_kriging_cost_bounds
+from .kriging_cost_certificate import (
+    KrigingCostCertificate,
+    _gram_action_error_hi,
+    _leverage_hi,
+    _nonnegative_dot_hi,
+    _scaled_frob_hi,
+    _scaled_row_l2_hi,
+    _weighted_l2_hi,
+    compute_kriging_cost_bounds,
+)
 from .kriging_transition_certificate import (
     KrigingTransitionCertificate,
     _align_counts_to_support,
@@ -95,6 +116,66 @@ def _canonical_policy_sha256(Pi_csr: sp.csr_matrix) -> str:
     for arr, dtype in ((canon.indptr, "<i8"), (canon.indices, "<i8"), (canon.data, "<f8")):
         h.update(np.ascontiguousarray(arr, dtype=dtype).tobytes())
     return h.hexdigest()
+
+
+def serialize_policy_csr(Pi_ext_csr: sp.csr_matrix) -> dict:
+    """Encode the sorted CSR buffers losslessly for a post-seal verifier."""
+    policy = Pi_ext_csr.tocsr(copy=True)
+    policy.sort_indices()
+    buffers = {
+        name: base64.b64encode(zlib.compress(np.asarray(getattr(policy, name), dtype=dtype).tobytes(), 1)).decode("ascii")
+        for name, dtype in (("indptr", "<i8"), ("indices", "<i8"), ("data", "<f8"))
+    }
+    digest = _canonical_policy_sha256(policy)
+    shape = list(policy.shape)
+    return {"format": "csr-le64-zlib-v1", "shape": shape, "sha256": digest,
+            "seal_sha256": _json_sha256([shape, digest]), **buffers}
+
+
+def deserialize_policy_csr(sealed: dict) -> sp.csr_matrix:
+    """Recover the exact stored policy and check its CSR digest."""
+    try:
+        if sealed["format"] != "csr-le64-zlib-v1":
+            raise ValueError("Unsupported sealed CSR format.")
+        shape = tuple(sealed["shape"])
+        if len(shape) != 2 or any(type(n) is not int or n < 0 for n in shape):
+            raise ValueError("Invalid sealed CSR shape.")
+        ptr, idx, data = (
+            np.frombuffer(zlib.decompress(base64.b64decode(sealed[name], validate=True)), dtype=dtype).copy()
+            for name, dtype in (("indptr", "<i8"), ("indices", "<i8"), ("data", "<f8"))
+        )
+        if (len(ptr) != shape[0] + 1 or ptr[0] != 0 or ptr[-1] != len(data) or len(idx) != len(data)
+                or np.any(ptr[1:] < ptr[:-1]) or np.any(idx < 0) or np.any(idx >= shape[1])):
+            raise ValueError("Invalid sealed CSR buffers.")
+        policy = sp.csr_matrix((data, idx, ptr), shape=shape)
+        policy.check_format(full_check=True)
+    except (KeyError, TypeError, zlib.error, OverflowError) as exc:
+        raise ValueError("Invalid sealed CSR policy.") from exc
+    digest = _canonical_policy_sha256(policy)
+    if (not policy.has_sorted_indices or digest != sealed.get("sha256")
+            or _json_sha256([list(shape), digest]) != sealed.get("seal_sha256")):
+        raise ValueError("Sealed CSR policy digest mismatch.")
+    return policy
+
+
+def _json_sha256(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+
+
+def _dataset_sha256(dataset: Optional[EmpiricalTrajectoryDataset]) -> Optional[str]:
+    if dataset is None:
+        return None
+    counts = dataset.trans_counts.tocsr(copy=True)
+    counts.sum_duplicates()
+    counts.eliminate_zeros()
+    hash_obj = hashlib.sha256()
+    hash_obj.update(_json_sha256([
+        int(dataset.n_states), int(dataset.total_steps), float(dataset.q_min), float(dataset.q_max),
+        float(dataset.lam), _canonical_policy_sha256(counts),
+    ]).encode("ascii"))
+    hash_obj.update(np.asarray(dataset.visit_counts, dtype="<i8").tobytes())
+    hash_obj.update(np.asarray(dataset.cost_sums, dtype="<f8").tobytes())
+    return hash_obj.hexdigest()
 
 
 def _row_step_costs_from_table(
@@ -317,17 +398,23 @@ def evaluate_kriging_green_policy_upper_bound(
     return ub_cert, 1000.0 * (time.perf_counter() - t0)
 
 
+@np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore")
 def _coupled_cost_functional_hi(
     cost_cert: KrigingCostCertificate,
     states_r: np.ndarray,
     nu_hat: np.ndarray,
     delta_nu: float,
 ) -> float:
-    """Computes the exact outward-rounded global coupled cost upper bound
-    `sup_{w^* in E_cost} sum_{i in states_r} nu^Pi_i q^*(i)` (including `b_T` assembly error `b_T_err`!).
-    """
-    q_hi_box = float(np.dot(nu_hat, cost_cert.q_hi[states_r]))
-    q_hi_box = _up2(q_hi_box * (1.0 + (len(states_r) + 8.0) * U_MACH_F64) + delta_nu * cost_cert.q_max)
+    """Bound the occupancy-weighted cost on the finite-feature event."""
+    n_r = len(states_r)
+    cost_abs_max = max(abs(cost_cert.q_max), abs(cost_cert.q_min),
+                       float(np.max(np.abs(cost_cert.q_hi[states_r]))),
+                       float(np.max(np.abs(cost_cert.q_lo[states_r]))))
+    occupancy_pad = _up1(delta_nu * cost_abs_max)
+    q_box = cost_cert.q_hi[states_r]
+    q_hi_box = _up2(float(nu_hat @ q_box) + occupancy_pad
+                    + (n_r + 4.0) * U_MACH_F64 * _nonnegative_dot_hi(nu_hat @ np.abs(q_box), n_r)
+                    + n_r * ETA_SUB_F64)
     if (not cost_cert.gof_passed) or cost_cert.Psi_basis is None or cost_cert.V_hat is None:
         return q_hi_box
 
@@ -335,68 +422,81 @@ def _coupled_cost_functional_hi(
     p = Psi_all.shape[1]
     Psi_r = Psi_all[states_r]
     u_nu = Psi_r.T @ nu_hat
-    u_err = ((len(states_r) + 4.0) * U_MACH_F64) * (np.abs(Psi_r.T) @ nu_hat) + p * ETA_SUB_F64
-
+    u_err = (n_r + 4.0) * U_MACH_F64 * _nonnegative_dot_hi(np.abs(Psi_r.T) @ nu_hat, n_r) + (n_r + 1.0) * ETA_SUB_F64
+    if not (np.all(np.isfinite(u_nu)) and np.all(np.isfinite(cost_cert.V_hat))):
+        return q_hi_box
     try:
-        z_nu = la.solve(cost_cert.V_hat, u_nu, assume_a="pos")
+        factor = la.cho_factor(cost_cert.V_hat)
+        z_nu = la.cho_solve(factor, u_nu)
     except la.LinAlgError:
-        z_nu = la.lstsq(cost_cert.V_hat, u_nu)[0]
+        return q_hi_box
+    if not np.all(np.isfinite(z_nu)):
+        return q_hi_box
 
-    sum_nu_hi = _up2(float(np.sum(nu_hat)) * (1.0 + (len(states_r) + 4.0) * U_MACH_F64))
-    zb_raw = float(np.dot(z_nu, cost_cert.b_T))
-    zb_dot_err = ((p + 4.0) * U_MACH_F64) * float(np.dot(np.abs(z_nu), np.abs(cost_cert.b_T))) + p * ETA_SUB_F64
-    zb_bt_err = (
-        _up2(float(np.dot(np.abs(z_nu), cost_cert.b_T_err)) * (1.0 + (p + 4.0) * U_MACH_F64))
-        if cost_cert.b_T_err is not None
-        else 0.0
-    )
-    zb_err = _up1(zb_dot_err + zb_bt_err)
-    mean_hi = _up2(cost_cert.q_mid * sum_nu_hi + zb_raw + zb_err + 4.0 * U_MACH_F64 * abs(cost_cert.q_mid) * sum_nu_hi)
+    q_sum = cost_cert.q_mid * float(np.sum(nu_hat))
+    zb_raw = float(z_nu @ cost_cert.b_T)
+    zb_dot_err = (p + 4.0) * U_MACH_F64 * _nonnegative_dot_hi(np.abs(z_nu) @ np.abs(cost_cert.b_T), p) + p * ETA_SUB_F64
+    zb_bt_err = _nonnegative_dot_hi(np.abs(z_nu) @ cost_cert.b_T_err, p) if cost_cert.b_T_err is not None else 0.0
+    mean_hi = _up2(_up2(q_sum + zb_raw) + _up2(
+        zb_dot_err + zb_bt_err + (n_r + 8.0) * U_MACH_F64 * (abs(q_sum) + abs(zb_raw)) + (n_r + 2.0) * ETA_SUB_F64
+    ))
 
     v_cnt = cost_cert.visit_counts
     vis_idx = np.flatnonzero(v_cnt > 0)
     n_vis = v_cnt[vis_idx].astype(float)
     Psi_vis = Psi_all[vis_idx]
-
-    lam_z2 = _up2(cost_cert.lam_reg * float(np.dot(z_nu, z_nu)) * (1.0 + (p + 4.0) * U_MACH_F64))
-    if len(vis_idx) > 0:
-        kz_vis = Psi_vis @ z_nu
-        kz_err = ((p + 4.0) * U_MACH_F64) * (np.abs(Psi_vis) @ np.abs(z_nu)) + p * ETA_SUB_F64
-        abs_kz_hi = np.nextafter(np.abs(kz_vis) + kz_err, float("inf"))
-        quad_vis_hi = _up2(float(np.dot(n_vis, abs_kz_hi * abs_kz_hi)) * (1.0 + (len(vis_idx) + 4.0) * U_MACH_F64))
-        sum_err_hi = _up2(float(np.dot(abs_kz_hi, cost_cert.err_sum_vec[vis_idx])) * (1.0 + (len(vis_idx) + 4.0) * U_MACH_F64))
-    else:
-        abs_kz_hi = np.zeros(0, dtype=float)
-        quad_vis_hi = 0.0
-        sum_err_hi = 0.0
-
-    lev_nu_hi = _up2(math.sqrt(_up1(lam_z2 + quad_vis_hi)))
+    kz_vis = Psi_vis @ z_nu
+    kz_err = (p + 4.0) * U_MACH_F64 * _nonnegative_dot_hi(np.abs(Psi_vis) @ np.abs(z_nu), p) + (p + 1.0) * ETA_SUB_F64
+    abs_kz_hi = np.nextafter(np.abs(kz_vis) + kz_err, np.inf)
+    sum_err_hi = _nonnegative_dot_hi(abs_kz_hi @ cost_cert.err_sum_vec[vis_idx], len(vis_idx))
+    lev_nu_hi = float(_leverage_hi(_scaled_row_l2_hi(z_nu), _weighted_l2_hi(abs_kz_hi, n_vis), cost_cert.lam_reg))
     noise_hi = _up2(cost_cert.beta_noise_hi * lev_nu_hi)
 
-    Gz = cost_cert.G_hat @ z_nu
-    Gz_err = ((len(vis_idx) + p + 8.0) * U_MACH_F64) * (cost_cert.abs_G @ np.abs(z_nu))
-    bias_hi = _up2(cost_cert.B_q * (float(np.linalg.norm(u_nu - Gz)) + float(np.linalg.norm(u_err + Gz_err))))
+    bias = u_nu - cost_cert.G_hat @ z_nu
+    bias_err = np.nextafter(u_err + _gram_action_error_hi(cost_cert.abs_G, z_nu, len(vis_idx)), np.inf)
+    bias_hi = _up2(cost_cert.B_q * _up2(
+        float(_scaled_row_l2_hi(bias)) * (1.0 + 4.0 * U_MACH_F64) + float(_scaled_row_l2_hi(bias_err))
+    ))
 
     eps_vec = cost_cert.eps_vec
+    trunc_hi = 0.0
     if np.any(eps_vec > 0.0):
-        coeff_signed = np.zeros(cost_cert.n_states, dtype=float)
-        if len(vis_idx) > 0:
-            coeff_signed[vis_idx] = -n_vis * kz_vis
+        raw_coeff = n_vis * kz_vis
+        coeff_signed = np.zeros(cost_cert.n_states)
+        coeff_signed[vis_idx] = -raw_coeff
         coeff_signed[states_r] += nu_hat
-        coeff_pad = np.zeros(cost_cert.n_states, dtype=float)
-        if len(vis_idx) > 0:
-            coeff_pad[vis_idx] += n_vis * kz_err
-        trunc_l1 = _up2(float(np.dot(np.abs(coeff_signed) + coeff_pad, eps_vec)) * (1.0 + (cost_cert.n_states + 4.0) * U_MACH_F64))
-        l2_tr_vis = _up2(math.sqrt(float(np.dot(n_vis, eps_vec[vis_idx] ** 2)) * (1.0 + (len(vis_idx) + 4.0) * U_MACH_F64))) if len(vis_idx) > 0 else 0.0
-        trunc_cs = _up2(float(np.dot(nu_hat, eps_vec[states_r])) * (1.0 + (len(states_r) + 4.0) * U_MACH_F64) + _up1(lev_nu_hi * l2_tr_vis))
+        coeff_pad = np.zeros(cost_cert.n_states)
+        coeff_pad[vis_idx] = np.nextafter(
+            np.nextafter(n_vis * kz_err, np.inf) + 4.0 * U_MACH_F64 * np.abs(raw_coeff) + 2.0 * ETA_SUB_F64, np.inf
+        )
+        coeff_hi = np.nextafter(
+            np.abs(coeff_signed) * (1.0 + 4.0 * U_MACH_F64) + coeff_pad + ETA_SUB_F64, np.inf
+        )
+        trunc_l1 = _nonnegative_dot_hi(coeff_hi @ eps_vec, cost_cert.n_states)
+        l2_tr_vis = float(_weighted_l2_hi(eps_vec[vis_idx], n_vis))
+        trunc_cs = _up2(_nonnegative_dot_hi(nu_hat @ eps_vec[states_r], n_r) + _up1(lev_nu_hi * l2_tr_vis))
+        if not (math.isfinite(trunc_l1) and math.isfinite(trunc_cs)):
+            return q_hi_box
         trunc_hi = min(trunc_l1, trunc_cs)
-    else:
-        trunc_hi = 0.0
 
-    q_coupled_hi = _up2(mean_hi + noise_hi + bias_hi + trunc_hi + sum_err_hi + delta_nu * cost_cert.q_max)
-    return min(q_hi_box, q_coupled_hi)
+    parts = (mean_hi, noise_hi, bias_hi, trunc_hi, sum_err_hi, occupancy_pad)
+    if not all(math.isfinite(x) for x in parts):
+        return q_hi_box
+    try:
+        q_coupled_hi = _up2(math.fsum(parts))
+    except OverflowError:
+        return q_hi_box
+    return min(q_hi_box, q_coupled_hi) if math.isfinite(q_coupled_hi) else q_hi_box
 
 
+def _exp_nonpositive_enclosure(log_x: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Enclose exp on nonpositive arguments, including IEEE underflow."""
+    x = -log_x
+    lo, hi = _exp_neg_bounds(np.minimum(x, 746.0))
+    return np.where(x > 746.0, 0.0, lo), np.where(x > 746.0, ETA_SUB_F64, hi)
+
+
+@np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore")
 def evaluate_global_coupled_policy_upper_bound(
     tabular_table: RowKLConfidenceTable,
     cost_cert: Optional[KrigingCostCertificate],
@@ -431,6 +531,7 @@ def evaluate_global_coupled_policy_upper_bound(
         trans_cert is not None
         and trans_cert.gof_passed
         and trans_cert.L_P is not None
+        and np.all(np.isfinite(trans_cert.L_P))
         and trans_cert.sigma_min_LP_lo > 0.0
         and trans_cert.edge_table is not None
         and trans_cert.model_support_csr is not None
@@ -521,7 +622,7 @@ def evaluate_global_coupled_policy_upper_bound(
 
     try:
         lu = spla.splu(Sys)
-        sol_vt = lu.solve(np.column_stack([c_step_int, np.ones(n_r, dtype=float)]))
+        sol_vt = lu.solve(np.column_stack([c_step_int, np.ones(n_r, dtype=float), np.where(np.isfinite(c_tab), c_tab, 0.0)]))
         v_hat = np.maximum(sol_vt[:, 0], 0.0)
         t_hat = np.maximum(sol_vt[:, 1], 0.0)
         nu_hat = np.maximum(lu.solve(e_s0, trans="T"), 0.0) if (has_kg_cost or has_kg_trans) else None
@@ -544,22 +645,55 @@ def evaluate_global_coupled_policy_upper_bound(
         return float("inf"), {"U_best": float("inf"), "U_global": float("inf"), "U_row": float("inf"), "eval_ms": 1000.0 * (time.perf_counter() - t0)}
 
     Pv_hi = np.nextafter(np.nextafter(rel_t_up * np.asarray(Pi_rr @ v_hat).ravel(), float("inf")) + sub_t, float("inf"))
-    delta_v = max(0.0, float(np.max(np.nextafter(np.nextafter(c_step_int + Pv_hi, float("inf")) - v_hat, float("inf")))))
+    res_v = np.nextafter(np.nextafter(c_step_int + Pv_hi, np.inf) - v_hat, np.inf)
+    if not np.all(np.isfinite(res_v)):
+        return float("inf"), {"U_best": np.inf, "U_global": np.inf, "U_row": np.inf}
+    delta_v = max(0.0, float(np.max(res_v)))
     shift_v_hi = 0.0 if delta_v == 0.0 else _up1(_up1(delta_v / kappa_lo) * float(t_hat[s0_loc]))
     u_row = _up1(float(phi_goal) + _up1(float(v_hat[s0_loc]) + shift_v_hi))
     if not np.isfinite(u_row):
         return float("inf"), {"U_best": float("inf"), "U_global": float("inf"), "U_row": float("inf"), "eval_ms": 1000.0 * (time.perf_counter() - t0)}
 
+    tabular_costs = cost_cert.q_hi_kt if cost_cert is not None else None
+    u_tab = u_row if kg_row_table is None and tabular_costs is None else float("inf")
+    if (kg_row_table is not None or tabular_costs is not None) and np.all(np.isfinite(c_tab)):
+        if tabular_costs is not None:
+            c_tab_pure = np.nextafter(
+                np.nextafter(c_tab - tabular_table.q_hi[states_r], np.inf) + tabular_costs[states_r], np.inf
+            )
+            v_tab = np.maximum(lu.solve(c_tab_pure), 0.0) if np.all(np.isfinite(c_tab_pure)) else np.full(n_r, np.inf)
+        else:
+            c_tab_pure = c_tab
+            v_tab = np.maximum(sol_vt[:, 2], 0.0)
+        if np.all(np.isfinite(v_tab)):
+            pv_tab_hi = np.nextafter(
+                np.nextafter(rel_t_up * np.asarray(Pi_rr @ v_tab).ravel(), np.inf) + sub_t, np.inf
+            )
+            residual = np.nextafter(np.nextafter(c_tab_pure + pv_tab_hi, np.inf) - v_tab, np.inf)
+            if np.all(np.isfinite(residual)):
+                shift = _up1(_up1(max(0.0, float(np.max(residual))) / kappa_lo) * float(t_hat[s0_loc]))
+                u_tab = _up1(float(phi_goal) + _up1(float(v_tab[s0_loc]) + shift))
+
+    def row_result(u_global=float("inf"), **terms):
+        if not math.isfinite(u_global):
+            u_global = float("inf")
+        u_best = min(u_row, u_global)
+        return u_best, {
+            "U_best": u_best, "U_global": u_global, "U_row": u_row,
+            "U_tabular_row": u_tab, "U_struct_row": u_row,
+            "eval_ms": 1000.0 * (time.perf_counter() - t0), **terms,
+        }
+
     if (not has_kg_cost) and (not has_kg_trans):
-        return u_row, {"U_best": u_row, "U_global": u_row, "U_row": u_row, "eval_ms": 1000.0 * (time.perf_counter() - t0)}
-    if nu_hat is None or (not np.all(np.isfinite(nu_hat))):
-        return u_row, {"U_best": u_row, "U_global": float("inf"), "U_row": u_row, "eval_ms": 1000.0 * (time.perf_counter() - t0)}
+        return row_result(u_row)
+    if nu_hat is None or not np.all(np.isfinite(nu_hat)) or np.any(tabular_table.q_lo[states_r] < 0.0):
+        return row_result()
 
     # Finding 10(d): Weight each incoming edge (u -> v) in Pi_rr_T @ nu_hat by source row u's normalization error!
     deg_c = np.diff(Pi_rr_T.indptr).astype(float)
     ops_col = deg_c + 12.0
     if np.any(ops_col * U_MACH_F64 >= 0.25):
-        return u_row, {"U_best": u_row, "U_global": float("inf"), "U_row": u_row, "eval_ms": 1000.0 * (time.perf_counter() - t0)}
+        return row_result()
     rel_c_up = np.nextafter(1.0 / np.nextafter(1.0 - ops_col * U_MACH_F64, -np.inf), np.inf)
     rel_c_dn = np.maximum(0.0, np.nextafter(1.0 - ops_col * U_MACH_F64, -np.inf))
     src_norm_rel = (4.0 * deg_full + 8.0) * U_MACH_F64
@@ -575,12 +709,20 @@ def evaluate_global_coupled_policy_upper_bound(
     dot_rt_hi = _up2(float(np.dot(r_abs, t_hat)) * (1.0 + (n_r + 8.0) * U_MACH_F64) + n_r * ETA_SUB_F64)
     delta_nu = _up2(dot_rt_hi / kappa_lo)
     max_step_cost = float(np.max(c_step_int))
+    if not math.isfinite(delta_nu) or min(delta_nu, max_step_cost) < 0.0:
+        return row_result()
 
     # 1) Global Coupled Cost Term
     if cost_cert is not None:
         q_global_hi = _coupled_cost_functional_hi(cost_cert, states_r, nu_hat, delta_nu)
     else:
-        q_global_hi = _up2(float(np.dot(nu_hat, tabular_table.q_hi[states_r])) * (1.0 + (n_r + 8.0) * U_MACH_F64) + delta_nu * float(np.max(tabular_table.q_hi[states_r])))
+        q_global_hi = _up2(
+            _nonnegative_dot_hi(nu_hat @ tabular_table.q_hi[states_r], n_r)
+            + _up1(delta_nu * float(np.max(tabular_table.q_hi[states_r])))
+        )
+
+    if not math.isfinite(q_global_hi) or q_global_hi < 0.0:
+        return row_result()
 
     # Tabular per-state KL bound (valid on the shared delta_trans union event for B1 or any Track 2B non-O_1 rows!)
     tab_zero_q = RowKLConfidenceTable(
@@ -597,45 +739,84 @@ def evaluate_global_coupled_policy_upper_bound(
 
     if not has_kg_trans:
         if not np.all(np.isfinite(kl_tab_r)):
-            return u_row, {"U_best": u_row, "U_global": float("inf"), "U_row": u_row, "eval_ms": 1000.0 * (time.perf_counter() - t0)}
-        kl_tot_hi = _up2(float(np.dot(nu_hat, kl_tab_r)) * (1.0 + (n_r + 8.0) * U_MACH_F64) + delta_nu * float(np.max(kl_tab_r)))
+            return row_result()
+        kl_tot_hi = _up2(_nonnegative_dot_hi(nu_hat @ kl_tab_r, n_r)
+                         + _up1(delta_nu * float(np.max(kl_tab_r))))
         u_glob_b1 = _up2(float(phi_goal) + _up1(q_global_hi + kl_tot_hi))
-        u_best = min(u_row, u_glob_b1)
-        return u_best, {"U_best": u_best, "U_global": u_glob_b1, "U_row": u_row, "eval_ms": 1000.0 * (time.perf_counter() - t0)}
+        if not math.isfinite(kl_tot_hi) or kl_tot_hi < 0.0:
+            return row_result()
+        return row_result(u_glob_b1, q_global_hi=q_global_hi, nom_kl_hi=0.0,
+                          term1_kl_hi=0.0, term2_kl_hi=0.0, mis_kl_hi=0.0, unobs_kl_hi=0.0,
+                          tabular_kl_hi=kl_tot_hi,
+                          sum_nu=_up2(float(np.sum(nu_hat)) * (1.0 + (n_r + 8.0) * U_MACH_F64)))
 
-    # 2) Global Coupled Transition KL Term on model_support_csr (`N(i)` in 2A, `O_1(i)` in 2B!)
-    # Partition reachable rows into `coupled_mask` (where supp(Pi_r) <= supp(P_ref_sub[r]) and r_unobs_kl_hi < inf)
-    # vs `~coupled_mask` (rare Track 2B rows touching Phase-2-only edges O_2 \ O_1, bounded by tabular kl_tab_r!).
+    # Partition reachable rows using the mathematical model support.
     M_csr = trans_cert.model_support_csr
     et = trans_cert.edge_table
     sv_lo = trans_cert.sigma_min_LP_lo
-    P_ref_sub = kg_row_table.P_hat_csr[states_r].tocsr()
-    P_ref_sub.sort_indices()
-
     st_s = M_csr.indptr[states_r]
     deg_s = np.diff(M_csr.indptr)[states_r]
-    starts_sub = np.r_[0, np.cumsum(deg_s[:-1], dtype=np.int64)] if n_r > 0 else np.zeros(0, dtype=np.int64)
+    if np.any(deg_s == 0) or not (math.isfinite(sv_lo) and math.isfinite(trans_cert.ellipsoid_radius_R)
+                                  and trans_cert.ellipsoid_radius_R >= 0.0):
+        return row_result()
+    starts_sub = np.r_[0, np.cumsum(deg_s[:-1], dtype=np.int64)]
     tot_edges_r = int(np.sum(deg_s))
     r_ids_sub = np.repeat(np.arange(n_r, dtype=np.int64), deg_s)
     local_offsets = np.arange(tot_edges_r, dtype=np.int64) - np.repeat(starts_sub, deg_s)
     e_slice = np.repeat(st_s, deg_s) + local_offsets
+    s_keys_sub = r_ids_sub * n_tot + M_csr.indices[e_slice].astype(np.int64)
 
-    s_cols_sub = M_csr.indices[e_slice].astype(np.int64)
-    s_keys_sub = r_ids_sub * n_tot + s_cols_sub
-
-    p_ref_e = np.zeros(tot_edges_r, dtype=float)
-    ref_r = np.repeat(np.arange(n_r, dtype=np.int64), np.diff(P_ref_sub.indptr))
-    ref_keys = ref_r * n_tot + P_ref_sub.indices.astype(np.int64)
-    if len(ref_keys) > 0:
-        locs_ref = np.searchsorted(s_keys_sub, ref_keys)
-        if np.any(locs_ref >= tot_edges_r) or not np.array_equal(s_keys_sub[locs_ref], ref_keys):
-            return u_row, {"U_best": u_row, "U_global": float("inf"), "U_row": u_row, "eval_ms": 1000.0 * (time.perf_counter() - t0)}
-        p_ref_e[locs_ref] = P_ref_sub.data
-    ref_sums = np.add.reduceat(p_ref_e, starts_sub)
-    coupled_mask = ref_sums > 0.0
+    Phi_r = et.Phi_edges[e_slice]
+    abs_Phi_r = np.abs(Phi_r)
+    p_tot = et.p_total
+    deg_s_f = deg_s.astype(float)
+    base = et.base_logits[e_slice]
+    l_hat_r = base + Phi_r @ trans_cert.theta_hat
+    l_err = np.nextafter(
+        ((2.0 * p_tot + 8.0) * U_MACH_F64) * (abs_Phi_r @ np.abs(trans_cert.theta_hat))
+        + 2.0 * U_MACH_F64 * np.abs(base) + (p_tot + 2.0) * ETA_SUB_F64, np.inf,
+    )
+    row_l_err = np.maximum.reduceat(l_err, starts_sub)
+    coupled_mask = (
+        np.logical_and.reduceat(np.isfinite(l_hat_r), starts_sub)
+        & np.isfinite(row_l_err) & (2.0 * row_l_err + 4.0 * U_MACH_F64 < 0.5)
+    )
     if trans_cert.r_unobs_kl_hi is not None:
-        coupled_mask = coupled_mask & np.isfinite(trans_cert.r_unobs_kl_hi[states_r])
-    p_ref_e = np.where(coupled_mask[r_ids_sub], p_ref_e / np.maximum(ref_sums, 1e-300)[r_ids_sub], 0.0)
+        unobs = trans_cert.r_unobs_kl_hi[states_r]
+        coupled_mask &= np.isfinite(unobs) & (unobs >= 0.0)
+
+    # A shared shift cancels exactly from the mathematical softmax. Enclose
+    # each shifted logit before exponentiating and keep finite log probabilities
+    # even when their corresponding binary64 probabilities round to zero.
+    logits = np.where(coupled_mask[r_ids_sub], l_hat_r, 0.0)
+    shift = logits - np.maximum.reduceat(logits, starts_sub)[r_ids_sub]
+    logit_pad = np.where(coupled_mask, row_l_err, 0.0)[r_ids_sub]
+    shift_lo = np.nextafter(np.nextafter(shift, -np.inf) - logit_pad, -np.inf)
+    shift_hi = np.nextafter(np.nextafter(shift, np.inf) + logit_pad, np.inf)
+    # exp enclosure accepts nonpositive exponents. Moving by the common
+    # row error first makes all the exponent arguments nonpositive.
+    shift_lo = np.nextafter(shift_lo - logit_pad, -np.inf)
+    shift_hi = np.minimum(0.0, np.nextafter(shift_hi - logit_pad, np.inf))
+    exp_lo, _ = _exp_nonpositive_enclosure(shift_lo)
+    _, exp_hi = _exp_nonpositive_enclosure(shift_hi)
+    sum_pad = (2.0 * deg_s_f + 4.0) * U_MACH_F64
+    mass_lo = np.nextafter(np.add.reduceat(exp_lo, starts_sub) * (1.0 - sum_pad), 0.0)
+    mass_hi = np.nextafter(np.add.reduceat(exp_hi, starts_sub) * (1.0 + sum_pad), np.inf)
+    lm_lo, _ = _log_enclosure(mass_lo)
+    _, lm_hi = _log_enclosure(mass_hi)
+    log_p_lo = np.nextafter(shift_lo - lm_hi[r_ids_sub], -np.inf)
+    p_ref_lo = np.nextafter(exp_lo / mass_hi[r_ids_sub], 0.0)
+    p_ref_hi = np.minimum(1.0, np.nextafter(exp_hi / mass_lo[r_ids_sub], np.inf))
+    exp_nom = np.exp(shift)
+    log_p_ref = shift - np.log(np.add.reduceat(exp_nom, starts_sub))[r_ids_sub]
+    p_ref_e = np.exp(log_p_ref)
+    coupled_mask &= (
+        np.logical_and.reduceat(np.isfinite(log_p_ref) & np.isfinite(log_p_lo) & np.isfinite(p_ref_e), starts_sub)
+        & (mass_lo > 0.0) & np.isfinite(mass_hi)
+        & (np.add.reduceat(p_ref_lo, starts_sub) * (1.0 - sum_pad) <= 1.0)
+        & (np.add.reduceat(p_ref_hi, starts_sub) * (1.0 + sum_pad) >= 1.0)
+    )
+    p_ref_abs_err = np.nextafter(np.maximum(p_ref_e - p_ref_lo, p_ref_hi - p_ref_e), np.inf)
 
     pi_e = np.zeros(tot_edges_r, dtype=float)
     pi_r_idx = np.repeat(np.arange(n_r, dtype=np.int64), np.diff(Pi_sub.indptr))
@@ -653,45 +834,36 @@ def evaluate_global_coupled_policy_upper_bound(
     else:
         coupled_mask[:] = False
 
-    bad_ref_zero = (pi_e > 0.0) & (p_ref_e <= 0.0)
-    if np.any(bad_ref_zero):
-        coupled_mask[np.unique(r_ids_sub[bad_ref_zero])] = False
     p_ref_e = np.where(coupled_mask[r_ids_sub], p_ref_e, 0.0)
+    p_ref_hi = np.where(coupled_mask[r_ids_sub], p_ref_hi, 0.0)
+    p_ref_abs_err = np.where(coupled_mask[r_ids_sub], p_ref_abs_err, 0.0)
     pi_e = np.where(coupled_mask[r_ids_sub], pi_e, 0.0)
 
     tab_fb_mask = ~coupled_mask
     if np.any(tab_fb_mask):
-        if not np.all(np.isfinite(kl_tab_r[tab_fb_mask])):
-            return u_row, {"U_best": u_row, "U_global": float("inf"), "U_row": u_row, "eval_ms": 1000.0 * (time.perf_counter() - t0)}
-        tab_fb_kl_hi = _up2(float(np.dot(nu_hat[tab_fb_mask], kl_tab_r[tab_fb_mask])) * (1.0 + (n_r + 8.0) * U_MACH_F64))
+        if not np.all(np.isfinite(kl_tab_r[tab_fb_mask]) & (kl_tab_r[tab_fb_mask] >= 0.0)):
+            return row_result()
+        tab_fb_kl_hi = float(_nonnegative_dot_hi(nu_hat[tab_fb_mask] @ kl_tab_r[tab_fb_mask], n_r))
     else:
         tab_fb_kl_hi = 0.0
 
     nu_coup = np.where(coupled_mask, nu_hat, 0.0)
-    Phi_r = et.Phi_edges[e_slice]
-    abs_Phi_r = np.abs(Phi_r)
-    p_tot = et.p_total
-    deg_s_f = deg_s.astype(float)
-
-    # Exact theta_hat logit evaluation roundoff bound for p_{theta_hat}:
-    l_hat_r = et.base_logits[e_slice] + (Phi_r @ trans_cert.theta_hat)
-    l_err_r = ((p_tot + 4.0) * U_MACH_F64) * (abs_Phi_r @ np.abs(trans_cert.theta_hat)) + 4.0 * U_MACH_F64 * np.abs(l_hat_r) + p_tot * ETA_SUB_F64
-    row_l_err = np.maximum.reduceat(l_err_r, starts_sub)
+    if not np.all(np.isfinite(Phi_r)):
+        return row_result()
 
     # (2a) Outward-rounded nominal KL sum_{i in coupled} nu_hat_i D_KL(Pi_i || P_ref_i)
     act_pi = pi_e > 0.0
     kl_edge_hi = np.zeros(tot_edges_r, dtype=float)
     if np.any(act_pi):
         _, l_pi_hi = _log_enclosure(pi_e[act_pi])
-        l_pr_lo, _ = _log_enclosure(p_ref_e[act_pi])
-        # Include row-normalization & logit evaluation uncertainty of p_ref_e and pi_e:
-        norm_pad_l = (4.0 * deg_s[r_ids_sub[act_pi]] + 12.0) * U_MACH_F64 + 2.0 * row_l_err[r_ids_sub[act_pi]]
-        diff_l = np.nextafter(np.nextafter(l_pi_hi - l_pr_lo, float("inf")) + norm_pad_l, float("inf"))
-        kl_edge_hi[act_pi] = np.where(
+        norm_pad = src_norm_rel[r_ids_sub[act_pi]]
+        diff_l = np.nextafter(np.nextafter(l_pi_hi - log_p_lo[act_pi], np.inf) + 2.0 * norm_pad, np.inf)
+        weight = np.where(
             diff_l >= 0.0,
-            np.nextafter(np.nextafter(pi_e[act_pi], float("inf")) * diff_l, float("inf")),
-            np.nextafter(np.nextafter(pi_e[act_pi], -float("inf")) * diff_l, float("inf")),
+            np.nextafter(pi_e[act_pi] / (1.0 - norm_pad), np.inf),
+            np.nextafter(pi_e[act_pi] * (1.0 - norm_pad), 0.0),
         )
+        kl_edge_hi[act_pi] = np.nextafter(weight * diff_l, np.inf)
     d_nom_r = np.maximum(
         0.0,
         np.nextafter(
@@ -700,22 +872,32 @@ def evaluate_global_coupled_policy_upper_bound(
             float("inf"),
         ),
     )
-    nom_kl_hi = _up2(float(lam) * _up1(float(np.dot(nu_coup, d_nom_r)) * (1.0 + (n_r + 8.0) * U_MACH_F64)))
+    nom_kl_hi = _up2(float(lam) * _nonnegative_dot_hi(nu_coup @ d_nom_r, n_r))
 
     # (2b) First-order coupled drift shift (`Closes Finding 10b & 10c`: row-sum roundoff + SVD residual whitening!)
     bar_phi_ref = np.add.reduceat(Phi_r * p_ref_e[:, None], starts_sub, axis=0)
     bar_phi_pi = np.add.reduceat(Phi_r * pi_e[:, None], starts_sub, axis=0)
-    p_ref_rel_err = ((3.0 * deg_s_f + 12.0) * U_MACH_F64 + np.expm1(np.minimum(2.0 * row_l_err + 4.0 * U_MACH_F64, 1.0)))[:, None]
-    err_bar_ref = p_ref_rel_err * np.add.reduceat(abs_Phi_r * p_ref_e[:, None], starts_sub, axis=0) + (deg_s_f[:, None] + 1.0) * ETA_SUB_F64
-    err_bar_pi = ((3.0 * deg_s_f + 12.0) * U_MACH_F64)[:, None] * np.add.reduceat(abs_Phi_r * pi_e[:, None], starts_sub, axis=0) + (deg_s_f[:, None] + 1.0) * ETA_SUB_F64
+    rel_mean = ((4.0 * deg_s_f + 16.0) * U_MACH_F64)[:, None]
+    sub_mean = (deg_s_f[:, None] + 1.0) * ETA_SUB_F64
+    err_bar_ref = np.nextafter(
+        (1.0 + rel_mean) * np.add.reduceat(abs_Phi_r * p_ref_abs_err[:, None], starts_sub, axis=0)
+        + rel_mean * np.add.reduceat(abs_Phi_r * p_ref_e[:, None], starts_sub, axis=0) + 2.0 * sub_mean,
+        np.inf,
+    )
+    err_bar_pi = np.nextafter(
+        (rel_mean + src_norm_rel[:, None]) * np.add.reduceat(abs_Phi_r * pi_e[:, None], starts_sub, axis=0)
+        + sub_mean, np.inf,
+    )
 
     diff_phi = bar_phi_ref - bar_phi_pi
     g_nu = nu_coup @ diff_phi
     g_nu_err = (
         ((n_r + 16.0) * U_MACH_F64) * (nu_coup @ (np.abs(bar_phi_ref) + np.abs(bar_phi_pi)))
         + (nu_coup @ (err_bar_ref + err_bar_pi)) * (1.0 + (n_r + 8.0) * U_MACH_F64)
-        + p_tot * ETA_SUB_F64
+        + (2.0 * n_r + 2.0) * ETA_SUB_F64
     )
+    if not (np.all(np.isfinite(g_nu)) and np.all(np.isfinite(g_nu_err))):
+        return row_result()
     v_g, vg_solve_err = solve_whitened_with_residual_bound(trans_cert.L_P, g_nu, sv_lo)
     _, vg_norm = _scaled_l2_bounds(v_g)
     _, g_err_norm = _scaled_l2_bounds(g_nu_err)
@@ -724,45 +906,55 @@ def evaluate_global_coupled_policy_upper_bound(
 
     # (2c) Second-order coupled curvature remainder (`Closes Finding 10b & 10c`: forward-residual Weyl enclosure!)
     nu_edge = nu_coup[r_ids_sub]
-    psi_up_r = np.ones(n_r, dtype=float)
+    act_sup = coupled_mask[r_ids_sub]
+    psi_up_r = np.full(n_r, np.inf)
     if trans_cert.delta_rows_hi is not None:
-        psi_up_r = _psi_self_concordant_hi(trans_cert.delta_rows_hi[states_r])
+        deltas = trans_cert.delta_rows_hi[states_r]
+        if np.all(np.isfinite(deltas[coupled_mask]) & (deltas[coupled_mask] >= 0.0)):
+            psi_up_r = _psi_self_concordant_hi(np.where(coupled_mask, deltas, 0.0))
+    S_sc = None
+    err_sc = np.inf
+    if np.all(p_ref_e[act_sup] >= np.finfo(float).tiny) and np.all(np.isfinite(psi_up_r)):
+        Phi_c_ref = Phi_r - bar_phi_ref[r_ids_sub]
+        err_Phi_c_ref = U_MACH_F64 * (abs_Phi_r + np.abs(bar_phi_ref[r_ids_sub])) + err_bar_ref[r_ids_sub] + ETA_SUB_F64
+        w_sc = np.nextafter(np.sqrt(nu_edge) * np.sqrt(psi_up_r[r_ids_sub]) * np.sqrt(p_ref_hi)
+                            * (1.0 + 8.0 * U_MACH_F64), np.inf)
+        W_sc = Phi_c_ref * w_sc[:, None]
+        S_sc = W_sc.T @ W_sc
+        abs_W_sc = np.abs(W_sc)
+        ew_sc_frob = _scaled_frob_hi(np.nextafter(
+            err_Phi_c_ref * w_sc[:, None] + 4.0 * U_MACH_F64 * abs_W_sc + ETA_SUB_F64, np.inf,
+        ))
+        w_sc_frob = _scaled_frob_hi(W_sc)
+        err_sc = _up2(
+            _scaled_frob_hi(abs_W_sc.T @ abs_W_sc) * ((2.0 * tot_edges_r + 24.0) * U_MACH_F64)
+            + 2.0 * w_sc_frob * ew_sc_frob + ew_sc_frob * ew_sc_frob
+            + p_tot * (tot_edges_r + 1.0) * ETA_SUB_F64
+        )
 
-    Phi_c_ref = Phi_r - bar_phi_ref[r_ids_sub]
-    err_Phi_c_ref = U_MACH_F64 * abs_Phi_r + err_bar_ref[r_ids_sub] + U_MACH_F64 * np.abs(bar_phi_ref[r_ids_sub])
-    p_ref_hi_e = np.minimum(1.0, p_ref_e * (1.0 + p_ref_rel_err[r_ids_sub, 0]) + ETA_SUB_F64)
-    w_sc = np.sqrt(np.maximum(0.0, nu_edge * psi_up_r[r_ids_sub] * p_ref_hi_e))
-    W_sc = Phi_c_ref * w_sc[:, None]
-    S_sc = W_sc.T @ W_sc
-    abs_W_sc = np.abs(W_sc)
-    ew_sc_frob = float(np.linalg.norm(err_Phi_c_ref * w_sc[:, None], ord="fro"))
-    w_sc_frob = float(np.linalg.norm(W_sc, ord="fro"))
-    err_sc = (
-        float(np.linalg.norm(abs_W_sc.T @ abs_W_sc, ord="fro")) * ((tot_edges_r + 24.0) * U_MACH_F64)
-        + 2.0 * w_sc_frob * ew_sc_frob + ew_sc_frob * ew_sc_frob
-    )
-
-    act_sup = p_ref_e > 0.0
-    deg_act = np.maximum(1.0, np.add.reduceat(act_sup.astype(float), starts_sub))
+    deg_act = deg_s_f
     mean_act = np.add.reduceat(Phi_r * act_sup[:, None], starts_sub, axis=0) / deg_act[:, None]
     err_mean_act = ((deg_act + 4.0) * U_MACH_F64)[:, None] * (np.add.reduceat(abs_Phi_r * act_sup[:, None], starts_sub, axis=0) / deg_act[:, None]) + ETA_SUB_F64
     Phi_c_bohn = np.where(act_sup[:, None], Phi_r - mean_act[r_ids_sub], 0.0)
     err_Phi_c_bohn = np.where(act_sup[:, None], U_MACH_F64 * abs_Phi_r + err_mean_act[r_ids_sub] + U_MACH_F64 * np.abs(mean_act[r_ids_sub]), 0.0)
-    w_bohn = np.sqrt(0.5 * nu_edge)
+    w_bohn = np.nextafter(np.sqrt(nu_edge) * math.sqrt(0.5) * (1.0 + 4.0 * U_MACH_F64), np.inf)
     W_bohn = Phi_c_bohn * w_bohn[:, None]
     S_bohn = W_bohn.T @ W_bohn
     abs_W_b = np.abs(W_bohn)
-    ew_b_frob = float(np.linalg.norm(err_Phi_c_bohn * w_bohn[:, None], ord="fro"))
-    w_b_frob = float(np.linalg.norm(W_bohn, ord="fro"))
+    ew_b_frob = _scaled_frob_hi(np.nextafter(
+        err_Phi_c_bohn * w_bohn[:, None] + 4.0 * U_MACH_F64 * abs_W_b + ETA_SUB_F64, np.inf,
+    ))
+    w_b_frob = _scaled_frob_hi(W_bohn)
     err_bohn = (
-        float(np.linalg.norm(abs_W_b.T @ abs_W_b, ord="fro")) * ((tot_edges_r + 24.0) * U_MACH_F64)
+        _scaled_frob_hi(abs_W_b.T @ abs_W_b) * ((2.0 * tot_edges_r + 24.0) * U_MACH_F64)
         + 2.0 * w_b_frob * ew_b_frob + ew_b_frob * ew_b_frob
+        + p_tot * (tot_edges_r + 1.0) * ETA_SUB_F64
     )
 
     L_P = trans_cert.L_P
 
     def _whitened_lmax_hi(S_mat: np.ndarray, frob_err_S: float) -> float:
-        if not np.all(np.isfinite(S_mat)):
+        if S_mat is None or not np.all(np.isfinite(S_mat)) or not math.isfinite(frob_err_S):
             return float("inf")
         Y1, err1 = solve_whitened_with_residual_bound(L_P, S_mat, sv_lo)
         if np.any(~np.isfinite(err1)):
@@ -773,21 +965,27 @@ def evaluate_global_coupled_policy_upper_bound(
         _, solve1_frob = _scaled_l2_bounds(err1)
         _, solve2_frob = _scaled_l2_bounds(err2)
 
-        Y2_sym = 0.5 * (Y2 + Y2.T)
-        asym_err = 0.5 * float(la.norm(Y2 - Y2.T, ord="fro"))
-        vals_y, Q_y = la.eigh(Y2_sym)
+        Y2_sym = 0.5 * Y2 + 0.5 * Y2.T
+        if not np.all(np.isfinite(Y2_sym)):
+            return np.inf
+        asym_err = 0.5 * _scaled_frob_hi(Y2 - Y2.T)
+        try:
+            vals_y, Q_y = la.eigh(Y2_sym)
+        except la.LinAlgError:
+            return np.inf
         lmax_raw = max(0.0, float(vals_y[-1]))
         # Enclose symmetric eigensolve residual via Bauer-Fike / Weyl:
-        eig_res = float(la.norm((Y2_sym @ Q_y) - (Q_y * vals_y[None, :]), ord="fro")) + ((2.0 * p_tot + 8.0) * U_MACH_F64) * float(la.norm(Y2_sym, ord="fro"))
-        orth_res = float(la.norm((Q_y.T @ Q_y) - np.eye(p_tot), ord="fro"))
+        eig_res = _scaled_frob_hi((Y2_sym @ Q_y) - (Q_y * vals_y[None, :])) + ((2.0 * p_tot + 8.0) * U_MACH_F64) * _scaled_frob_hi(Y2_sym)
+        orth_res = _scaled_frob_hi((Q_y.T @ Q_y) - np.eye(p_tot))
         eig_pad = _up2((eig_res + orth_res * lmax_raw) / max(0.5, 1.0 - orth_res))
 
         scaled_err = _up1(_up1(frob_err_S / sv_lo) / sv_lo)
         tot_w_err = _up2(scaled_err + _up1(float(solve1_frob) / sv_lo) + float(solve2_frob) + asym_err + eig_pad)
-        return _up2(lmax_raw + tot_w_err)
+        return _up2(lmax_raw + tot_w_err) if math.isfinite(tot_w_err) else np.inf
 
     lmax_nu_hi = min(_whitened_lmax_hi(S_sc, err_sc), _whitened_lmax_hi(S_bohn, err_bohn))
-    term2_kl_hi = _up2(0.5 * float(lam) * _up1((trans_cert.ellipsoid_radius_R ** 2) * lmax_nu_hi))
+    radius = trans_cert.ellipsoid_radius_R
+    term2_kl_hi = _up2(_up1(0.5 * float(lam)) * _up1(radius * _up1(radius * lmax_nu_hi)))
 
     # (2d) Logit misspecification + Track 2B unobserved-mass penalty + tabular fallback rows + Higham occupancy pad
     sum_nu_coup_hi = _up2(float(np.sum(nu_coup)) * (1.0 + (n_r + 8.0) * U_MACH_F64))
@@ -795,30 +993,303 @@ def evaluate_global_coupled_policy_upper_bound(
     mis_kl_hi = _up2(float(lam) * (2.0 * trans_cert.eps_logit_inf) * sum_nu_coup_hi)
     if trans_cert.r_unobs_kl_hi is not None and np.any(coupled_mask & (trans_cert.r_unobs_kl_hi[states_r] > 0.0)):
         r_un_r = np.where(coupled_mask, trans_cert.r_unobs_kl_hi[states_r], 0.0)
-        unobs_kl_hi = _up2(float(lam) * float(np.dot(nu_coup, r_un_r)) * (1.0 + (n_r + 8.0) * U_MACH_F64))
+        unobs_kl_hi = _up2(float(lam) * _nonnegative_dot_hi(nu_coup @ r_un_r, n_r))
     else:
         unobs_kl_hi = 0.0
 
     nu_err_pad_hi = _up2(delta_nu * max_step_cost)
-    u_global = _up2(
-        float(phi_goal)
-        + _up1(q_global_hi + _up1(nom_kl_hi + term1_kl_hi + term2_kl_hi + mis_kl_hi + unobs_kl_hi + tab_fb_kl_hi + nu_err_pad_hi))
-    )
-    u_best = min(u_row, u_global)
-    return u_best, {
-        "U_best": u_best,
-        "U_global": u_global,
-        "U_row": u_row,
-        "q_global_hi": q_global_hi,
-        "nom_kl_hi": nom_kl_hi,
-        "term1_kl_hi": term1_kl_hi,
-        "term2_kl_hi": term2_kl_hi,
-        "mis_kl_hi": mis_kl_hi,
-        "unobs_kl_hi": unobs_kl_hi,
-        "sum_nu": sum_nu_hi,
-        "delta_nu": delta_nu,
-        "eval_ms": 1000.0 * (time.perf_counter() - t0),
-    }
+    parts = dict(q_global_hi=q_global_hi, nom_kl_hi=nom_kl_hi, term1_kl_hi=term1_kl_hi,
+                 term2_kl_hi=term2_kl_hi, mis_kl_hi=mis_kl_hi, unobs_kl_hi=unobs_kl_hi,
+                 tabular_kl_hi=tab_fb_kl_hi, occupancy_error_hi=nu_err_pad_hi,
+                 sum_nu=sum_nu_hi, delta_nu=delta_nu)
+    if any(not math.isfinite(value) or value < 0.0 for value in parts.values()):
+        return row_result()
+    try:
+        step_upper = _up2(math.fsum((q_global_hi, nom_kl_hi, term1_kl_hi, term2_kl_hi,
+                                    mis_kl_hi, unobs_kl_hi, tab_fb_kl_hi, nu_err_pad_hi)))
+    except OverflowError:
+        return row_result()
+    return row_result(_up2(float(phi_goal) + step_upper), **parts)
+
+
+def _true_value_inputs(env, goal_mask, phi_goal, s0):
+    gm = np.asarray(goal_mask, dtype=bool)
+    if gm.shape != (env.n_states,) or not 0 <= s0 < env.n_states or not math.isfinite(phi_goal):
+        raise ValueError("Invalid truth-verifier query.")
+    q = np.asarray(env.q_true, dtype=float)
+    P = env.P_true.tocsr(copy=True)
+    P.sort_indices()
+    P.eliminate_zeros()
+    if (P.shape != (env.n_states, env.n_states) or not P.has_canonical_format
+            or np.any(~np.isfinite(P.data)) or np.any(P.data < 0.0)
+            or q.shape != gm.shape or np.any(~np.isfinite(q)) or not 0.0 < env.lam < np.inf):
+        raise ValueError("Invalid true KL-LMDP.")
+    return gm, P, q
+
+
+def _nonnegative_csr_action_bounds(matrix, matrix_lo, matrix_hi, vector):
+    degree = np.diff(matrix.indptr)
+    lo = sp.csr_matrix((matrix_lo, matrix.indices, matrix.indptr), shape=matrix.shape) @ vector
+    hi = sp.csr_matrix((matrix_hi, matrix.indices, matrix.indptr), shape=matrix.shape) @ vector
+    margin = (2.0 * degree + 4.0) * U_MACH_F64
+    sub = (degree + 1.0) * ETA_SUB_F64
+    return (np.maximum(0.0, np.nextafter(lo * (1.0 - margin) - sub, 0.0)),
+            np.nextafter(hi * (1.0 + margin) + sub, np.inf))
+
+
+def _signed_csr_action_bounds(matrix, matrix_lo, matrix_hi, vector):
+    positive = _nonnegative_csr_action_bounds(matrix, matrix_lo, matrix_hi, np.maximum(vector, 0.0))
+    negative = _nonnegative_csr_action_bounds(matrix, matrix_lo, matrix_hi, np.maximum(-vector, 0.0))
+    return np.nextafter(positive[0] - negative[1], -np.inf), np.nextafter(positive[1] - negative[0], np.inf)
+
+
+def _linear_value_enclosure(matrix, matrix_lo, matrix_hi, b_lo, b_hi, b_hat, start, contraction_hi=None):
+    """Verify a sparse solve with a positive supersolution for the inverse."""
+    try:
+        lu = spla.splu((sp.eye(matrix.shape[0], format="csc") - matrix).tocsc())
+        value, time_hat = lu.solve(np.column_stack([b_hat, np.ones(len(b_hat))])).T
+    except (RuntimeError, ValueError):
+        return -np.inf, np.inf
+    if not np.all(np.isfinite(value)) or not np.all(np.isfinite(time_hat) & (time_hat > 0.0)):
+        return -np.inf, np.inf
+    _, mt_hi = _nonnegative_csr_action_bounds(matrix, matrix_lo, matrix_hi, time_hat)
+    kappa_lo = float(np.min(np.nextafter(time_hat - mt_hi, -np.inf)))
+    if not math.isfinite(kappa_lo) or kappa_lo <= 0.0:
+        return -np.inf, np.inf
+    mv_lo, mv_hi = _signed_csr_action_bounds(matrix, matrix_lo, matrix_hi, value)
+    res_lo = np.nextafter(np.nextafter(b_lo + mv_lo, -np.inf) - value, -np.inf)
+    res_hi = np.nextafter(np.nextafter(b_hi + mv_hi, np.inf) - value, np.inf)
+    residual = np.maximum(np.abs(res_lo), np.abs(res_hi))
+    if not np.all(np.isfinite(residual)):
+        return -np.inf, np.inf
+    err_global = _up1(_up1(float(np.max(residual)) / kappa_lo) * float(time_hat[start]))
+    if contraction_hi is not None:
+        gap_lo = _dn1(1.0 - contraction_hi)
+        if gap_lo > 0.0:
+            err_global = min(err_global, _up1(float(np.max(residual)) / gap_lo))
+        # One additional sparse solve keeps a near-goal residual from
+        # overwhelming a small desirability far from the goal.
+        correction_vec = np.maximum(0.0, lu.solve(residual))
+        if not np.all(np.isfinite(correction_vec)):
+            return -np.inf, np.inf
+        _, mc_hi = _nonnegative_csr_action_bounds(matrix, matrix_lo, matrix_hi, correction_vec)
+        residual = np.maximum(0.0, np.nextafter(np.nextafter(residual + mc_hi, np.inf) - correction_vec, np.inf))
+        err_component = _up1(float(correction_vec[start])
+                             + _up1(_up1(float(np.max(residual)) / kappa_lo) * float(time_hat[start])))
+        err_global = min(err_global, err_component)
+    err = err_global
+    return _dn1(float(value[start]) - err), _up1(float(value[start]) + err)
+
+
+def _needs_precision(interval, endpoints):
+    lo, hi = interval
+    return (not math.isfinite(lo) or not math.isfinite(hi)
+            or hi - lo > 1e-7 * max(1.0, abs(lo), abs(hi))
+            or any(lo < endpoint < hi for endpoint in endpoints))
+
+
+def _mp_true_value_interval(rows, states, gm, q, lam, phi, start, optimal, reference=None):
+    """Verify a high-precision proposal using directed interval residuals."""
+    from mpmath import mp
+    from mpmath.ctx_iv import MPIntervalContext
+    from mpmath.libmp import from_float, mpf_cmp, round_ceiling, round_floor, to_float
+
+    n = len(states)
+    # Use sparse refinement for larger systems. The float64 factorization is
+    # only a preconditioner and contributes nothing to the proof.
+    local = np.full(len(gm), -1, dtype=int)
+    local[states] = np.arange(n)
+    iv = MPIntervalContext()
+    iv.dps = 100
+    iv_lam = iv.mpf(float(lam))
+    matrix_rows = []
+    b = []
+    for i, state in enumerate(states):
+        a, e = rows.indptr[i:i+2]
+        cols = rows.indices[a:e]
+        probabilities = [iv.mpf(float(x)) for x in rows.data[a:e]]
+        if optimal:
+            gamma = iv.exp(-iv.mpf(float(q[state])) / iv_lam)
+            coefficients = [gamma * p for p in probabilities]
+            b.append(sum((p for p, j in zip(coefficients, cols) if gm[j]), iv.mpf(0)))
+        else:
+            mass = sum(probabilities, iv.mpf(0))
+            coefficients = [p / mass for p in probabilities]
+            kl = sum((p * iv.ln(p / iv.mpf(float(base))) for p, base in zip(coefficients, reference[a:e])), iv.mpf(0))
+            b.append(iv.mpf(float(q[state])) + iv_lam * kl)
+        matrix_rows.append([(int(local[j]), p) for j, p in zip(cols, coefficients) if local[j] >= 0])
+
+    with mp.workdps(100):
+        def midpoint(x):
+            return mp.mpf(x.mid._mpi_[0])
+
+        def action(values, i):
+            return sum((coeff * values[j] for j, coeff in matrix_rows[i]), iv.mpf(0))
+
+        try:
+            if n <= 64:
+                system = mp.eye(n)
+                for i, edges in enumerate(matrix_rows):
+                    for j, p in edges:
+                        system[i, j] -= midpoint(p)
+                proposal = list(mp.lu_solve(system, [midpoint(x) for x in b]))
+                t = list(mp.lu_solve(system, [1] * n))
+            else:
+                ri, ci, data = [], [], []
+                for i, edges in enumerate(matrix_rows):
+                    for j, p in edges:
+                        ri.append(i)
+                        ci.append(j)
+                        data.append(float(midpoint(p)))
+                matrix = sp.csc_matrix((data, (ri, ci)), shape=(n, n))
+                lu = spla.splu(sp.eye(n, format="csc") - matrix)
+                t = [mp.mpf(float(x)) for x in lu.solve(np.ones(n))]
+                proposal = [mp.mpf(float(x)) for x in lu.solve(np.array([float(midpoint(x)) for x in b]))]
+                for _ in range(2):
+                    iv_proposal = [iv.make_mpf((x._mpf_, x._mpf_)) for x in proposal]
+                    residual = np.array([float(midpoint(b[i] + action(iv_proposal, i) - iv_proposal[i])) for i in range(n)])
+                    proposal = [x + mp.mpf(float(d)) for x, d in zip(proposal, lu.solve(residual))]
+        except (ZeroDivisionError, RuntimeError, ValueError):
+            return -np.inf, np.inf
+
+        if any(not mp.isfinite(ti) or ti <= 0 for ti in t) or any(not mp.isfinite(x) for x in proposal):
+            return -np.inf, np.inf
+        iv_time = [iv.make_mpf((x._mpf_, x._mpf_)) for x in t]
+        iv_val = [iv.make_mpf((x._mpf_, x._mpf_)) for x in proposal]
+        kappa = min((iv_time[i] - action(iv_time, i)).a for i in range(n))
+        if kappa <= 0:
+            return -np.inf, np.inf
+        residual = max(abs(b[i] + action(iv_val, i) - iv_val[i]).b for i in range(n))
+        err = (residual * iv_time[start] / kappa).b
+        bound = iv_val[start] + iv.mpf([-1, 1]) * err
+        if optimal:
+            if bound.a <= 0:
+                return -np.inf, np.inf
+            bound = -iv_lam * iv.ln(bound)
+        bound += iv.mpf(float(phi))
+        def directed_float(raw, upward):
+            try:
+                result = to_float(raw, rnd=round_ceiling if upward else round_floor)
+            except OverflowError:
+                result = math.copysign(np.inf, -1.0 if raw[0] else 1.0)
+            # Check the conversion again at the binary64 subnormal boundary.
+            cmp = mpf_cmp(from_float(result), raw)
+            if upward and cmp < 0:
+                return math.nextafter(result, np.inf)
+            if not upward and cmp > 0:
+                return math.nextafter(result, -np.inf)
+            return result
+
+        return directed_float(bound._mpi_[0], False), directed_float(bound._mpi_[1], True)
+
+
+@np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore")
+def certify_true_policy_value_interval(
+    env: UnknownDiscreteKLEnv, Pi_ext_csr, goal_mask, phi_goal, s0, *, endpoints=(),
+) -> Tuple[float, float]:
+    """Post-seal interval for the deployed policy, with exact row normalization."""
+    gm, P, q = _true_value_inputs(env, goal_mask, phi_goal, s0)
+    if gm[s0]:
+        return float(phi_goal), float(phi_goal)
+    ext = np.flatnonzero(~gm)
+    if Pi_ext_csr is None or Pi_ext_csr.shape != (len(ext), env.n_states):
+        return np.inf, np.inf
+    policy = Pi_ext_csr.tocsr(copy=True)
+    policy.sort_indices()
+    policy.eliminate_zeros()
+    if not policy.has_canonical_format:
+        raise ValueError("Sealed policy must have unique CSR entries.")
+    if np.any(~np.isfinite(policy.data)) or np.any(policy.data < 0.0):
+        return np.inf, np.inf
+    row_ids = np.repeat(ext, np.diff(policy.indptr))
+    support = sp.csr_matrix((np.ones(policy.nnz), (row_ids, policy.indices)), shape=P.shape)
+    if (support != support.multiply(P.astype(bool))).nnz:
+        return np.inf, np.inf
+    reached = breadth_first_order(support, s0, directed=True, return_predecessors=False)
+    states = np.sort(reached[~gm[reached]])
+    if not np.all(backward_reachable_mask(support, gm)[states]):
+        return np.inf, np.inf
+    rows = policy[np.searchsorted(ext, states)].tocsr()
+    row_r = np.repeat(np.arange(len(states)), np.diff(rows.indptr))
+    reference = np.asarray(P[states[row_r], rows.indices]).ravel()
+    start = int(np.searchsorted(states, s0))
+    degree = np.diff(rows.indptr)
+    starts = rows.indptr[:-1]
+    row_mass = np.add.reduceat(rows.data, starts)
+    if np.any(np.abs(row_mass - 1.0) > 1e-11):
+        return np.inf, np.inf
+    margin = (2.0 * degree + 4.0) * U_MACH_F64
+    mass_lo = np.nextafter(row_mass * (1.0 - margin), 0.0)
+    mass_hi = np.nextafter(row_mass * (1.0 + margin), np.inf)
+    prob_lo = np.nextafter(rows.data / mass_hi[row_r], 0.0)
+    prob_hi = np.minimum(1.0, np.nextafter(rows.data / mass_lo[row_r], np.inf))
+    prob = rows.data / row_mass[row_r]
+    raw_log_lo, raw_log_hi = _log_enclosure(rows.data)
+    mass_log_lo, mass_log_hi = _log_enclosure(mass_lo)[0], _log_enclosure(mass_hi)[1]
+    ref_log_lo, ref_log_hi = _log_enclosure(reference)
+    d_lo = np.nextafter(np.nextafter(raw_log_lo - mass_log_hi[row_r], -np.inf) - ref_log_hi, -np.inf)
+    d_hi = np.nextafter(np.nextafter(raw_log_hi - mass_log_lo[row_r], np.inf) - ref_log_lo, np.inf)
+    kl_lo = np.nextafter(np.where(d_lo < 0.0, prob_hi, prob_lo) * d_lo, -np.inf)
+    kl_hi = np.nextafter(np.where(d_hi >= 0.0, prob_hi, prob_lo) * d_hi, np.inf)
+    lo_pad = margin * np.add.reduceat(np.abs(kl_lo), starts) + degree * ETA_SUB_F64
+    hi_pad = margin * np.add.reduceat(np.abs(kl_hi), starts) + degree * ETA_SUB_F64
+    b_lo = np.nextafter(q[states] + np.nextafter(env.lam * np.nextafter(np.add.reduceat(kl_lo, starts) - lo_pad, -np.inf), -np.inf), -np.inf)
+    b_hi = np.nextafter(q[states] + np.nextafter(env.lam * np.nextafter(np.add.reduceat(kl_hi, starts) + hi_pad, np.inf), np.inf), np.inf)
+    def transient(values):
+        return sp.csr_matrix((values, rows.indices, rows.indptr), shape=rows.shape)[:, states].tocsr()
+
+    matrix = transient(prob)
+    lo, hi = _linear_value_enclosure(matrix, transient(prob_lo).data, transient(prob_hi).data,
+                                      b_lo, b_hi, 0.5 * b_lo + 0.5 * b_hi, start)
+    interval = _dn1(phi_goal + lo), _up1(phi_goal + hi)
+    if _needs_precision(interval, endpoints):
+        hp_lo, hp_hi = _mp_true_value_interval(rows, states, gm, q, env.lam, phi_goal, start, False, reference)
+        interval = max(interval[0], hp_lo), min(interval[1], hp_hi)
+    return interval
+
+
+@np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore")
+def certify_true_optimal_value_interval(
+    env: UnknownDiscreteKLEnv, goal_mask, phi_goal, s0, *, endpoints=(),
+) -> Tuple[float, float]:
+    """Post-seal Cole–Hopf interval from a certified true Bellman residual."""
+    gm, P, q = _true_value_inputs(env, goal_mask, phi_goal, s0)
+    if gm[s0]:
+        return float(phi_goal), float(phi_goal)
+    reachable = backward_reachable_mask(P, gm)
+    if not reachable[s0]:
+        return np.inf, np.inf
+    states = np.flatnonzero(reachable & ~gm)
+    rows = P[states].tocsr()
+    start = int(np.searchsorted(states, s0))
+    if np.any(q[states] <= 0.0):
+        raise ValueError("The true optimal interval requires positive transient costs.")
+    exp_arg = -q[states] / env.lam
+    gam_lo = _exp_nonpositive_enclosure(np.nextafter(exp_arg, -np.inf))[0]
+    gam_hi = _exp_nonpositive_enclosure(np.minimum(0.0, np.nextafter(exp_arg, np.inf)))[1]
+    row_ids = np.repeat(np.arange(len(states)), np.diff(rows.indptr))
+    m_lo = np.nextafter(gam_lo[row_ids] * rows.data, 0.0)
+    m_hi = np.nextafter(gam_hi[row_ids] * rows.data, np.inf)
+    b_lo, b_hi = _nonnegative_csr_action_bounds(rows, m_lo, m_hi, gm.astype(float))
+    # For exact stochastic rows this is at most exp(-q_min / lam).
+    # Enclose the actual stored row mass as well as the exponential.
+    _, discounted_mass_hi = _nonnegative_csr_action_bounds(rows, m_lo, m_hi, np.ones(len(gm)))
+    contraction_hi = float(np.max(discounted_mass_hi))
+    def transient(values):
+        return sp.csr_matrix((values, rows.indices, rows.indptr), shape=rows.shape)[:, states].tocsr()
+
+    matrix = transient(np.exp(exp_arg[row_ids]) * rows.data)
+    z_lo, z_hi = _linear_value_enclosure(matrix, transient(m_lo).data, transient(m_hi).data,
+                                          b_lo, b_hi, 0.5 * b_lo + 0.5 * b_hi, start, contraction_hi=contraction_hi)
+    interval = -np.inf, np.inf
+    if 0.0 < z_lo <= z_hi < np.inf:
+        log_lo = float(_log_enclosure(z_lo)[0])
+        log_hi = float(_log_enclosure(z_hi)[1])
+        interval = _dn1(phi_goal + _dn1(-env.lam * log_hi)), _up1(phi_goal + _up1(-env.lam * log_lo))
+    if _needs_precision(interval, endpoints):
+        hp_lo, hp_hi = _mp_true_value_interval(rows, states, gm, q, env.lam, phi_goal, start, True)
+        interval = max(interval[0], hp_lo), min(interval[1], hp_hi)
+    return interval
 
 
 def _greedy_box_row_max_weights(
@@ -1220,6 +1691,12 @@ def solve_multistep_optimistic_lower_bound(
     t0 = time.perf_counter()
     gm = np.asarray(goal_mask, dtype=bool)
     N = len(gm)
+    if rho_unobs_hi is not None:
+        rho_unobs_hi = np.asarray(rho_unobs_hi, dtype=float)
+        if (rho_unobs_hi.shape != (N,) or np.any(~np.isfinite(rho_unobs_hi))
+                or np.any((rho_unobs_hi < 0.0) | (rho_unobs_hi > 1.0))):
+            raise ValueError("rho_unobs_hi must be finite, in [0, 1], and of shape (N,).")
+
     if not (0 <= s0 < N) or not math.isfinite(lam) or lam <= 0.0 or not math.isfinite(q_min) or q_min <= 0.0 or not math.isfinite(phi_goal):
         return -float("inf"), {"status": "invalid_inputs", "eval_ms": 1000.0 * (time.perf_counter() - t0)}
     if support_csr.shape != (N, N) or P_lo_csr.shape != (N, N) or P_hi_csr.shape != (N, N):
@@ -1297,6 +1774,7 @@ def solve_multistep_optimistic_lower_bound(
     ref_obs_csr = obs_row_kl_table.P_hat_csr if use_kl_dual else obs_support_csr
     if ref_obs_csr is not None and (use_kl_dual or (rho_unobs_hi is not None and np.any(np.asarray(rho_unobs_hi)[ext_r] < 1.0))):
         T_obs_ext = ref_obs_csr[ext_r].tocsr()
+        T_obs_ext.eliminate_zeros()
         T_obs_ext.sort_indices()
         s_keys = row_ids * N + cols.astype(np.int64)
         o_r = np.repeat(np.arange(n_ext, dtype=np.int64), np.diff(T_obs_ext.indptr))
@@ -1305,8 +1783,18 @@ def solve_multistep_optimistic_lower_bound(
         if len(o_keys) > 0:
             locs = np.searchsorted(s_keys, o_keys)
             valid_l = (locs < len(s_keys)) & (s_keys[np.minimum(locs, len(s_keys) - 1)] == o_keys)
-            is_obs_edge[locs[valid_l]] = True
-        rho_r = np.zeros(n_ext, dtype=float) if rho_unobs_hi is None else np.asarray(rho_unobs_hi, dtype=float)[ext_r]
+            if not np.all(valid_l):
+                return _dn1(float(phi_goal) + float(q_lo[s0])), {
+                    "status": "observed_transition_outside_declared_support",
+                    "eval_ms": 1000.0 * (time.perf_counter() - t0),
+                }
+            is_obs_edge[locs] = True
+        if rho_unobs_hi is not None:
+            rho_r = rho_unobs_hi[ext_r]
+        elif getattr(obs_row_kl_table, "known_observed_support", False):
+            rho_r = np.logical_or.reduceat(~is_obs_edge, starts).astype(float)
+        else:
+            rho_r = np.ones(n_ext, dtype=float)
     else:
         is_obs_edge = None
         rho_r = None
@@ -1649,6 +2137,8 @@ def solve_kriging_green_robust_policy(
     lam: float,
     phi_goal: float = 0.0,
     improvement_rounds: int = 2,
+    *,
+    stop_on_stall: bool = True,
 ) -> dict:
     """Runs robust Bellman policy improvement on the active confidence table (`kg_row_table` when
     GoF passed and `s0` is backward-reachable on `kg_row_table`, else `tabular_table`), certifying
@@ -1771,7 +2261,9 @@ def solve_kriging_green_robust_policy(
                 tabular_table, kg_row_table, proposal, gm, phi_goal, s0, lam, outward_higham_certify=True
             )
             if not np.isfinite(u_prop) or u_prop >= res["hi"]:
-                break
+                if stop_on_stall:
+                    break
+                continue
             res["Pi_ext_csr"] = proposal
             res["hi"] = u_prop
             res["accepted_iterations"] += 1
@@ -1784,6 +2276,28 @@ def solve_kriging_green_robust_policy(
     return res
 
 
+def _candidate_breakdown(info):
+    return {
+        "q_global_hi": None, "nom_kl_hi": None, "term1_kl_hi": None, "term2_kl_hi": None,
+        "mis_kl_hi": None, "unobs_kl_hi": None, "sum_nu": None,
+        "U_tabular_row": info.get("U_row", np.inf),
+        "U_struct_row": info.get("U_row", np.inf), **info,
+    }
+
+
+def _query_timing(t0, lo_info, reused_lower):
+    policy_ms = 1000.0 * (time.perf_counter() - t0)
+    lower_ms = lo_info["lower_bound_ms"]
+    return {
+        "cache_key_sha256": lo_info["cache_key_sha256"],
+        "lower_bound_ms": lower_ms,
+        "policy_solve_ms": policy_ms,
+        "single_query_ms": lower_ms + policy_ms,
+        "amortized_query_ms": policy_ms + 0.5 * lower_ms,
+        "query_ms": policy_ms if reused_lower else lower_ms + policy_ms,
+    }
+
+
 class KrigingGreenSPQLPlanner:
     """Unified Option B Planner supporting ALL 5 transparent regimes across BOTH Full-Resolution
     and Spectral Portal Quotient (`Coarse-SPQL`) planning at identical failure budget `delta = 0.05`:
@@ -1791,10 +2305,14 @@ class KrigingGreenSPQLPlanner:
       - `"regime_0_tabular_multistep"`: Matched local-support multi-step Tabular `Row-KL cap CP + KT-Cost`.
       - `"regime_b1_graph_green"`: Coordinate-Free Screened-Poisson Graph-Green Cost + Tabular `Row-KL cap CP`
         (anytime-valid adaptive when a verified split freezes `GraphGreenBasis` before Phase-2 `dataset`).
+        The default active-row cost residual allowance is 0.032.
       - `"regime_b2_track2a"`: Spatial Kriging-Green Joint Cost & Drift under `known_local_support`
         (`F_0`-predictable `h_ref` + IEEE-754 certified Nystrom cost tail).
       - `"regime_b2_track2b"`: Spatial Kriging-Green Joint Cost & Drift under `unknown_support_local_radius`
         (Prefix-Frozen Conditional-IIA on a verified split and a publicly declared support radius).
+
+    GoF can falsify the structural model using logged data. It cannot certify
+    structural assumptions on unvisited states.
     """
 
     def __init__(
@@ -1822,7 +2340,7 @@ class KrigingGreenSPQLPlanner:
         self_base_logit: float = -1.75,
         trans_kernel_kind: Optional[str] = None,
         trans_lengthscale: Optional[float] = None,
-        B_theta: float = 2.0,
+        B_theta: Optional[float] = None,
         eps_logit_inf: Optional[float] = None,
         prior_sigma0: float = 0.40,
         prior_sigma0_self: float = 0.50,
@@ -1845,6 +2363,31 @@ class KrigingGreenSPQLPlanner:
         self.lam = float(dataset.lam)
         self.q_min = float(dataset.q_min)
         self.N = int(dataset.n_states)
+        self.invalid_support_detected = False
+        coords_array = np.asarray(coords, dtype="<f8") if coords is not None else None
+        if coords_array is not None and coords_array.ndim != 2:
+            raise ValueError("coords must have shape (N, dim).")
+        self.effective_config = {
+            "regime": regime, "dim": int(coords_array.shape[1]) if coords_array is not None else None,
+            "B_q": None, "eps_trunc_q": None, "cost_kernel_kind": None, "cost_lengthscale": None,
+            "n_cost_basis": None, "B_theta": None, "eps_logit_inf": None, "trans_kernel_kind": None,
+            "trans_lengthscale": None, "n_drift_landmarks": None, "n_self_landmarks": None,
+            "self_base_logit": None, "prior_sigma0": None, "prior_sigma0_self": None,
+            "r_max": float(r_max) if r_max is not None else None, "delta": self.delta,
+            "eps_tol": self.eps_tol, "max_rooms": int(max_rooms), "max_degree_bound": int(max_degree_bound),
+            "enable_gof_gate": bool(enable_gof_gate),
+        }
+        if split_dataset is not None:
+            self.effective_config["prefix_frac"] = split_dataset.warmup_budget_steps / self.full_dataset.total_steps
+        self.dataset_sha256 = _json_sha256([
+            _dataset_sha256(self.dataset), _dataset_sha256(self.warmup_dataset), _dataset_sha256(self.full_dataset),
+        ])
+        known_tabular_alias = regime == "regime_0_tabular_multistep_known"
+        radius_tabular_alias = regime == "regime_0_tabular_multistep_radius"
+        if known_tabular_alias and known_support_csr is None:
+            raise ValueError("The known-support comparator requires known_support_csr.")
+        if radius_tabular_alias and (coords is None or r_max is None or known_support_csr is not None):
+            raise ValueError("The radius comparator requires coords and r_max without known_support_csr.")
 
         delta_cost = 0.5 * self.delta
         delta_trans = 0.5 * self.delta
@@ -1869,7 +2412,7 @@ class KrigingGreenSPQLPlanner:
             if regime == "regime_b1_graph_green":
                 self._setup_tabular_lower_support(None, known_support_csr, None)
 
-        elif regime == "regime_0_tabular_multistep":
+        elif regime == "regime_0_tabular_multistep" or known_tabular_alias or radius_tabular_alias:
             # Matched multi-step tabular comparator (`Closes Finding 12`):
             # If local radius support without known_support_csr is used, reserve 5% of delta_trans for zero-count martingale!
             use_radius_only = (known_support_csr is None) and (coords is not None) and (r_max is not None)
@@ -1901,6 +2444,12 @@ class KrigingGreenSPQLPlanner:
             et_b1 = float(eps_trunc_q) if eps_trunc_q is not None else 0.032
             self.graph_basis = build_graph_green_basis(
                 warmup_dataset.trans_counts, n_basis=p_b1, kappa=0.15, power_s=1.5, laplacian_mode="combinatorial_obs"
+            )
+            self.effective_config.update(
+                n_cost_basis=p_b1, n_cost_basis_realized=int(self.graph_basis.Psi.shape[1]),
+                B_q=bq_b1, eps_trunc_q=et_b1, cost_kernel_kind="graph_green",
+                b1_active_row_eps_trunc_q=et_b1, b1_graph_kappa=0.15, b1_graph_power_s=1.5,
+                cost_lam_reg=1.0,
             )
             # On states unvisited during basis construction (`~active_mask`), Psi[i] == 0 -> exact range budget sigma_q!
             sigma_q_b1 = _up1(0.5 * (float(dataset.q_max) - float(dataset.q_min)))
@@ -1959,13 +2508,13 @@ class KrigingGreenSPQLPlanner:
                 k_tr = trans_kernel_kind if trans_kernel_kind is not None else "rbf"
                 ell_tr = float(trans_lengthscale) if trans_lengthscale is not None else 0.42
                 eps_l = float(eps_logit_inf) if eps_logit_inf is not None else 0.015
-                b_th_eff = 1.4 if B_theta == 2.0 else float(B_theta)
+                b_th_eff = 1.4 if B_theta is None else float(B_theta)
             else:
                 p_dr = int(n_drift_landmarks) if n_drift_landmarks is not None else 16
                 k_tr = trans_kernel_kind if trans_kernel_kind is not None else "rbf"
                 ell_tr = float(trans_lengthscale) if trans_lengthscale is not None else 0.48
                 eps_l = float(eps_logit_inf) if eps_logit_inf is not None else 0.028
-                b_th_eff = 1.3 if B_theta == 2.0 else float(B_theta)
+                b_th_eff = 1.3 if B_theta is None else float(B_theta)
 
             track_name = "known_local_support" if regime == "regime_b2_track2a" else "unknown_support_local_radius"
             trans_inf_ds = self.full_dataset if regime == "regime_b2_track2a" else dataset
@@ -1983,6 +2532,16 @@ class KrigingGreenSPQLPlanner:
             )
             self.tabular_table = self.trans_cert.tabular_row_table
             self.kg_row_table = self.trans_cert.kg_row_table
+            self.effective_config.update(
+                B_q=bq_b2, eps_trunc_q=et_b2, cost_kernel_kind=k_cost, cost_lengthscale=ell_cost,
+                n_cost_basis=p_cost, n_cost_basis_realized=int(self.spatial_cost_basis.Psi.shape[1]),
+                B_theta=b_th_eff, eps_logit_inf=eps_l, trans_kernel_kind=k_tr, trans_lengthscale=ell_tr,
+                n_drift_landmarks=p_dr, n_self_landmarks=int(n_self_landmarks),
+                self_base_logit=float(self_base_logit), prior_sigma0=float(prior_sigma0),
+                prior_sigma0_self=float(prior_sigma0_self), cost_lam_reg=1.0, kernel_c0_sq=0.25,
+                effective_max_degree_bound=int(self.tabular_table.max_degree_bound),
+            )
+            self.invalid_support_detected = self.trans_cert.invalid_support_detected
             # Finding 09: Discard falsified local support cleanly -> 1-step tabular lower bound!
             if self.trans_cert.invalid_support_detected:
                 self.lower_support_csr = None
@@ -2057,6 +2616,20 @@ class KrigingGreenSPQLPlanner:
             self.A_map_kg = None
             self.map_portal_chan = None
 
+        coords_hash = None
+        if coords_array is not None:
+            coords_hash = _json_sha256([
+                list(coords_array.shape), hashlib.sha256(coords_array.tobytes()).hexdigest(),
+            ])
+        support_hash = None
+        if known_support_csr is not None:
+            support = known_support_csr.tocsr(copy=True)
+            support.sum_duplicates()
+            support.eliminate_zeros()
+            support.data[:] = 1.0
+            support_hash = _json_sha256([list(support.shape), _canonical_policy_sha256(support)])
+        self.effective_config.update(coords_sha256=coords_hash, known_support_sha256=support_hash)
+        self.config_sha256 = _json_sha256(self.effective_config)
         self.offline_init_ms = 1000.0 * (time.perf_counter() - t0)
 
     def _setup_tabular_lower_support(
@@ -2071,7 +2644,10 @@ class KrigingGreenSPQLPlanner:
         if known_support_csr is not None:
             S_cand = known_support_csr
         elif coords is not None and r_max is not None:
-            S_cand = build_local_radius_support_csr(np.asarray(coords, dtype=float), float(r_max))
+            try:
+                S_cand = build_local_radius_support_csr(np.asarray(coords, dtype=float), float(r_max))
+            except ArithmeticError:
+                self.invalid_support_detected = True
 
         if S_cand is not None:
             S_csr = S_cand.tocsr().copy()
@@ -2094,10 +2670,33 @@ class KrigingGreenSPQLPlanner:
                 self.lower_rho_unobs = rho_s
                 return
 
+        if S_cand is not None:
+            self.invalid_support_detected = True
         self.lower_support_csr = None
         self.lower_P_lo_csr = None
         self.lower_P_hi_csr = None
         self.lower_rho_unobs = None
+
+    def _lower_cache_key(self, s0, goal_mask, phi_goal, include_row_kl_bound):
+        if goal_mask.shape != (self.N,):
+            raise ValueError("Invalid goal_mask shape.")
+        goal_hash = hashlib.sha256(goal_mask.tobytes()).hexdigest()
+        return _json_sha256([
+            self.config_sha256, self.dataset_sha256, int(s0), goal_hash,
+            repr(float(phi_goal)), bool(include_row_kl_bound),
+        ])
+
+    def _resolve_lower_cache(self, precomputed_lower, s0, goal_mask, phi_goal, include_row_kl_bound):
+        if precomputed_lower is None:
+            return self.certify_lower_bounds_pair(s0, goal_mask, phi_goal, bool(include_row_kl_bound))
+        if include_row_kl_bound is None:
+            # Historically a supplied result selected its own lower-bound
+            # mode. An explicit mode still has to match the sealed result.
+            include_row_kl_bound = precomputed_lower.get("include_row_kl_bound", False)
+        expected = self._lower_cache_key(s0, goal_mask, phi_goal, include_row_kl_bound)
+        if precomputed_lower.get("cache_key_sha256") != expected:
+            raise ValueError("precomputed_lower cache key mismatch for this planner and query.")
+        return precomputed_lower
 
     def certify_lower_bounds_pair(
         self,
@@ -2110,16 +2709,24 @@ class KrigingGreenSPQLPlanner:
         (multi-step Row-KL weak-dual lower bound), returning `L = max(L_direct, L_row)` on the shared event.
         """
         gm = np.asarray(goal_mask, dtype=bool)
+        t0 = time.perf_counter()
+        cache_key = self._lower_cache_key(s0, gm, phi_goal, include_row_kl_bound)
+
+        def result(L, direct, row, status):
+            return {"L": L, "L_direct": direct, "L_row": row, "status": status,
+                    "cache_key_sha256": cache_key, "include_row_kl_bound": bool(include_row_kl_bound),
+                    "lower_bound_ms": 1000.0 * (time.perf_counter() - t0)}
+
         if bool(gm[s0]):
-            return {"L": float(phi_goal), "L_direct": float(phi_goal), "L_row": float(phi_goal), "status": "goal_at_start"}
+            return result(float(phi_goal), float(phi_goal), float(phi_goal), "goal_at_start")
 
         if self.lower_support_csr is None:
             from learned_portal_phase3.row_confidence_study.run_fixed_data_row_confidence_study import same_event_value_lower_bound
             table = self.tabular_table
-            if self.regime == "regime_b2_track2b" and self.trans_cert.gof_reason == "track2b_requires_public_r_max":
+            if self.regime == "regime_b2_track2b" and self.trans_cert.invalid_support_detected:
                 table = replace(table, q_lo=self.cost_cert.q_lo_kt)
             lo_1 = same_event_value_lower_bound(table, gm, s0, self.lam, phi_goal=phi_goal)
-            return {"L": lo_1, "L_direct": lo_1, "L_row": lo_1, "status": "same_event_1step_fallback"}
+            return result(lo_1, lo_1, lo_1, "same_event_1step_fallback")
 
         # Finding 06: Only omit unobserved subset cap when kg_row_table is active on Track 2A (`rho == 0` everywhere)!
         has_pos_rho = self.lower_rho_unobs is not None and bool(np.any(self.lower_rho_unobs > 0.0))
@@ -2188,7 +2795,7 @@ class KrigingGreenSPQLPlanner:
             lo_row = lo_direct
 
         lo_best = max(lo_direct, lo_row)
-        return {"L": lo_best, "L_direct": lo_direct, "L_row": lo_row, "status": diag_d["status"]}
+        return result(lo_best, lo_direct, lo_row, diag_d["status"])
 
     def certify_lower_bound(self, s0: int, goal_mask: np.ndarray, phi_goal: float = 0.0) -> Tuple[float, dict]:
         pair = self.certify_lower_bounds_pair(s0, goal_mask, phi_goal=phi_goal, include_row_kl_bound=False)
@@ -2286,14 +2893,16 @@ class KrigingGreenSPQLPlanner:
         m_cap: int = 256,
         polish_rounds: int = 0,
         precomputed_lower: Optional[dict] = None,
-        include_row_kl_lower: bool = False,
+        include_row_kl_lower: Optional[bool] = None,
     ) -> dict:
         """Synthesizes certified Spectral Portal Quotient (`Coarse-SPQL`) policies on both `A_pes_KG`
         and `A_map_KG` (`Pi_KG_MAP`), certifying both via `U_global` and `U_row` and selecting the
         tightest certified candidate purely by observable upper bound `U`!
         """
-        t0 = time.perf_counter()
         gm = np.asarray(goal_mask, dtype=bool)
+        lo_info = self._resolve_lower_cache(precomputed_lower, s0, gm, phi_goal, include_row_kl_lower)
+        t0 = time.perf_counter()
+        eff_imp_rounds = int(polish_rounds)
         if bool(gm[s0]):
             return {
                 "Pi_ext_csr": None, "Pi_row_csr": None, "Pi_row_cand_csr": None, "Pi_map_csr": None,
@@ -2305,12 +2914,12 @@ class KrigingGreenSPQLPlanner:
                 "width": 0.0, "width_row": 0.0, "within_eps_tol": True,
                 "active_portal_dofs": 0, "full_portal_dofs": self.pes_portal_chan.n_g,
                 "query_lu_rhs": 0, "solver_status": "goal_at_start",
-                "query_ms": 1000.0 * (time.perf_counter() - t0),
+                "U_tabular_row": float(phi_goal), "U_struct_row": float(phi_goal),
+                "info_row": {}, "info_map": {},
+                "effective_polish_rounds": 0,
+                **_query_timing(t0, lo_info, precomputed_lower is not None),
             }
 
-        lo_info = precomputed_lower if precomputed_lower is not None else self.certify_lower_bounds_pair(
-            s0, gm, phi_goal=phi_goal, include_row_kl_bound=include_row_kl_lower
-        )
         lo_cert = lo_info["L"]
         lo_direct = lo_info["L_direct"]
         lo_row = lo_info["L_row"]
@@ -2318,13 +2927,13 @@ class KrigingGreenSPQLPlanner:
         Pi_pes, act_dofs, lu_rhs = self._synthesize_coarse_on_channel(
             self.pes_portal_chan, self.M_pes_kg, s0, gm, phi_goal, max_rounds, m_cap
         )
-        if Pi_pes is not None and polish_rounds > 0:
+        if Pi_pes is not None and eff_imp_rounds > 0:
             pol_r = solve_kriging_green_robust_policy(
-                self.tabular_table, self.kg_row_table, Pi_pes, gm, s0, self.lam, phi_goal=phi_goal, improvement_rounds=polish_rounds
+                self.tabular_table, self.kg_row_table, Pi_pes, gm, s0, self.lam, phi_goal=phi_goal, improvement_rounds=eff_imp_rounds
             )
             Pi_pes = pol_r["Pi_ext_csr"]
 
-        u_pes_best, info_pes = (
+        u_pes_best, info_row = (
             evaluate_global_coupled_policy_upper_bound(
                 self.tabular_table, self.cost_cert, self.trans_cert, Pi_pes, gm, float(phi_goal), s0, self.lam
             )
@@ -2354,13 +2963,16 @@ class KrigingGreenSPQLPlanner:
         else:
             Pi_out = Pi_pes
             u_cert = u_pes_best
-            u_glob = info_pes["U_global"]
+            u_glob = info_row["U_global"]
             u_status = "certified_coarse_spql_kg" if np.isfinite(u_cert) else "certificate_unavailable"
             sel_cand = "row_robust"
 
-        u_row_best = min(info_pes["U_row"], info_map["U_row"])
-        Pi_row_best = Pi_pes if info_pes["U_row"] <= info_map["U_row"] else Pi_map
+        u_row_best = min(info_row["U_row"], info_map["U_row"])
+        Pi_row_best = Pi_pes if info_row["U_row"] <= info_map["U_row"] else Pi_map
 
+        info_row = _candidate_breakdown(info_row)
+        info_map = _candidate_breakdown(info_map)
+        selected_info = info_map if sel_cand == "map" else info_row
         width = float(np.nextafter(u_cert - lo_cert, np.inf)) if (np.isfinite(u_cert) and np.isfinite(lo_cert) and u_cert > lo_cert) else (0.0 if u_cert == lo_cert else float("inf"))
         width_row = float(np.nextafter(u_row_best - lo_row, np.inf)) if (np.isfinite(u_row_best) and np.isfinite(lo_row) and u_row_best > lo_row) else float("inf")
 
@@ -2392,7 +3004,12 @@ class KrigingGreenSPQLPlanner:
             "full_portal_dofs": self.pes_portal_chan.n_g,
             "query_lu_rhs": lu_rhs,
             "solver_status": u_status,
-            "query_ms": 1000.0 * (time.perf_counter() - t0),
+            "U_tabular_row": selected_info["U_tabular_row"],
+            "U_struct_row": selected_info["U_struct_row"],
+            "info_row": info_row,
+            "info_map": info_map,
+            "effective_polish_rounds": eff_imp_rounds,
+            **_query_timing(t0, lo_info, precomputed_lower is not None),
         }
 
     def solve_full_resolution_policy(
@@ -2400,16 +3017,18 @@ class KrigingGreenSPQLPlanner:
         s0: int,
         goal_mask: np.ndarray,
         phi_goal: float = 0.0,
-        improvement_rounds: int = 2,
+        improvement_rounds: Optional[int] = None,
         precomputed_lower: Optional[dict] = None,
-        include_row_kl_lower: bool = False,
+        include_row_kl_lower: Optional[bool] = None,
     ) -> dict:
         """Synthesizes BOTH the row-robust Full-Resolution policy (`Pi_row`) AND the clean Kriging
         point-estimate Cole-Hopf policy (`Pi_KG_MAP`, via `_synthesize_clean_mmatrix_policy`!),
         certifying both via `U_global` and `U_row` and selecting purely by observable `U`!
         """
-        t0 = time.perf_counter()
         gm = np.asarray(goal_mask, dtype=bool)
+        lo_info = self._resolve_lower_cache(precomputed_lower, s0, gm, phi_goal, include_row_kl_lower)
+        t0 = time.perf_counter()
+        eff_imp_rounds = (1 if self.N >= 5000 else 2) if improvement_rounds is None else int(improvement_rounds)
         if bool(gm[s0]):
             return {
                 "Pi_ext_csr": None, "Pi_row_csr": None, "Pi_row_cand_csr": None, "Pi_map_csr": None,
@@ -2420,21 +3039,20 @@ class KrigingGreenSPQLPlanner:
                 "L": float(phi_goal), "L_direct": float(phi_goal), "L_row": float(phi_goal),
                 "width": 0.0, "width_row": 0.0, "within_eps_tol": True,
                 "solver_status": "goal_at_start",
-                "query_ms": 1000.0 * (time.perf_counter() - t0),
+                "U_tabular_row": float(phi_goal), "U_struct_row": float(phi_goal),
+                "info_row": {}, "info_map": {},
+                "effective_improvement_rounds": 0,
+                **_query_timing(t0, lo_info, precomputed_lower is not None),
             }
 
-        lo_info = precomputed_lower if precomputed_lower is not None else self.certify_lower_bounds_pair(
-            s0, gm, phi_goal=phi_goal, include_row_kl_bound=include_row_kl_lower
-        )
         lo_cert = lo_info["L"]
         lo_direct = lo_info["L_direct"]
         lo_row = lo_info["L_row"]
 
-        eff_imp_rounds = 1 if self.N >= 5000 and improvement_rounds == 2 else int(improvement_rounds)
         Pi_anc, _, _ = _synthesize_clean_mmatrix_policy(self.P_lo_policy_csr, self.q_hi, self.lam, gm, s0)
         rob = solve_kriging_green_robust_policy(
             self.tabular_table, self.kg_row_table, Pi_anc, gm, s0, self.lam,
-            phi_goal=phi_goal, improvement_rounds=eff_imp_rounds,
+            phi_goal=phi_goal, improvement_rounds=eff_imp_rounds, stop_on_stall=improvement_rounds is None,
         )
         Pi_row = rob["Pi_ext_csr"]
         if Pi_row is not None and (self.cost_cert is not None or self.trans_cert is not None):
@@ -2471,6 +3089,9 @@ class KrigingGreenSPQLPlanner:
         u_row_only = min(info_row["U_row"], info_map["U_row"])
         Pi_row_only = Pi_row if info_row["U_row"] <= info_map["U_row"] else Pi_map
 
+        info_row = _candidate_breakdown(info_row)
+        info_map = _candidate_breakdown(info_map)
+        selected_info = info_map if sel_cand == "map" else info_row
         width = float(np.nextafter(u_cert - lo_cert, np.inf)) if (np.isfinite(u_cert) and np.isfinite(lo_cert) and u_cert > lo_cert) else (0.0 if u_cert == lo_cert else float("inf"))
         width_row = float(np.nextafter(u_row_only - lo_row, np.inf)) if (np.isfinite(u_row_only) and np.isfinite(lo_row) and u_row_only > lo_row) else float("inf")
 
@@ -2499,5 +3120,11 @@ class KrigingGreenSPQLPlanner:
             "width_row": width_row,
             "within_eps_tol": bool(width <= self.eps_tol),
             "solver_status": u_status,
-            "query_ms": 1000.0 * (time.perf_counter() - t0),
+            "U_tabular_row": selected_info["U_tabular_row"],
+            "U_struct_row": selected_info["U_struct_row"],
+            "info_row": info_row,
+            "info_map": info_map,
+            "effective_improvement_rounds": eff_imp_rounds,
+            "improvement_proposals_evaluated": rob["iterations"],
+            **_query_timing(t0, lo_info, precomputed_lower is not None),
         }

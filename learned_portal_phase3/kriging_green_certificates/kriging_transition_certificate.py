@@ -671,6 +671,7 @@ def _project_ellipsoid_on_edge_table(
         dist_ab = _pairwise_whitened_distances(U_grp, err_u_grp)
 
         p_hat_grp = probs_hat[e_grid]
+        nominal_underflow = np.any(p_hat_grp < np.finfo(float).tiny, axis=1)
         max_err_u_row = np.amax(err_u_grp, axis=1)
 
         U_tilde = U_grp - np.mean(U_grp, axis=1, keepdims=True)
@@ -694,7 +695,10 @@ def _project_ellipsoid_on_edge_table(
         )
         delta_rows_cert_hi[r_kd] = delta_row_hi
         psi_up = _psi_self_concordant_hi(delta_row_hi)
-        eff_curv_hi = np.minimum(lam_bohn, np.nextafter(psi_up * lam_loc, float("inf")))
+        with np.errstate(invalid="ignore", over="ignore", under="ignore"):
+            local_curv_hi = np.nextafter(psi_up * lam_loc, np.inf)
+        use_local = ~nominal_underflow & np.isfinite(local_curv_hi)
+        eff_curv_hi = np.where(use_local, np.minimum(lam_bohn, local_curv_hi), lam_bohn)
         r_param = np.nextafter(0.5 * (R_ell * R_ell) * eff_curv_hi, float("inf"))
         if eps_f > 0.0 or eps_kl_eff > 0.0:
             r_tot = np.nextafter(r_param + eps_f * np.sqrt(2.0 * r_param) + eps_kl_eff, float("inf"))
@@ -791,8 +795,11 @@ def _project_ellipsoid_on_edge_table(
         raw_breg = np.exp(np.minimum(log_plo_breg, 0.0)) * (1.0 - 4.0 * U_MACH_F64)
         p_lo_breg = np.where(raw_breg > 0.0, np.maximum(0.0, np.nextafter(raw_breg, 0.0)), 0.0)
 
-        p_lo_model[e_grid] = np.maximum(p_lo_pair, p_lo_breg)
-        p_hi_model[e_grid] = np.minimum(p_hi_pair, p_hi_tan)
+        # The pairwise logit envelopes use every model edge. Avoid the
+        # nominal-mean tightening and nominal Row-KL table on underflow rows.
+        p_lo_model[e_grid] = np.where(nominal_underflow[:, None], p_lo_pair, np.maximum(p_lo_pair, p_lo_breg))
+        p_hi_model[e_grid] = np.where(nominal_underflow[:, None], p_hi_pair, np.minimum(p_hi_pair, p_hi_tan))
+        r_model[r_kd[nominal_underflow]] = np.inf
 
     return p_lo_model, p_hi_model, r_model, delta_rows_cert_hi
 
@@ -865,6 +872,7 @@ def build_kriging_transition_certificate(
         warmup_dataset = None
         tab_ds = full_dataset_for_tabular if full_dataset_for_tabular is not None else dataset
 
+    invalid_radius_support = False
     if support_track == "known_local_support":
         if known_support_csr is None:
             raise ValueError("Track 2A ('known_local_support') requires explicit known_support_csr.")
@@ -882,10 +890,14 @@ def build_kriging_transition_certificate(
         delta_row_kl = 0.30 * float(delta_trans)
         delta_cp = 0.20 * float(delta_trans)
         delta_unobs = 0.05 * float(delta_trans)
-        S_csr = (
-            build_local_radius_support_csr(X, r_max=float(r_max))
-            if r_max is not None else sp.eye(N, format="csr")
-        )
+        try:
+            S_csr = (
+                build_local_radius_support_csr(X, r_max=float(r_max))
+                if r_max is not None else sp.eye(N, format="csr")
+            )
+        except ArithmeticError:
+            invalid_radius_support = True
+            S_csr = sp.eye(N, format="csr")
     else:
         raise ValueError(f"Unknown support_track: {support_track}")
 
@@ -934,6 +946,8 @@ def build_kriging_transition_certificate(
             invalid_support_detected=not keep_support,
         )
 
+    if invalid_radius_support:
+        return tabular_fallback("unverified_radius_support", keep_support=False)
     if support_track == "unknown_support_local_radius" and r_max is None:
         return tabular_fallback("track2b_requires_public_r_max", keep_support=False)
 
@@ -1121,7 +1135,8 @@ def build_kriging_transition_certificate(
     delta_ball_rows_hi = np.nextafter(_up1(theta_hat_mahal + float(B_theta)) * omega0_rows, float("inf"))
 
     min_inv_s0 = float(np.min(inv_sigma0_diag))
-    c_rows = np.where(vis_m_mask, 0.85, 0.0)
+    fisher_rows = vis_m_mask & ~np.logical_or.reduceat(probs_hat < np.finfo(float).tiny, m_starts)
+    c_rows = np.where(fisher_rows, 0.85, 0.0)
     c_curv = 0.0
     L_P: Optional[np.ndarray] = None
     sigma_min_LP_lo = 0.0
@@ -1192,7 +1207,7 @@ def build_kriging_transition_certificate(
             u_whitened_err = u_err_cand
             c_curv = float(np.average(c_rows[vis_m_mask], weights=v_model_eff[vis_m_mask])) if np.any(vis_m_mask) else 0.0
             break
-        c_rows = np.where(vis_m_mask, 0.96 * np.minimum(c_rows, c_allowed), 0.0)
+        c_rows = np.where(fisher_rows, 0.96 * np.minimum(c_rows, c_allowed), 0.0)
     else:
         c_curv = 0.0
         L_P = np.diag(np.sqrt(inv_sigma0_diag))
