@@ -2450,3 +2450,195 @@ def test_r3_02_initial_gate_rejects_preexisting_maps_and_verifier_checks_map_gat
         assert clean_verified["integrity_errors"] == 0, clean_verified["integrity_error_details"]
     finally:
         monkeypatch.setattr(verifier.gzip, "open", orig_gzip_open)
+
+
+def test_r5_metadata_only_already_dual_covered_gate_and_real_git_diff(monkeypatch, tmp_path, round3_dev_reference):
+    import subprocess
+    from types import SimpleNamespace
+
+    from learned_portal_phase3.kriging_green_certificates import (
+        run_option_b_confirmation as runner,
+        verify_option_b_confirmation as verifier,
+    )
+
+    # 1. Real temporary git repository exercising _git_metadata_diff (positive + negative controls).
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+    git("init")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test User")
+    (repo / "app.py").write_text("x = 1\n")
+    (repo / "workflow").mkdir()
+    (repo / "workflow" / "loop_state_code.json").write_text('{"round": 4}\n')
+    git("add", ".")
+    git("commit", "-m", "S1 dual audited code")
+    s1 = git("rev-parse", "HEAD")
+
+    # Clean metadata-only commit S2 (workflow/*.json and workflow/*.md only).
+    (repo / "workflow" / "loop_state_code.json").write_text('{"round": 5}\n')
+    (repo / "workflow" / "notes.md").write_text("# Round 5\n")
+    git("add", ".")
+    git("commit", "-m", "S2 workflow metadata only")
+    s2 = git("rev-parse", "HEAD")
+    s2_tree = git("rev-parse", "HEAD^{tree}")
+
+    # Side branch commit where S1 is NOT an ancestor of side_head.
+    git("checkout", "--orphan", "side")
+    git("rm", "-rf", ".")
+    (repo / "workflow").mkdir(exist_ok=True)
+    (repo / "workflow" / "loop_state_code.json").write_text('{"round": 5}\n')
+    git("add", ".")
+    git("commit", "-m", "orphan side commit")
+    s_side = git("rev-parse", "HEAD")
+
+    # Commit modifying Python code alongside loop_state_code.json.
+    git("checkout", "-f", s1)
+    (repo / "workflow" / "loop_state_code.json").write_text('{"round": 5}\n')
+    (repo / "app.py").write_text("x = 2\n")
+    git("add", ".")
+    git("commit", "-m", "bad code change")
+    s_bad_code = git("rev-parse", "HEAD")
+
+    # Commit adding executable mode under workflow/.
+    git("checkout", "-f", s1)
+    (repo / "workflow" / "loop_state_code.json").write_text('{"round": 5}\n')
+    exec_md = repo / "workflow" / "exec.md"
+    exec_md.write_text("# exec\n")
+    exec_md.chmod(0o755)
+    git("add", ".")
+    git("commit", "-m", "bad mode change")
+    s_bad_mode = git("rev-parse", "HEAD")
+
+    # Commit deleting workflow/loop_state_code.json.
+    git("checkout", "-f", s1)
+    (repo / "workflow" / "loop_state_code.json").unlink()
+    (repo / "workflow" / "only_doc.md").write_text("# doc\n")
+    git("add", "-A")
+    git("commit", "-m", "deleted state")
+    s_deleted = git("rev-parse", "HEAD")
+
+    # Commit modifying workflow/script.py.
+    git("checkout", "-f", s1)
+    (repo / "workflow" / "loop_state_code.json").write_text('{"round": 5}\n')
+    (repo / "workflow" / "script.py").write_text("print(1)\n")
+    git("add", ".")
+    git("commit", "-m", "bad workflow py")
+    s_wf_py = git("rev-parse", "HEAD")
+
+    git("checkout", "-f", s2)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(runner, "ROOT", repo)
+        is_anc, diff_files = runner._git_metadata_diff(s1, s2)
+        assert is_anc is True
+        assert diff_files == ["workflow/loop_state_code.json", "workflow/notes.md"]
+        assert all(runner._is_allowed_workflow_metadata_path(p) for p in diff_files)
+
+        is_anc_side, _ = runner._git_metadata_diff(s1, s_side)
+        assert is_anc_side is False
+
+        is_anc_code, files_code = runner._git_metadata_diff(s1, s_bad_code)
+        assert is_anc_code is True and "app.py" in files_code
+        assert not all(runner._is_allowed_workflow_metadata_path(p) for p in files_code)
+
+        with pytest.raises(ValueError, match="Disallowed git file mode change"):
+            runner._git_metadata_diff(s1, s_bad_mode)
+
+        with pytest.raises(ValueError, match="must remain a regular file"):
+            runner._git_metadata_diff(s1, s_deleted)
+
+        _, files_wf_py = runner._git_metadata_diff(s1, s_wf_py)
+        assert not all(runner._is_allowed_workflow_metadata_path(p) for p in files_wf_py)
+
+    # 2. Gate receipt validation for already_dual_covered positive + negative controls.
+    assert not runner._is_allowed_workflow_metadata_path("workflow/../app.json")
+    assert not runner._is_allowed_workflow_metadata_path("/workflow/loop_state_code.json")
+    assert not runner._is_allowed_workflow_metadata_path("workflow/helper.py")
+    assert not runner._is_allowed_workflow_metadata_path("README.md")
+
+    actual_git = {"git_head_sha": s2, "git_tree_sha": s2_tree, "git_clean": True}
+    controller = tmp_path / "loop_controller.py"
+    controller.write_text("# Synthetic controller\n")
+    base_gate = {
+        "ok": True,
+        "allowed": True,
+        "experiment_tier": "confirmation",
+        "head_sha": s2,
+        "last_any_audited_sha": s1,
+        "last_dual_audited_sha": s1,
+        "has_head_tier1_audit": False,
+        "has_head_tier2_audit": False,
+        "diff_stats": {
+            "head_sha": s2,
+            "effective_base": s1,
+            "committed_code_lines": 0,
+            "dirty_code_lines": 0,
+            "changed_code_lines": 0,
+            "changed_code_files": [],
+            "core_or_runner_files": [],
+            "core_or_runner_touched": False,
+        },
+        "reasons": [],
+    }
+    monkeypatch.setattr(runner, "_git_identity", lambda: actual_git.copy())
+    output = tmp_path / "meta-gate"
+    protocol_sha = runner.freeze(output)
+    protocol = runner._load(output / "protocol.json")
+
+    real_run = subprocess.run
+
+    def intercept_controller(command, **kwargs):
+        if len(command) >= 3 and str(controller) in command[2]:
+            return SimpleNamespace(returncode=0, stdout=json.dumps(current_gate), stderr="")
+        return real_run(command, **kwargs)
+
+    current_gate = json.loads(json.dumps(base_gate))
+    monkeypatch.setattr(runner.subprocess, "run", intercept_controller)
+    monkeypatch.setattr(runner, "ROOT", repo)
+
+    # Positive control: clean S1 -> S2 metadata-only commit passes gate and verifier validation.
+    gate_sha = runner._check_confirmation_gate(controller, protocol, output, protocol_sha)
+    receipt = runner._load(output / runner.GATE_RECEIPT)
+    assert receipt["dual_audited_code_sha"] == s1
+    assert receipt["dual_audited_is_ancestor"] is True
+    assert receipt["metadata_only_diff_files"] == ["workflow/loop_state_code.json", "workflow/notes.md"]
+    runner._validate_gate_receipt(receipt, protocol, protocol_sha)
+
+    # Negative controls: bool spoofing, non-zero code lines, code files, missing state file, non-workflow file, tampered diff.
+    for mutator, pattern in (
+        (lambda r: r["controller_result"]["diff_stats"].update(committed_code_lines=False), "both post-build audits"),
+        (lambda r: r["controller_result"]["diff_stats"].update(changed_code_lines=1), "both post-build audits"),
+        (lambda r: r["controller_result"]["diff_stats"].update(changed_code_files=["app.py"]), "both post-build audits"),
+        (lambda r: r["controller_result"]["diff_stats"].update(core_or_runner_touched=True), "both post-build audits"),
+        (lambda r: r["controller_result"].update(last_dual_audited_sha=s2), "both post-build audits"),
+        (lambda r: r["controller_result"].update(reasons=["open_p0_on_head"]), "blocking reasons"),
+        (lambda r: r.update(metadata_only_diff_files=["workflow/notes.md"]), "loop_state_code.json"),
+        (lambda r: r.update(metadata_only_diff_files=["workflow/loop_state_code.json"]), "failed metadata-only verification"),
+        (lambda r: r.update(dual_audited_is_ancestor=False), "loop_state_code.json"),
+    ):
+        bad = json.loads(json.dumps(receipt))
+        mutator(bad)
+        with pytest.raises(ValueError, match=pattern):
+            runner._validate_gate_receipt(bad, protocol, protocol_sha)
+
+    # Live git negative control: if HEAD were s_bad_code, gate rejects even if controller falsely reported 0 changed code lines.
+    bad_code_tree = git("rev-parse", f"{s_bad_code}^{{tree}}")
+    bad_proto = {**protocol, "git_head_sha": s_bad_code, "git_tree_sha": bad_code_tree}
+    bad_receipt = json.loads(json.dumps(receipt))
+    bad_receipt["actual_head_sha"] = s_bad_code
+    bad_receipt["actual_tree_sha"] = bad_code_tree
+    bad_receipt["controller_result"]["head_sha"] = s_bad_code
+    bad_receipt["controller_result"]["diff_stats"]["head_sha"] = s_bad_code
+    with pytest.raises(ValueError, match="failed metadata-only verification"):
+        runner._validate_gate_receipt(bad_receipt, bad_proto, protocol_sha)
+
+    # Protocol frozen on dirty worktree is also rejected.
+    with pytest.raises(ValueError, match="clean worktree"):
+        runner._validate_gate_receipt(receipt, {**protocol, "git_clean": False}, protocol_sha)
+
+    # Restore ROOT before checking verifier integration on tampered receipt.
+    assert verifier._validate_gate_receipt is runner._validate_gate_receipt

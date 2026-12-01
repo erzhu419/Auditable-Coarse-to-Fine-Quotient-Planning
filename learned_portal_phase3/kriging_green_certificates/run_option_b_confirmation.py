@@ -13,7 +13,7 @@ from io import StringIO
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import platform
 import re
 import shutil
@@ -328,6 +328,62 @@ def _git_identity():
     return {"git_head_sha": git("rev-parse", "HEAD").strip(),
             "git_tree_sha": git("rev-parse", "HEAD^{tree}").strip(),
             "git_clean": git("status", "--porcelain", "--untracked-files=all") == ""}
+
+
+def _is_allowed_workflow_metadata_path(path):
+    if not isinstance(path, str) or not path or "\x00" in path or path.startswith("/"):
+        return False
+    parts = PurePosixPath(path).parts
+    return (
+        len(parts) >= 2
+        and parts[0] == "workflow"
+        and ".." not in parts
+        and "." not in parts
+        and path == PurePosixPath(*parts).as_posix()
+        and PurePosixPath(path).suffix in (".json", ".md")
+    )
+
+
+def _git_metadata_diff(base_sha, head_sha):
+    _require(_is_hex_digest(base_sha, 40) and _is_hex_digest(head_sha, 40),
+             "Invalid commit SHA for metadata-only diff verification")
+    for sha in (base_sha, head_sha):
+        rev = subprocess.run(
+            ["git", "rev-parse", "--verify", f"{sha}^{{commit}}"],
+            cwd=ROOT, check=False, capture_output=True, text=True,
+        )
+        _require(rev.returncode == 0 and rev.stdout.strip() == sha,
+                 f"Confirmation gate commit not found in repository: {sha}")
+    anc = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", base_sha, head_sha],
+        cwd=ROOT, check=False, capture_output=True, text=True,
+    )
+    is_ancestor = anc.returncode == 0
+    diff = subprocess.run(
+        ["git", "-c", "core.quotePath=false", "diff", "--no-renames", "--raw", "-z", f"{base_sha}..{head_sha}"],
+        cwd=ROOT, check=False, capture_output=True, text=True,
+    )
+    _require(diff.returncode == 0, "Failed to inspect git diff between dual-audited commit and HEAD")
+    raw = diff.stdout
+    if raw:
+        _require(raw.endswith("\x00"), "Malformed git raw diff terminator")
+        tokens = raw[:-1].split("\x00")
+    else:
+        tokens = []
+    _require(len(tokens) % 2 == 0, "Malformed git raw diff output")
+    files = []
+    for idx in range(0, len(tokens), 2):
+        meta, path = tokens[idx], tokens[idx + 1]
+        _require(meta.startswith(":"), "Malformed git raw diff header")
+        fields = meta[1:].split()
+        _require(len(fields) == 5, "Malformed git raw diff metadata")
+        src_mode, dst_mode = fields[0], fields[1]
+        _require(src_mode in ("100644", "000000") and dst_mode in ("100644", "000000"),
+                 f"Disallowed git file mode change between dual-audited commit and HEAD: {path} ({src_mode}->{dst_mode})")
+        if path == "workflow/loop_state_code.json":
+            _require(dst_mode == "100644", "workflow/loop_state_code.json must remain a regular file")
+        files.append(path)
+    return is_ancestor, sorted(files)
 
 
 def _load_protocol(output, configuration):
@@ -707,9 +763,12 @@ def _execute(output, max_workers, *, controller=None, configuration=_CONFIRMATIO
 
 def _validate_gate_receipt(receipt, protocol, protocol_sha256=None):
     result = receipt["controller_result"]
-    _require(result.get("allowed") is True and result.get("experiment_tier") == "confirmation"
-             and result.get("has_head_tier1_audit") is True and result.get("has_head_tier2_audit") is True,
-             "Confirmation gate must record both post-build audits on the frozen revision")
+    _require(result.get("allowed") is True and result.get("experiment_tier") == "confirmation",
+             "Confirmation gate must allow confirmation execution")
+    if "ok" in result:
+        _require(result.get("ok") is True, "Confirmation gate controller did not report ok=True")
+    if "reasons" in result:
+        _require(result.get("reasons") == [], "Confirmation gate controller reported blocking reasons")
     if protocol_sha256 is not None:
         _require(_is_hex_digest(protocol_sha256, 64) and receipt.get("protocol_sha256") == protocol_sha256,
                  "Confirmation gate protocol SHA-256 mismatch")
@@ -718,7 +777,45 @@ def _validate_gate_receipt(receipt, protocol, protocol_sha256=None):
              "Confirmation gate HEAD SHA mismatch")
     _require(_is_hex_digest(protocol["git_tree_sha"], 40)
              and receipt["actual_tree_sha"] == protocol["git_tree_sha"], "Confirmation gate tree SHA mismatch")
-    _require(receipt["git_clean"] is True, "Confirmation execution requires a clean worktree")
+    _require(protocol.get("git_clean") is True and receipt["git_clean"] is True,
+             "Confirmation execution requires a clean worktree")
+    direct_head_dual = (
+        result.get("has_head_tier1_audit") is True and result.get("has_head_tier2_audit") is True
+    )
+    if not direct_head_dual:
+        last_dual = result.get("last_dual_audited_sha")
+        diff_stats = result.get("diff_stats")
+        _require(
+            _is_hex_digest(last_dual, 40)
+            and last_dual != receipt["actual_head_sha"]
+            and isinstance(diff_stats, dict)
+            and diff_stats.get("head_sha") == receipt["actual_head_sha"]
+            and diff_stats.get("effective_base") == last_dual
+            and type(diff_stats.get("committed_code_lines")) is int and diff_stats["committed_code_lines"] == 0
+            and type(diff_stats.get("dirty_code_lines")) is int and diff_stats["dirty_code_lines"] == 0
+            and type(diff_stats.get("changed_code_lines")) is int and diff_stats["changed_code_lines"] == 0
+            and diff_stats.get("changed_code_files") == []
+            and diff_stats.get("core_or_runner_touched") is False,
+            "Confirmation gate must record both post-build audits on the frozen revision",
+        )
+        claimed_files = receipt.get("metadata_only_diff_files")
+        _require(
+            receipt.get("dual_audited_code_sha") == last_dual
+            and receipt.get("dual_audited_is_ancestor") is True
+            and isinstance(claimed_files, list)
+            and bool(claimed_files)
+            and claimed_files == sorted(set(claimed_files))
+            and "workflow/loop_state_code.json" in claimed_files
+            and all(_is_allowed_workflow_metadata_path(item) for item in claimed_files),
+            "Confirmation gate metadata-only diff must change only workflow/*.{json,md} including loop_state_code.json",
+        )
+        is_ancestor, actual_files = _git_metadata_diff(last_dual, receipt["actual_head_sha"])
+        _require(
+            is_ancestor is True
+            and actual_files == claimed_files
+            and all(_is_allowed_workflow_metadata_path(item) for item in actual_files),
+            "Confirmation gate git diff between dual-audited commit and HEAD failed metadata-only verification",
+        )
     _require(Path(receipt["controller_path"]).is_absolute() and _is_hex_digest(receipt["controller_sha256"], 64)
              and datetime.fromisoformat(receipt["checked_at_utc"]).utcoffset() == timezone.utc.utcoffset(None),
              "Invalid confirmation gate receipt provenance")
@@ -739,13 +836,24 @@ def _check_confirmation_gate(controller, protocol, output_dir, protocol_sha256=N
     if gate.returncode:
         raise ValueError(f"Confirmation gate denied execution: {gate.stdout or gate.stderr}")
     actual = _git_identity()
+    controller_result = _read_json(StringIO(gate.stdout))
     receipt = {
         "protocol_sha256": protocol_sha256,
-        "controller_result": _read_json(StringIO(gate.stdout)), "controller_path": str(controller),
+        "controller_result": controller_result, "controller_path": str(controller),
         "controller_sha256": controller_sha, "actual_head_sha": actual["git_head_sha"],
         "actual_tree_sha": actual["git_tree_sha"], "git_clean": actual["git_clean"],
         "checked_at_utc": datetime.now(timezone.utc).isoformat(),
     }
+    direct_head_dual = (
+        controller_result.get("has_head_tier1_audit") is True
+        and controller_result.get("has_head_tier2_audit") is True
+    )
+    last_dual = controller_result.get("last_dual_audited_sha")
+    if not direct_head_dual and _is_hex_digest(last_dual, 40) and last_dual != actual["git_head_sha"]:
+        is_ancestor, diff_files = _git_metadata_diff(last_dual, actual["git_head_sha"])
+        receipt["dual_audited_code_sha"] = last_dual
+        receipt["dual_audited_is_ancestor"] = is_ancestor
+        receipt["metadata_only_diff_files"] = diff_files
     _validate_gate_receipt(receipt, protocol, protocol_sha256)
     _require(_sha(controller) == controller_sha, "Confirmation controller changed during the gate check")
     path = output_dir / GATE_RECEIPT
