@@ -1,0 +1,24 @@
+{
+  "study": "Option B Kriging-Green Cross-State Structural Certificates — Fresh Independent 8-Map E2 Confirmation",
+  "s1_dual_audited_sha": "7a103e9bdfb3a5e0eabdb8eb1557dfce1ab4f905",
+  "s1_tree_sha": "42e024debbdd6613662b8810440bb2eedc3be28a",
+  "s2_metadata_head_sha": "c5b61d43bfb27a8ad65ef1ef74f3ff5e2f6ba857",
+  "s2_tree_sha": "f87f75ad5daf6e691c3d159c5bd1d67a38be0f79",
+  "worktree_path": "/tmp/acfqp_confirm_c5b61d4",
+  "output_dir": "/home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/retained_evidence/green_kriging_option_b_e2_confirmation_fresh8",
+  "protocol_sha256": "f5f744e85d2fb067376198f29449b49bede5bce64c588194912ae19ad0f31c91",
+  "protocol_pinned_at_utc": "2026-12-01T18:00:25Z",
+  "gate_receipt_sha256": "3243e86673eb6f6ef6d7c10bfdd43669a43770b1b9c7f42a2f8b786ac7baad9c",
+  "sealed_manifest_sha256": "51952d72c6f20ea459a35afa2c013279696ffb726444d050bf69cda15aa53f1a",
+  "post_execute_pinned_at_utc": "2026-12-01T18:38:00Z",
+  "first_verify_exit_code": 0,
+  "first_verify_stdout": "PASS",
+  "first_verify_completed_at_utc": "2026-12-01T18:51:46Z",
+  "summary_verified_sha256": "d012f963a689303eac91d2dabaaeb5f88e45f18fbc9ee0c009f8c4a1f02c2bb6",
+  "report_confirmation_md_sha256": "72b5f0e635520dc7434549fca928e822bf7af24da90146c5b0646df5229c7383",
+  "total_oracle_check_counts": {
+    "PASS": 43968,
+    "UNDECIDED": 0,
+    "VIOLATION": 0
+  }
+}
