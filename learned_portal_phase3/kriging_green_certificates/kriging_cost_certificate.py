@@ -218,8 +218,23 @@ def compute_kriging_cost_bounds(
 
     if nystrom_tail_sd is not None:
         tau_arr = np.asarray(nystrom_tail_sd, dtype=float)
-        if tau_arr.shape != (N,) or np.any(~np.isfinite(tau_arr)) or np.any(tau_arr < 0.0):
-            raise ValueError("nystrom_tail_sd must be a non-negative finite array of shape (N,).")
+        if tau_arr.shape != (N,) or np.any(np.isnan(tau_arr)) or np.any(tau_arr < 0.0):
+            raise ValueError("nystrom_tail_sd must be a non-negative array of shape (N,).")
+        if np.any(np.isposinf(tau_arr)):
+            q_lo = q_lo_kt if intersect_tabular_kt else np.full(N, q_min)
+            q_hi = q_hi_kt if intersect_tabular_kt else np.full(N, q_max)
+            return KrigingCostCertificate(
+                n_states=N, n_basis=p, delta_cost_total=float(delta_cost),
+                delta_cost_kg=delta_kg, delta_cost_kt=delta_kt, lam_reg=float(lam_reg),
+                B_q=float(B_q), eps_trunc_q=float(eps_trunc_q), sigma_q=sigma_q,
+                logdet_ratio_hi=np.inf, beta_noise_hi=np.inf,
+                q_hat_kg=np.full(N, q_mid), radius_kg=np.full(N, np.inf),
+                q_lo_kg=np.full(N, q_min), q_hi_kg=np.full(N, q_max),
+                q_lo_kt=q_lo_kt, q_hi_kt=q_hi_kt, q_lo=q_lo.copy(), q_hi=q_hi.copy(),
+                gof_passed=False, gof_fallback_triggered=True, gof_reason="unverified_nystrom_basis",
+                gof_n_empty_state_intersections=0, gof_max_patch_z_ratio=0.0,
+                build_ms=1000.0 * (time.perf_counter() - t0),
+            )
         eps_vec = np.nextafter(np.nextafter(float(B_q) * tau_arr, float("inf")) + base_eps, float("inf"))
     else:
         eps_vec = base_eps

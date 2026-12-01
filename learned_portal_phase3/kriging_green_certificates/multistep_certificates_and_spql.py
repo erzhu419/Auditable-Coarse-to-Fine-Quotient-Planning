@@ -32,6 +32,7 @@ import os
 for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
     os.environ[_k] = "1"
 
+from dataclasses import replace
 import hashlib
 import math
 import time
@@ -68,11 +69,12 @@ from learned_portal_phase3.spql_core import (
     higham_verify_upper_subsolution,
 )
 from .basis_and_priors import (
+    ChronologicalSplitDataset,
+    _require_independent_datasets,
+    _scaled_l2_bounds,
     build_graph_green_basis,
     build_local_radius_support_csr,
     build_spatial_kriging_basis,
-    combine_chronological_datasets,
-    compute_median_observed_step,
 )
 from .kriging_cost_certificate import KrigingCostCertificate, compute_kriging_cost_bounds
 from .kriging_transition_certificate import (
@@ -715,7 +717,9 @@ def evaluate_global_coupled_policy_upper_bound(
         + p_tot * ETA_SUB_F64
     )
     v_g, vg_solve_err = solve_whitened_with_residual_bound(trans_cert.L_P, g_nu, sv_lo)
-    vg_norm_hi = _up2(float(np.linalg.norm(v_g)) + float(vg_solve_err[0]) + float(np.linalg.norm(g_nu_err)) / sv_lo)
+    _, vg_norm = _scaled_l2_bounds(v_g)
+    _, g_err_norm = _scaled_l2_bounds(g_nu_err)
+    vg_norm_hi = _up2(float(vg_norm) + float(vg_solve_err[0]) + float(g_err_norm) / sv_lo)
     term1_kl_hi = _up2(float(lam) * _up1(trans_cert.ellipsoid_radius_R * vg_norm_hi))
 
     # (2c) Second-order coupled curvature remainder (`Closes Finding 10b & 10c`: forward-residual Weyl enclosure!)
@@ -756,18 +760,18 @@ def evaluate_global_coupled_policy_upper_bound(
     )
 
     L_P = trans_cert.L_P
-    abs_LP = np.abs(L_P)
 
     def _whitened_lmax_hi(S_mat: np.ndarray, frob_err_S: float) -> float:
         if not np.all(np.isfinite(S_mat)):
             return float("inf")
-        Y1 = la.solve_triangular(L_P, S_mat, lower=True)
-        res1_pad = ((p_tot + 4.0) * U_MACH_F64) * float(la.norm(abs_LP @ np.abs(Y1), ord="fro")) + (p_tot * p_tot) * ETA_SUB_F64
-        res1_frob = _up2(float(la.norm((L_P @ Y1) - S_mat, ord="fro")) + res1_pad)
-
-        Y2 = la.solve_triangular(L_P, Y1.T, lower=True)
-        res2_pad = ((p_tot + 4.0) * U_MACH_F64) * float(la.norm(abs_LP @ np.abs(Y2), ord="fro")) + (p_tot * p_tot) * ETA_SUB_F64
-        res2_frob = _up2(float(la.norm((L_P @ Y2) - Y1.T, ord="fro")) + res2_pad)
+        Y1, err1 = solve_whitened_with_residual_bound(L_P, S_mat, sv_lo)
+        if np.any(~np.isfinite(err1)):
+            return np.inf
+        Y2, err2 = solve_whitened_with_residual_bound(L_P, Y1.T, sv_lo)
+        if np.any(~np.isfinite(err2)):
+            return np.inf
+        _, solve1_frob = _scaled_l2_bounds(err1)
+        _, solve2_frob = _scaled_l2_bounds(err2)
 
         Y2_sym = 0.5 * (Y2 + Y2.T)
         asym_err = 0.5 * float(la.norm(Y2 - Y2.T, ord="fro"))
@@ -778,7 +782,8 @@ def evaluate_global_coupled_policy_upper_bound(
         orth_res = float(la.norm((Q_y.T @ Q_y) - np.eye(p_tot), ord="fro"))
         eig_pad = _up2((eig_res + orth_res * lmax_raw) / max(0.5, 1.0 - orth_res))
 
-        tot_w_err = _up2((frob_err_S + res1_frob) / (sv_lo * sv_lo) + res2_frob / sv_lo + asym_err + eig_pad)
+        scaled_err = _up1(_up1(frob_err_S / sv_lo) / sv_lo)
+        tot_w_err = _up2(scaled_err + _up1(float(solve1_frob) / sv_lo) + float(solve2_frob) + asym_err + eig_pad)
         return _up2(lmax_raw + tot_w_err)
 
     lmax_nu_hi = min(_whitened_lmax_hi(S_sc, err_sc), _whitened_lmax_hi(S_bohn, err_bohn))
@@ -961,16 +966,13 @@ def _weak_dual_row_kl_max_weights(
     for `w_j = exp(-(V_j - v_min_i) / lam) in [0, 1]`.
     """
     n_rows = len(states_r)
-    if n_rows == 0:
-        return np.zeros(0, dtype=float)
+    out = np.ones(n_rows, dtype=float)
     P_sub = obs_table.P_hat_csr[states_r].tocsr()
     deg = np.diff(P_sub.indptr)
     r_vec = (obs_table.kl_radii_hi if outward_round else obs_table.kl_radii)[states_r]
-
-    out = np.ones(n_rows, dtype=float)
     valid = (deg > 0) & np.isfinite(r_vec) & (r_vec >= 0.0)
     if not np.any(valid):
-        return (out, None, None) if return_primal_obs else out
+        return (out, None) if return_primal_obs else out
 
     v_idx = np.flatnonzero(valid)
     P_v = P_sub[v_idx].tocsr()
@@ -1127,22 +1129,30 @@ def _doob_equilibrated_policy_value_in_v_space(
     n_ext = len(ext_idx)
     if n_ext == 0:
         return np.zeros(0, dtype=float)
-    gam_hi = np.exp(-q_lo_ext / float(lam))
-    M_all = sp.diags(gam_hi) @ P_sel_ext
-    M_xx = M_all[:, ext_idx].tocoo()
-    b_g = np.asarray(M_all[:, gm].sum(axis=1)).ravel()
+    P = P_sel_ext.tocoo()
+    pos = P.data > 0.0
+    rows, cols = P.row[pos], P.col[pos]
+    log_m = np.log(P.data[pos]) - (q_lo_ext / float(lam))[rows]
+    finite = np.isfinite(log_m)
+    rows, cols, log_m = rows[finite], cols[finite], log_m[finite]
+    to_goal = gm[cols]
+    log_b = np.full(n_ext, -np.inf)
+    np.logaddexp.at(log_b, rows[to_goal], log_m[to_goal])
 
-    src = np.flatnonzero(b_g > 0.0)
+    src = np.flatnonzero(np.isfinite(log_b))
     if len(src) == 0:
-        return np.full(n_ext, float("inf"), dtype=float)
+        return np.full(n_ext, np.inf)
 
-    pos_m = M_xx.data > 0.0
-    r_m = M_xx.col[pos_m].astype(np.int64)
-    c_m = M_xx.row[pos_m].astype(np.int64)
-    w_m = np.maximum(-np.log(M_xx.data[pos_m]), 1e-14)
+    ext_loc = np.full(len(gm), -1, dtype=np.int64)
+    ext_loc[ext_idx] = np.arange(n_ext)
+    on_ext = ext_loc[cols] >= 0
+    r_m = ext_loc[cols[on_ext]]
+    c_m = rows[on_ext]
+    log_m_ext = log_m[on_ext]
+    w_m = np.maximum(-log_m_ext, 1e-14)
     r_s = np.full(len(src), n_ext, dtype=np.int64)
-    c_s = src.astype(np.int64)
-    w_s = np.maximum(-np.log(b_g[src]), 1e-14)
+    c_s = src
+    w_s = np.maximum(-log_b[src], 1e-14)
 
     G_rev = sp.csr_matrix(
         (np.concatenate([w_m, w_s]), (np.concatenate([r_m, r_s]), np.concatenate([c_m, c_s]))),
@@ -1155,21 +1165,18 @@ def _doob_equilibrated_policy_value_in_v_space(
         return V_out
 
     ell_f = ell[fin]
-    M_ff = M_all[fin, :][:, ext_idx[fin]].tocoo()
-    pos_f = M_ff.data > 0.0
-    rf = M_ff.row[pos_f]
-    cf = M_ff.col[pos_f]
-    log_arg = np.log(M_ff.data[pos_f]) - ell_f[cf] + ell_f[rf]
+    fin_loc = np.full(n_ext, -1, dtype=np.int64)
+    fin_loc[fin] = np.arange(len(fin))
+    on_fin = (fin_loc[c_m] >= 0) & (fin_loc[r_m] >= 0)
+    rf, cf = fin_loc[c_m[on_fin]], fin_loc[r_m[on_fin]]
+    log_arg = log_m_ext[on_fin] - ell_f[cf] + ell_f[rf]
     keep = log_arg > -700.0
     M_tilde = sp.csr_matrix(
         (np.exp(np.minimum(log_arg[keep], 1.0)), (rf[keep], cf[keep])),
         shape=(len(fin), len(fin)),
     )
-    b_f = b_g[fin]
-    b_tilde = np.zeros(len(fin), dtype=float)
-    pos_b = b_f > 0.0
-    log_b = np.log(b_f[pos_b]) + ell_f[pos_b]
-    b_tilde[pos_b] = np.where(log_b > -700.0, np.exp(np.minimum(log_b, 1.0)), 0.0)
+    log_b_scaled = log_b[fin] + ell_f
+    b_tilde = np.exp(np.minimum(log_b_scaled, 1.0))
 
     Sys = (sp.eye(len(fin), format="csr") - M_tilde).tocsc()
     try:
@@ -1532,7 +1539,7 @@ def _synthesize_clean_mmatrix_policy(
     M_mat.sort_indices()
     if bool(gm[s0]):
         return None, None, M_mat
-    reach_all = backward_reachable_mask(M_mat, gm)
+    reach_all = backward_reachable_mask(P_policy_csr, gm)
     if not bool(reach_all[s0]):
         return None, None, M_mat
 
@@ -1566,83 +1573,70 @@ def _synthesize_clean_mmatrix_policy(
         Pi_csr = build_log_scaled_policy_csr(M_mat, z_sub, gm)
         return Pi_csr, z_sub, M_mat
 
-    # Underflow-free & path-multiplicity-free V-space Cole-Hopf Newton/Howard Policy Iteration fallback!
-    P_sub_r = P_policy_csr[ext_r].tocsr()
-    P_sub_r.sum_duplicates()
-    P_sub_r.eliminate_zeros()
-    P_sub_r.sort_indices()
-    s_p = np.asarray(P_sub_r.sum(axis=1)).ravel()
-    V_r = _doob_equilibrated_policy_value_in_v_space(P_sub_r, q_arr[ext_r], gm, ext_r, float(lam))
-    V_full = np.full(N, float("inf"), dtype=float)
+    # Compute the V-space solution on positive passive support.
+    P_ext = P_policy_csr[ext].tocsr()
+    P_ext.sum_duplicates()
+    P_ext.eliminate_zeros()
+    active = reach_all[ext]
+    P_active = P_ext[active].tocsr()
+    P_active.data[P_active.data <= 0.0] = 0.0
+    P_active.eliminate_zeros()
+    V_r = _doob_equilibrated_policy_value_in_v_space(P_active, q_arr[ext_r], gm, ext_r, float(lam))
+    if not np.all(np.isfinite(V_r)):
+        return None, None, M_mat
+
+    V_full = np.full(N, np.inf)
     V_full[gm] = 0.0
     V_full[ext_r] = V_r
+    starts = P_active.indptr[:-1]
+    row_ids = np.repeat(np.arange(len(ext_r)), np.diff(P_active.indptr))
+    log_p = np.log(P_active.data)
+    q_scaled = q_arr[ext_r] / float(lam)
+    for iteration in range(11):
+        # The row-constant -q/lam cancels from the normalized policy.
+        log_w = log_p - V_full[P_active.indices] / float(lam)
+        max_log_w = np.maximum.reduceat(log_w, starts)
+        if np.any(~np.isfinite(max_log_w)):
+            return None, None, M_mat
+        rel_w = np.exp(log_w - max_log_w[row_ids])
+        sum_w = np.add.reduceat(rel_w, starts)
+        pi_data = rel_w / sum_w[row_ids]
+        bellman_v = float(lam) * (q_scaled - (max_log_w + np.log(sum_w)))
+        residual = np.max(np.abs(bellman_v - V_r)) / float(lam)
+        if math.isfinite(residual) and residual <= 1e-6:
+            break
+        if iteration == 10:
+            return None, None, M_mat
 
-    if np.all(s_p > 0.0) and np.all(np.isfinite(V_r)):
-        P_bar_r = (sp.diags(1.0 / s_p) @ P_sub_r).tocsr()
-        q_eff_r = np.maximum(0.0, q_arr[ext_r] - float(lam) * np.log(s_p))
-        starts_p = P_bar_r.indptr[:-1]
-        r_ids_p = np.repeat(np.arange(len(ext_r), dtype=np.int64), np.diff(P_bar_r.indptr))
-        log_p_bar = np.log(np.maximum(P_bar_r.data, 1e-300))
-        for _ in range(10):
-            v_nb_p = V_full[P_bar_r.indices]
-            lw = np.where(np.isfinite(v_nb_p), log_p_bar - (v_nb_p / float(lam)), -float("inf"))
-            mx_lw = np.maximum.reduceat(lw, starts_p)
-            ew = np.where(np.isfinite(lw) & np.isfinite(mx_lw[r_ids_p]), np.exp(np.maximum(-745.0, lw - mx_lw[r_ids_p])), 0.0)
-            sum_ew = np.add.reduceat(ew, starts_p)
-            if np.any(sum_ew <= 0.0):
-                break
-            pi_r_dat = ew / sum_ew[r_ids_p]
-            kl_r_e = np.where(pi_r_dat > 0.0, pi_r_dat * (np.log(np.maximum(pi_r_dat, 1e-300)) - log_p_bar), 0.0)
-            c_r_vec = q_eff_r + float(lam) * np.maximum(0.0, np.add.reduceat(kl_r_e, starts_p))
-            Pi_iter = sp.csr_matrix((pi_r_dat, P_bar_r.indices.copy(), P_bar_r.indptr.copy()), shape=P_bar_r.shape)
-            Pi_iter_rr = Pi_iter[:, ext_r].tocsr()
-            Sys_v = (sp.eye(len(ext_r), format="csr") - Pi_iter_rr).tocsc()
-            try:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore")
-                    v_sol = spla.spsolve(Sys_v, c_r_vec)
-            except Exception:
-                break
-            if (not np.all(np.isfinite(v_sol))) or np.any(v_sol < -1e-7):
-                break
-            v_nxt = np.maximum(0.0, v_sol)
-            chg_v = float(np.max(np.abs(v_nxt - V_r)))
-            V_r = v_nxt
-            V_full[ext_r] = V_r
-            if chg_v <= 1e-11 * (1.0 + float(np.max(V_r))):
-                break
+        pos_pi = pi_data > 0.0
+        kl_terms = np.zeros_like(pi_data)
+        kl_terms[pos_pi] = pi_data[pos_pi] * (np.log(pi_data[pos_pi]) - log_p[pos_pi])
+        step_cost = q_arr[ext_r] + float(lam) * np.add.reduceat(kl_terms, starts)
+        Pi_active = sp.csr_matrix((pi_data, P_active.indices, P_active.indptr), shape=P_active.shape)
+        system = (sp.eye(len(ext_r), format="csr") - Pi_active[:, ext_r]).tocsc()
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                V_r = spla.spsolve(system, step_cost)
+        except (RuntimeError, spla.MatrixRankWarning):
+            return None, None, M_mat
+        if np.any(~np.isfinite(V_r)) or np.any(V_r < -1e-7):
+            return None, None, M_mat
+        V_r = np.maximum(0.0, V_r)
+        V_full[ext_r] = V_r
 
-    M_ext = M_mat[ext].tocsr()
-    row_ids = np.repeat(np.arange(len(ext), dtype=np.int64), np.diff(M_ext.indptr))
-    m_dat = M_ext.data
-    v_nb = V_full[M_ext.indices]
-    pos_e = (m_dat > 0.0) & np.isfinite(v_nb)
-    has_pos = np.zeros(len(ext), dtype=bool)
-    np.logical_or.at(has_pos, row_ids, pos_e)
-
-    use_v = has_pos[row_ids]
-    log_w = np.full(len(m_dat), -float("inf"), dtype=float)
-    idx_v = np.flatnonzero(use_v & pos_e)
-    if len(idx_v) > 0:
-        log_w[idx_v] = np.log(m_dat[idx_v]) - (v_nb[idx_v] / float(lam))
-    idx_fb = np.flatnonzero((~use_v) & (m_dat > 0.0))
-    if len(idx_fb) > 0:
-        log_w[idx_fb] = np.log(m_dat[idx_fb])
-
-    rmax = np.full(len(ext), -float("inf"), dtype=float)
-    np.maximum.at(rmax, row_ids, log_w)
-    rel_w = np.zeros(len(m_dat), dtype=float)
-    act = np.flatnonzero(np.isfinite(log_w) & np.isfinite(rmax[row_ids]))
-    if len(act) > 0:
-        diff_l = log_w[act] - rmax[row_ids[act]]
-        rel_w[act] = np.where(diff_l > -745.0, np.exp(np.minimum(diff_l, 0.0)), 0.0)
-    W_mat = sp.csr_matrix((rel_w, M_ext.indices.copy(), M_ext.indptr.copy()), shape=M_ext.shape)
-    w_sum = np.asarray(W_mat.sum(axis=1)).ravel()
-    pi_dat = np.where((w_sum > 0.0)[row_ids], rel_w / np.where(w_sum > 0.0, w_sum, 1.0)[row_ids], 0.0)
-    Pi_csr = sp.csr_matrix((pi_dat, M_ext.indices.copy(), M_ext.indptr.copy()), shape=M_ext.shape)
+    # Keep passive rows for states outside the goal's backward-reachable set.
+    active_deg = np.zeros(len(ext), dtype=np.int64)
+    active_deg[active] = np.diff(P_active.indptr)
+    Pi_csr = sp.csr_matrix(
+        (pi_data, P_active.indices.copy(), np.r_[0, active_deg.cumsum()]), shape=P_ext.shape,
+    )
+    P_other = P_ext.multiply((~active)[:, None]).tocsr()
+    row_mass = np.asarray(P_other.sum(axis=1)).ravel()
+    Pi_csr += sp.diags(1.0 / np.where(row_mass > 0.0, row_mass, 1.0)) @ P_other
+    Pi_csr.eliminate_zeros()
     Pi_csr.sort_indices()
-    z_sub = np.where(np.isfinite(V_full), np.exp(-np.minimum(V_full / float(lam), 700.0)), 0.0)
-    z_sub[gm] = 1.0
+    z_sub = np.exp(-V_full / float(lam))
     return Pi_csr, z_sub, M_mat
 
 
@@ -1796,11 +1790,11 @@ class KrigingGreenSPQLPlanner:
       - `"regime_0_tabular"`: 1-step Option A Tabular `Row-KL cap CP + KT-Cost` baseline.
       - `"regime_0_tabular_multistep"`: Matched local-support multi-step Tabular `Row-KL cap CP + KT-Cost`.
       - `"regime_b1_graph_green"`: Coordinate-Free Screened-Poisson Graph-Green Cost + Tabular `Row-KL cap CP`
-        (anytime-valid adaptive when `warmup_dataset` freezes `GraphGreenBasis` before Phase-2 `dataset`!).
+        (anytime-valid adaptive when a verified split freezes `GraphGreenBasis` before Phase-2 `dataset`).
       - `"regime_b2_track2a"`: Spatial Kriging-Green Joint Cost & Drift under `known_local_support`
         (`F_0`-predictable `h_ref` + IEEE-754 certified Nystrom cost tail).
       - `"regime_b2_track2b"`: Spatial Kriging-Green Joint Cost & Drift under `unknown_support_local_radius`
-        (Prefix-Frozen Conditional-IIA supermartingale on `warmup_dataset` + certified Nystrom cost tail).
+        (Prefix-Frozen Conditional-IIA on a verified split and a publicly declared support radius).
     """
 
     def __init__(
@@ -1833,16 +1827,18 @@ class KrigingGreenSPQLPlanner:
         prior_sigma0: float = 0.40,
         prior_sigma0_self: float = 0.50,
         enable_gof_gate: bool = True,
+        split_dataset: Optional[ChronologicalSplitDataset] = None,
     ) -> None:
         t0 = time.perf_counter()
         self.dataset = dataset
-        self.warmup_dataset = warmup_dataset
-        if full_dataset is not None:
-            self.full_dataset = full_dataset
-        elif warmup_dataset is not None:
-            self.full_dataset = combine_chronological_datasets(warmup_dataset, dataset)
+        if split_dataset is not None:
+            warmup_dataset, self.full_dataset = split_dataset.resolve(dataset, warmup_dataset, full_dataset)
         else:
-            self.full_dataset = dataset
+            if warmup_dataset is not None:
+                _require_independent_datasets(warmup_dataset, dataset)
+            warmup_dataset = None
+            self.full_dataset = full_dataset if full_dataset is not None else dataset
+        self.warmup_dataset = warmup_dataset
         self.regime = regime
         self.delta = float(delta)
         self.eps_tol = float(eps_tol)
@@ -1858,7 +1854,7 @@ class KrigingGreenSPQLPlanner:
         self.graph_basis = None
         self.spatial_cost_basis = None
 
-        if regime == "regime_0_tabular":
+        if regime == "regime_0_tabular" or (regime == "regime_b1_graph_green" and warmup_dataset is None):
             self.tabular_table = build_row_kl_confidence_table(
                 self.full_dataset, delta=self.delta, alpha0=0.5, max_degree_bound=max_degree_bound,
                 intersect_clopper_pearson=True, cost_bound_mode="continuous_kt",
@@ -1870,11 +1866,13 @@ class KrigingGreenSPQLPlanner:
             self.lower_P_lo_csr = None
             self.lower_P_hi_csr = None
             self.lower_rho_unobs = None
+            if regime == "regime_b1_graph_green":
+                self._setup_tabular_lower_support(None, known_support_csr, None)
 
         elif regime == "regime_0_tabular_multistep":
             # Matched multi-step tabular comparator (`Closes Finding 12`):
             # If local radius support without known_support_csr is used, reserve 5% of delta_trans for zero-count martingale!
-            use_radius_only = (known_support_csr is None) and (coords is not None) and (r_max is not None or warmup_dataset is not None)
+            use_radius_only = (known_support_csr is None) and (coords is not None) and (r_max is not None)
             if use_radius_only:
                 from learned_portal_phase3.row_confidence_study.row_kl_certificates import compute_continuous_kt_cost_bounds
                 q_lo_tab, q_hi_tab = compute_continuous_kt_cost_bounds(self.full_dataset, delta_cost=delta_cost)
@@ -1893,17 +1891,16 @@ class KrigingGreenSPQLPlanner:
             self.kg_row_table = None
             self.q_lo = self.tabular_table.q_lo
             self.q_hi = self.tabular_table.q_hi
-            self._setup_tabular_lower_support(coords, known_support_csr, r_max, warmup_dataset=warmup_dataset, delta_unobs=delta_u_tab)
+            self._setup_tabular_lower_support(coords, known_support_csr, r_max, delta_unobs=delta_u_tab)
 
         elif regime == "regime_b1_graph_green":
             # Coordinate-Free Screened-Poisson Graph-Green Cost (`ZERO coordinates!`)
             # Finding 02: Freeze GraphGreenBasis strictly on warmup_dataset when provided (`F_{T_1}`-measurable!)
-            basis_ds = warmup_dataset if warmup_dataset is not None else dataset
             p_b1 = int(n_cost_basis) if n_cost_basis is not None else min(96, max(24, self.N // 8))
             bq_b1 = float(B_q) if B_q is not None else 0.45
             et_b1 = float(eps_trunc_q) if eps_trunc_q is not None else 0.032
             self.graph_basis = build_graph_green_basis(
-                basis_ds.trans_counts, n_basis=p_b1, kappa=0.15, power_s=1.5, laplacian_mode="combinatorial_obs"
+                warmup_dataset.trans_counts, n_basis=p_b1, kappa=0.15, power_s=1.5, laplacian_mode="combinatorial_obs"
             )
             # On states unvisited during basis construction (`~active_mask`), Psi[i] == 0 -> exact range budget sigma_q!
             sigma_q_b1 = _up1(0.5 * (float(dataset.q_max) - float(dataset.q_min)))
@@ -1921,7 +1918,7 @@ class KrigingGreenSPQLPlanner:
                 alpha0=0.5, max_degree_bound=max_degree_bound,
             )
             self.kg_row_table = None
-            self._setup_tabular_lower_support(None, known_support_csr, None, warmup_dataset=warmup_dataset, delta_unobs=0.0)
+            self._setup_tabular_lower_support(None, known_support_csr, None)
 
         elif regime in ("regime_b2_track2a", "regime_b2_track2b"):
             if coords is None:
@@ -1975,7 +1972,7 @@ class KrigingGreenSPQLPlanner:
             self.trans_cert = build_kriging_transition_certificate(
                 trans_inf_ds, X, q_lo=self.q_lo, q_hi=self.q_hi,
                 support_track=track_name, known_support_csr=known_support_csr, r_max=r_max,
-                warmup_dataset=(warmup_dataset if regime == "regime_b2_track2b" else None),
+                split_dataset=(split_dataset if regime == "regime_b2_track2b" else None),
                 full_dataset_for_tabular=self.full_dataset,
                 n_landmarks_drift=p_dr, n_landmarks_self=int(n_self_landmarks),
                 self_base_logit=float(self_base_logit),
@@ -2067,20 +2064,14 @@ class KrigingGreenSPQLPlanner:
         coords: Optional[np.ndarray],
         known_support_csr: Optional[sp.csr_matrix],
         r_max: Optional[float],
-        warmup_dataset: Optional[EmpiricalTrajectoryDataset] = None,
         delta_unobs: float = 0.0,
     ) -> None:
-        """Sets up predictable local support for multi-step non-teleporting lower bound in
-        `regime_0_tabular_multistep` / `regime_b1_graph_green` (NEVER estimating `r_max` from inference log!).
-        """
+        """Set up multi-step tabular continuation on declared support."""
         S_cand = None
         if known_support_csr is not None:
             S_cand = known_support_csr
         elif coords is not None and r_max is not None:
             S_cand = build_local_radius_support_csr(np.asarray(coords, dtype=float), float(r_max))
-        elif coords is not None and warmup_dataset is not None:
-            r_pred = 1.06 * compute_median_observed_step(np.asarray(coords, dtype=float), warmup_dataset.trans_counts)
-            S_cand = build_local_radius_support_csr(np.asarray(coords, dtype=float), r_pred)
 
         if S_cand is not None:
             S_csr = S_cand.tocsr().copy()
@@ -2124,7 +2115,10 @@ class KrigingGreenSPQLPlanner:
 
         if self.lower_support_csr is None:
             from learned_portal_phase3.row_confidence_study.run_fixed_data_row_confidence_study import same_event_value_lower_bound
-            lo_1 = same_event_value_lower_bound(self.tabular_table, gm, s0, self.lam, phi_goal=phi_goal)
+            table = self.tabular_table
+            if self.regime == "regime_b2_track2b" and self.trans_cert.gof_reason == "track2b_requires_public_r_max":
+                table = replace(table, q_lo=self.cost_cert.q_lo_kt)
+            lo_1 = same_event_value_lower_bound(table, gm, s0, self.lam, phi_goal=phi_goal)
             return {"L": lo_1, "L_direct": lo_1, "L_row": lo_1, "status": "same_event_1step_fallback"}
 
         # Finding 06: Only omit unobserved subset cap when kg_row_table is active on Track 2A (`rho == 0` everywhere)!

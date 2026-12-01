@@ -10,7 +10,7 @@ Mathematical Soundness Summary (ZERO Laplace Error, ZERO Wall-Blocked Candidate 
      (`F_0`-measurable). Step scale `h_ref` is computed strictly from `(coords, N(i))` (`F_0`-measurable,
      ZERO trajectory dependence!).
    - **Track 2B (`unknown_support_local_radius`)**: Wall adjacency is UNKNOWN; only a local transition
-     radius `||x_j - x_i||_2 <= r_max` is declared (or frozen from `warmup_dataset` before Phase-2 inference).
+     radius `||x_j - x_i||_2 <= r_max` is publicly declared to enclose the true step support.
      - **Prefix-Frozen Conditional-IIA Supermartingale (`Closes Finding 01`)**:
        From Phase-1 `warmup_dataset` (`F_{T_1}`-measurable), freeze observed outgoing sets
        `O_1(i) = {j : k^{(1)}_{ij} >= 1} <= S^*(i)` (`ZERO` wall-blocked edges!) and `h_ref`.
@@ -26,8 +26,8 @@ Mathematical Soundness Summary (ZERO Laplace Error, ZERO Wall-Blocked Candidate 
        time-uniform Clopper-Pearson (`_verified_cp_floor(m_2[i], m_{2,in}[i], N, 1, delta_unobs)`), yielding
        unconditional floors `(1 - rho_out_hi[i]) * p_{lo,cond}(j | i)`, ceilings `p_{hi,cond}(j | i)`, and
        exact row-KL decomposition `D_KL(p_hat_{O_1} || P^*) = D_KL(p_hat_{O_1} || P^*_{cond}) - log P^*(O_1)`.
-     - If called on Track 2B without `warmup_dataset`, fails closed immediately to the pure fixed-candidate
-       Tabular `Row-KL cap CP` certificate (NEVER fitting softmax over potentially wall-blocked radius edges!).
+     - With a public radius and without a verified split, Track 2B uses fixed-candidate tabular Row-KL and CP.
+       With no public radius it uses one-step tabular certification.
 
 2. **Exact Outward Interval Enclosures (`Closes Findings 06, 08, 09, 10b, 13`)**:
    - Logit-only misspecification (`eps_kl_eff = up(0.5 * eps_f^2)` unconditionally).
@@ -56,6 +56,7 @@ from scipy.stats import beta as sp_beta
 
 from learned_portal_phase3.row_confidence_study.row_kl_certificates import (
     RowKLConfidenceTable,
+    _log_enclosure,
     _verified_cp_floor,
     _verified_kl_radii,
 )
@@ -69,11 +70,13 @@ from learned_portal_phase3.spql_core import (
     _up2,
 )
 from .basis_and_priors import (
+    ChronologicalSplitDataset,
     TransitionEdgeFeatureTable,
+    _require_independent_datasets,
+    _scaled_l2_bounds,
     build_local_radius_support_csr,
     build_spatial_kriging_basis,
     build_transition_edge_features,
-    combine_chronological_datasets,
     compute_median_observed_step,
     compute_support_reference_step,
 )
@@ -124,26 +127,41 @@ class KrigingTransitionCertificate:
 
 
 def certify_lower_triangular_min_sv(L_mat: np.ndarray) -> float:
-    """Computes a strict IEEE-754 lower bound on the smallest singular value `sigma_min(L_mat)`
-    via SVD + outward Frobenius reconstruction error (`Weyl's inequality: sigma_min(L) >= s_min - ||L - U S V^T||_F`),
-    closing Finding 10(b) where diagonal entries of non-normal triangular matrices exceed `sigma_min`!
-    """
+    """Lower-bound the singular value via scaled reconstruction and SVD factor defects."""
     L = np.asarray(L_mat, dtype=float)
     if L.ndim != 2 or L.shape[0] != L.shape[1] or L.shape[0] < 1 or np.any(~np.isfinite(L)):
         return 0.0
-    p = int(L.shape[0])
-    try:
-        U_s, s_vals, Vt_s = la.svd(L, full_matrices=False)
-    except la.LinAlgError:
-        return 0.0
-    if len(s_vals) == 0 or float(s_vals[-1]) <= 0.0:
-        return 0.0
-    US = U_s * s_vals[None, :]
-    recon = US @ Vt_s
-    err_matmul = ((2.0 * p + 8.0) * U_MACH_F64) * float(la.norm(np.abs(US) @ np.abs(Vt_s), ord="fro")) + (p * p) * ETA_SUB_F64
-    res_frob = _up2(float(la.norm(L - recon, ord="fro")) + err_matmul)
-    sv_lo = _dn2(float(s_vals[-1]) - res_frob)
-    return max(0.0, sv_lo)
+    p = L.shape[0]
+    _, exponent = math.frexp(float(np.max(np.abs(L))))
+    with np.errstate(under="ignore", over="ignore", invalid="ignore"):
+        scaled = np.ldexp(L, -exponent)
+        try:
+            U, s, Vt = la.svd(scaled, full_matrices=False)
+        except la.LinAlgError:
+            return 0.0
+
+        pad = (2.0 * p + 8.0) * U_MACH_F64
+        identity = np.eye(p)
+
+        def gram_min_sv(factor):
+            defect = factor.T @ factor - identity
+            mm_err = np.nextafter(pad * (np.abs(factor).T @ np.abs(factor)) + p * ETA_SUB_F64, np.inf)
+            _, defect_hi = _scaled_l2_bounds(defect.ravel())
+            _, mm_err_hi = _scaled_l2_bounds(mm_err.ravel())
+            gram_lo = _dn1(1.0 - _up1(float(defect_hi) + float(mm_err_hi)))
+            return _dn1(math.sqrt(gram_lo)) if gram_lo > 0.0 else 0.0
+
+        US = U * s[None, :]
+        residual = scaled - US @ Vt
+        recon_err = np.nextafter(pad * (np.abs(US) @ np.abs(Vt)) + 4.0 * p * ETA_SUB_F64, np.inf)
+        _, residual_hi = _scaled_l2_bounds(residual.ravel())
+        _, recon_err_hi = _scaled_l2_bounds(recon_err.ravel())
+        error_hi = _up1(float(residual_hi) + float(recon_err_hi))
+        approx_sv_lo = _dn1(_dn1(float(s[-1]) * gram_min_sv(U)) * gram_min_sv(Vt.T))
+        sv_lo = _dn1(approx_sv_lo - error_hi)
+        if sv_lo <= 0.0 or not math.isfinite(sv_lo):
+            return 0.0
+        return max(0.0, _dn1(float(np.ldexp(sv_lo, exponent))))
 
 
 def solve_whitened_with_residual_bound(
@@ -151,26 +169,44 @@ def solve_whitened_with_residual_bound(
     B: np.ndarray,
     sigma_min_lo: float,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Solves `L_P Y = B` (`B` shape `(p, m)` or `(p,)`) and returns `(Y, col_err_hi)` certifying
-    `||L_P^{-1} B[:, k] - Y[:, k]||_2 <= col_err_hi[k]` via `||L_P Y - B||_2 / sigma_min_lo`!
-    """
+    """Solve L_P @ Y = B and certify each column error with a scaled residual."""
     is_1d = B.ndim == 1
     B_mat = B[:, None] if is_1d else B
-    p, m = B_mat.shape
+    p = B_mat.shape[0]
     if sigma_min_lo <= 0.0 or not math.isfinite(sigma_min_lo):
         raise ValueError(f"sigma_min_lo must be positive finite, got {sigma_min_lo}")
-    Y = la.solve_triangular(L_P, B_mat, lower=True)
-    LY = L_P @ Y
-    pad_mat = ((p + 4.0) * U_MACH_F64) * (np.abs(L_P) @ np.abs(Y)) + p * ETA_SUB_F64
-    res_mat = LY - B_mat
-    res_norm_hi = np.nextafter(
-        np.linalg.norm(res_mat, axis=0) + np.linalg.norm(pad_mat, axis=0) + p * ETA_SUB_F64,
-        float("inf"),
-    )
-    col_err_hi = np.nextafter(res_norm_hi / float(sigma_min_lo), float("inf"))
-    if is_1d:
-        return Y[:, 0], col_err_hi[0:1]
-    return Y, col_err_hi
+    _, exponent = math.frexp(float(np.max(np.abs(L_P))))
+    with np.errstate(under="ignore", over="ignore", invalid="ignore", divide="ignore"):
+        L_scaled = np.ldexp(L_P, -exponent)
+        B_scaled = np.ldexp(B_mat, -exponent)
+        sv_scaled_lo = _dn1(float(np.ldexp(sigma_min_lo, -exponent)))
+        if sv_scaled_lo <= 0.0 or np.any(~np.isfinite(B_scaled)):
+            return np.zeros_like(B), np.full(B_mat.shape[1], np.inf)
+        try:
+            Y = la.solve_triangular(L_scaled, B_scaled, lower=True)
+        except la.LinAlgError:
+            return np.zeros_like(B), np.full(B_mat.shape[1], np.inf)
+        resid = L_scaled @ Y - B_scaled
+        # Scaling by a power of two can round low-order subnormal entries.
+        pad = np.nextafter(
+            ((2.0 * p + 8.0) * U_MACH_F64) * (np.abs(L_scaled) @ np.abs(Y))
+            + ETA_SUB_F64 * np.sum(np.abs(Y), axis=0) + (p + 2.0) * ETA_SUB_F64,
+            np.inf,
+        )
+        _, res_hi = _scaled_l2_bounds(resid.T)
+        _, pad_hi = _scaled_l2_bounds(pad.T)
+        col_err_hi = np.nextafter(np.nextafter(res_hi + pad_hi, np.inf) / sv_scaled_lo, np.inf)
+        col_err_hi = np.where(np.isfinite(col_err_hi), col_err_hi, np.inf)
+    return (Y[:, 0], col_err_hi) if is_1d else (Y, col_err_hi)
+
+
+def _pairwise_whitened_distances(features: np.ndarray, whitening_err: np.ndarray) -> np.ndarray:
+    diff = features[:, :, None, :] - features[:, None, :, :]
+    _, dist = _scaled_l2_bounds(diff)
+    # Outward subtraction error is relative to the direct difference.
+    dist = np.nextafter((1.0 + 2.0 * U_MACH_F64) * dist + features.shape[-1] * ETA_SUB_F64, np.inf)
+    err = np.nextafter(whitening_err[:, :, None] + whitening_err[:, None, :], np.inf)
+    return np.nextafter(dist + err, np.inf)
 
 
 def compute_row_bohning_matrix(Phi_row: np.ndarray) -> np.ndarray:
@@ -632,10 +668,7 @@ def _project_ellipsoid_on_edge_table(
         U_grp = U_whitened[:, e_grid].transpose(1, 2, 0)  # (n_r, kd, p_tot)
         err_u_grp = u_whitened_err[e_grid]                # (n_r, kd)
 
-        sq_n = np.sum(U_grp * U_grp, axis=2)
-        gram = np.einsum("iap,ibp->iab", U_grp, U_grp)
-        raw_dist = np.sqrt(np.maximum(0.0, sq_n[:, :, None] + sq_n[:, None, :] - 2.0 * gram) * (1.0 + (2.0 * p_tot + 16.0) * U_MACH_F64))
-        dist_ab = np.nextafter(raw_dist + err_u_grp[:, :, None] + err_u_grp[:, None, :], float("inf"))
+        dist_ab = _pairwise_whitened_distances(U_grp, err_u_grp)
 
         p_hat_grp = probs_hat[e_grid]
         max_err_u_row = np.amax(err_u_grp, axis=1)
@@ -674,10 +707,10 @@ def _project_ellipsoid_on_edge_table(
         l_grp = logits_hat[e_grid]
         l_err = ((p_tot + 4.0) * U_MACH_F64) * (np.abs(Phi[e_grid]) @ np.abs(theta_hat)) + 4.0 * U_MACH_F64 * np.abs(l_grp) + p_tot * ETA_SUB_F64
         diff_ba = l_grp[:, None, :] - l_grp[:, :, None]
-        rad_ab = np.nextafter(
-            R_ell * dist_ab + 2.0 * eps_f + l_err[:, None, :] + l_err[:, :, None] + 16.0 * U_MACH_F64 * (1.0 + np.abs(diff_ba)),
-            float("inf"),
-        )
+        param_rad = np.nextafter(R_ell * dist_ab, np.inf)
+        logit_rad = np.nextafter(l_err[:, None, :] + l_err[:, :, None], np.inf)
+        diff_pad = np.nextafter(2.0 * eps_f + 16.0 * U_MACH_F64 * (1.0 + np.abs(diff_ba)), np.inf)
+        rad_ab = np.nextafter(np.nextafter(param_rad + logit_rad, np.inf) + diff_pad, np.inf)
         diag_eye = np.eye(kd, dtype=bool)[None, :, :]
 
         # Floor: 1 / sum_{b} exp(arg_hi), where arg_hi[b == a] == 0.0 -> M_hi >= 0.0 always!
@@ -708,38 +741,49 @@ def _project_ellipsoid_on_edge_table(
         p_hi_pair = np.minimum(1.0, np.nextafter(np.exp(-log_den_lo) * (1.0 + 4.0 * U_MACH_F64) + ETA_SUB_F64, float("inf")))
 
         # (b) Exact Log-Space Convexity-Tangent Ceiling & Bregman Floor (ZERO +700 / -745 clipping!)
+        _, cent_norm = _scaled_l2_bounds(U_cent_grp)
+        _, vec_norm = _scaled_l2_bounds(U_grp)
+        weighted_norm = np.sum(p_hat_grp * vec_norm, axis=1, keepdims=True)
         err_mu_u = np.sum(p_hat_grp * err_u_grp, axis=1, keepdims=True)
+        cent_pad = ((2.0 * kd + 8.0) * U_MACH_F64) * (cent_norm + weighted_norm + err_mu_u)
         cent_norm_hi = np.nextafter(
-            np.sqrt(np.sum(U_cent_grp * U_cent_grp, axis=2) * (1.0 + (p_tot + 8.0) * U_MACH_F64))
-            + err_u_grp + err_mu_u,
-            float("inf"),
+            np.nextafter(cent_norm + cent_pad, np.inf)
+            + np.nextafter(err_u_grp + err_mu_u, np.inf) + (kd + p_tot) * ETA_SUB_F64,
+            np.inf,
+        )
+        # Logit evaluation and softmax normalization can perturb the center.
+        logit_pad = np.amax(l_err, axis=1, keepdims=True)
+        softmax_rel_err = np.minimum(2.0, np.expm1(np.minimum(2.0 * logit_pad, math.log(3.0)))
+                                     + (4.0 * kd + 16.0) * U_MACH_F64)
+        cent_norm_hi = np.minimum(
+            np.amax(dist_ab, axis=2),
+            np.nextafter(cent_norm_hi + softmax_rel_err * np.amax(dist_ab, axis=(1, 2))[:, None], np.inf),
         )
         delta_tan_hi = np.nextafter(
             R_ell * cent_norm_hi + 2.0 * eps_f + 2.0 * np.amax(l_err, axis=1, keepdims=True) + 16.0 * U_MACH_F64,
             float("inf"),
         )
 
-        # Certified log(p_hat) enclosure [log_ph_lo, log_ph_hi] from l_grp:
-        m_l = np.amax(l_grp, axis=1, keepdims=True)
-        is_m_l = l_grp == m_l
-        sh_l_hi = np.minimum(0.0, np.nextafter(l_grp + l_err - m_l, float("inf")))
-        log_z_hi = np.nextafter(
-            m_l + np.nextafter(np.log(np.nextafter(np.sum(np.nextafter(np.exp(sh_l_hi) * (1.0 + 2.0 * U_MACH_F64), float("inf")), axis=1, keepdims=True) * (1.0 + (kd + 4.0) * U_MACH_F64), float("inf"))) * (1.0 + 4.0 * U_MACH_F64), float("inf")),
-            float("inf"),
-        )
-        sh_l_lo = np.nextafter(l_grp - l_err - m_l, -float("inf"))
-        exp_z_lo = np.where(is_m_l & (l_err == 0.0), 1.0, np.maximum(0.0, np.exp(sh_l_lo) * (1.0 - 2.0 * U_MACH_F64) - ETA_SUB_F64))
-        sum_z_lo = np.maximum(np.exp(-np.amax(l_err, axis=1, keepdims=True)) * 0.5, np.sum(exp_z_lo, axis=1, keepdims=True) * (1.0 - (kd + 4.0) * U_MACH_F64))
-        log_z_lo = np.nextafter(m_l + np.nextafter(np.log(np.maximum(sum_z_lo, 1e-300)), -float("inf")), -float("inf"))
-
-        log_ph_hi = np.nextafter(np.nextafter(l_grp + l_err, float("inf")) - log_z_lo, float("inf"))
-        log_ph_lo = np.nextafter(np.nextafter(l_grp - l_err, -float("inf")) - log_z_hi, -float("inf"))
+        # Log-sum-exp is monotone in the logits. Shift each endpoint by its
+        # own exact maximum so a shifted term is always one.
+        l_lo = np.nextafter(l_grp - l_err, -np.inf)
+        l_hi = np.nextafter(l_grp + l_err, np.inf)
+        m_lo = np.amax(l_lo, axis=1, keepdims=True)
+        m_hi = np.amax(l_hi, axis=1, keepdims=True)
+        shift_lo = np.nextafter(l_lo - m_lo, -np.inf)
+        shift_hi = np.minimum(0.0, np.nextafter(l_hi - m_hi, np.inf))
+        term_lo = np.maximum(0.0, np.exp(shift_lo) * (1.0 - 4.0 * U_MACH_F64) - ETA_SUB_F64)
+        term_hi = np.nextafter(np.exp(shift_hi) * (1.0 + 4.0 * U_MACH_F64), np.inf)
+        sum_lo = np.maximum(1.0, np.sum(term_lo, axis=1, keepdims=True) * (1.0 - (kd + 4.0) * U_MACH_F64))
+        sum_hi = np.nextafter(np.sum(term_hi, axis=1, keepdims=True) * (1.0 + (kd + 4.0) * U_MACH_F64), np.inf)
+        log_sum_lo, _ = _log_enclosure(sum_lo)
+        _, log_sum_hi = _log_enclosure(sum_hi)
+        log_ph_hi = np.nextafter(np.nextafter(l_hi - m_lo, np.inf) - np.maximum(0.0, log_sum_lo), np.inf)
+        log_ph_lo = np.nextafter(np.nextafter(l_lo - m_hi, -np.inf) - log_sum_hi, -np.inf)
 
         log_phi_tan = np.nextafter(log_ph_hi + delta_tan_hi, float("inf"))
-        p_hi_tan = np.where(
-            log_phi_tan >= 0.0,
-            1.0,
-            np.minimum(1.0, np.nextafter(np.exp(log_phi_tan) * (1.0 + 4.0 * U_MACH_F64) + ETA_SUB_F64, float("inf"))),
+        p_hi_tan = np.minimum(
+            1.0, np.nextafter(np.exp(np.minimum(0.0, log_phi_tan)) * (1.0 + 4.0 * U_MACH_F64) + ETA_SUB_F64, np.inf),
         )
 
         breg_shift_hi = np.nextafter(delta_tan_hi + r_param[:, None], float("inf"))
@@ -751,6 +795,27 @@ def _project_ellipsoid_on_edge_table(
         p_hi_model[e_grid] = np.minimum(p_hi_pair, p_hi_tan)
 
     return p_lo_model, p_hi_model, r_model, delta_rows_cert_hi
+
+
+def _signed_row_kl_lower(
+    counts: np.ndarray, row_visits: np.ndarray, ceilings: np.ndarray, starts: np.ndarray,
+) -> np.ndarray:
+    """Enclose each signed empirical KL term before accumulating the row."""
+    pos = counts > 0.0
+    emp = counts[pos] / row_visits[pos]
+    emp_lo = np.nextafter(emp, 0.0)
+    emp_hi = np.minimum(1.0, np.nextafter(emp, np.inf))
+    # Replacing a zero ceiling with the smallest positive float is conservative.
+    log_emp_lo, _ = _log_enclosure(emp_lo)
+    _, log_ceiling_hi = _log_enclosure(np.maximum(ceilings[pos], ETA_SUB_F64))
+    log_ratio_lo = np.nextafter(log_emp_lo - log_ceiling_hi, -np.inf)
+    weight = np.where(log_ratio_lo < 0.0, emp_hi, emp_lo)
+    edges_lo = np.zeros_like(counts, dtype=float)
+    edges_lo[pos] = np.nextafter(weight * log_ratio_lo, -np.inf)
+    row_sum = np.add.reduceat(edges_lo, starts)
+    abs_sum = np.add.reduceat(np.abs(edges_lo), starts)
+    degree = np.diff(np.r_[starts, len(counts)])
+    return np.nextafter(row_sum - (4.0 * degree + 8.0) * (U_MACH_F64 * abs_sum + ETA_SUB_F64), -np.inf)
 
 
 def build_kriging_transition_certificate(
@@ -777,6 +842,7 @@ def build_kriging_transition_certificate(
     max_degree_bound: int = 8,
     enable_gof_gate: bool = True,
     delta_gof_audit: float = 1e-3,
+    split_dataset: Optional[ChronologicalSplitDataset] = None,
 ) -> KrigingTransitionCertificate:
     """Builds the non-asymptotic Bayes-Mixture Supermartingale transition confidence certificate
     intersected with Tabular `Row-KL cap CP`.
@@ -791,12 +857,13 @@ def build_kriging_transition_certificate(
     if not (math.isfinite(prior_sigma0) and prior_sigma0 > 0.0 and math.isfinite(B_theta) and B_theta >= 0.0 and math.isfinite(eps_logit_inf) and eps_logit_inf >= 0.0):
         raise ValueError("Invalid prior_sigma0, B_theta, or eps_logit_inf.")
 
-    if full_dataset_for_tabular is not None:
-        tab_ds = full_dataset_for_tabular
-    elif warmup_dataset is not None:
-        tab_ds = combine_chronological_datasets(warmup_dataset, dataset)
+    if split_dataset is not None:
+        warmup_dataset, tab_ds = split_dataset.resolve(dataset, warmup_dataset, full_dataset_for_tabular)
     else:
-        tab_ds = dataset
+        if warmup_dataset is not None:
+            _require_independent_datasets(warmup_dataset, dataset)
+        warmup_dataset = None
+        tab_ds = full_dataset_for_tabular if full_dataset_for_tabular is not None else dataset
 
     if support_track == "known_local_support":
         if known_support_csr is None:
@@ -815,14 +882,10 @@ def build_kriging_transition_certificate(
         delta_row_kl = 0.30 * float(delta_trans)
         delta_cp = 0.20 * float(delta_trans)
         delta_unobs = 0.05 * float(delta_trans)
-        # Predictable radius: either F_0-declared r_max OR F_{T_1}-frozen from warmup_dataset!
-        if r_max is not None:
-            r_eff: Optional[float] = float(r_max)
-        elif warmup_dataset is not None:
-            r_eff = 1.06 * compute_median_observed_step(X, warmup_dataset.trans_counts)
-        else:
-            r_eff = None
-        S_csr = build_local_radius_support_csr(X, r_max=r_eff) if r_eff is not None else sp.eye(N, format="csr")
+        S_csr = (
+            build_local_radius_support_csr(X, r_max=float(r_max))
+            if r_max is not None else sp.eye(N, format="csr")
+        )
     else:
         raise ValueError(f"Unknown support_track: {support_track}")
 
@@ -841,87 +904,51 @@ def build_kriging_transition_certificate(
         known_observed_support=False,
     )
 
-    # Handle missing predictable r_max + missing warmup_dataset on Track 2B cleanly (1-step tabular fallback)
-    if support_track == "unknown_support_local_radius" and r_max is None and warmup_dataset is None:
-        P_lo_1 = tab_table.P_lo_csr if tab_table.P_lo_csr is not None else sp.csr_matrix((N, N), dtype=float)
-        rho_1 = np.maximum(0.0, np.nextafter(1.0 - np.asarray(P_lo_1.sum(axis=1)).ravel(), float("inf")))
+    def tabular_fallback(reason: str, keep_support: bool) -> KrigingTransitionCertificate:
+        if keep_support:
+            support = S_csr
+            P_lo, P_hi, rho = _build_pure_tabular_fallback_on_support(
+                support, tab_table, k_tab_aligned, cp_aligned, delta_unobs=delta_unobs
+            )
+        else:
+            support = tab_table.P_hat_csr.copy()
+            P_lo = tab_table.P_lo_csr if tab_table.P_lo_csr is not None else sp.csr_matrix((N, N))
+            P_hi = support.copy()
+            P_hi.data[:] = 1.0
+            rho = np.maximum(0.0, np.nextafter(1.0 - np.asarray(P_lo.sum(axis=1)).ravel(), np.inf))
         return KrigingTransitionCertificate(
             n_states=N, support_track=support_track, p_total=0,
             delta_trans_total=float(delta_trans), delta_kg=delta_kg,
             delta_row_kl=delta_row_kl, delta_cp=delta_cp, delta_unobs=delta_unobs,
             prior_sigma0=float(prior_sigma0), B_theta=float(B_theta), eps_logit_inf=float(eps_logit_inf),
-            theta_hat=np.zeros(0, dtype=float), ell_hat=float("-inf"),
-            logdet_hub_hi=float("inf"), tau_bar_hi=float("inf"),
-            curv_factor_c=0.0, ellipsoid_radius_R=float("inf"),
-            support_csr=tab_table.P_hat_csr.copy(), P_hat_kg_full_csr=tab_table.P_hat_csr,
-            P_lo_int_csr=P_lo_1, P_hi_int_csr=tab_table.P_hat_csr.copy(),
-            rho_unobs_hi=rho_1, tabular_row_table=tab_table, kg_row_table=None,
-            gof_passed=False, gof_fallback_triggered=True,
-            gof_reason="track2b_missing_warmup_dataset_and_r_max",
-            gof_n_row_violations=N, gof_max_patch_drift_ratio=float("inf"),
+            theta_hat=np.zeros(0, dtype=float), ell_hat=-np.inf,
+            logdet_hub_hi=np.inf, tau_bar_hi=np.inf,
+            curv_factor_c=0.0, ellipsoid_radius_R=np.inf,
+            support_csr=support, P_hat_kg_full_csr=tab_table.P_hat_csr,
+            P_lo_int_csr=P_lo, P_hi_int_csr=P_hi,
+            rho_unobs_hi=rho, tabular_row_table=tab_table, kg_row_table=None,
+            gof_passed=False, gof_fallback_triggered=True, gof_reason=reason,
+            gof_n_row_violations=N if not keep_support else 0,
+            gof_max_patch_drift_ratio=np.inf if not keep_support else 0.0,
             build_ms=1000.0 * (time.perf_counter() - t0),
-            invalid_support_detected=True,
+            invalid_support_detected=not keep_support,
         )
 
-    # Check whether ALL observed transitions lie inside declared continuation support S_csr (Finding 09!)
+    if support_track == "unknown_support_local_radius" and r_max is None:
+        return tabular_fallback("track2b_requires_public_r_max", keep_support=False)
+
+    # Discard support falsified by any observed transition.
     inside_tab, k_tab_aligned = _align_counts_to_support(tab_ds.trans_counts, S_csr)
     inside_inf, k_inf_aligned = _align_counts_to_support(dataset.trans_counts, S_csr)
-    inside_warm = True
-    if warmup_dataset is not None:
-        inside_warm, _ = _align_counts_to_support(warmup_dataset.trans_counts, S_csr)
-
-    if not (inside_tab and inside_inf and inside_warm):
-        # Declared local support S_csr was falsified by an observed transition!
-        # Discard S_csr (`invalid_support_detected=True`) and return clean tabular certificate for 1-step fallback!
-        P_lo_fb = tab_table.P_lo_csr if tab_table.P_lo_csr is not None else sp.csr_matrix((N, N), dtype=float)
-        P_hi_fb = tab_table.P_hat_csr.copy()
-        if P_hi_fb.nnz > 0:
-            P_hi_fb.data[:] = 1.0
-        rho_fb = np.maximum(0.0, np.nextafter(1.0 - np.asarray(P_lo_fb.sum(axis=1)).ravel(), float("inf")))
-        return KrigingTransitionCertificate(
-            n_states=N, support_track=support_track, p_total=0,
-            delta_trans_total=float(delta_trans), delta_kg=delta_kg,
-            delta_row_kl=delta_row_kl, delta_cp=delta_cp, delta_unobs=delta_unobs,
-            prior_sigma0=float(prior_sigma0), B_theta=float(B_theta), eps_logit_inf=float(eps_logit_inf),
-            theta_hat=np.zeros(0, dtype=float), ell_hat=float("-inf"),
-            logdet_hub_hi=float("inf"), tau_bar_hi=float("inf"),
-            curv_factor_c=0.0, ellipsoid_radius_R=float("inf"),
-            support_csr=tab_table.P_hat_csr.copy(), P_hat_kg_full_csr=tab_table.P_hat_csr,
-            P_lo_int_csr=P_lo_fb, P_hi_int_csr=P_hi_fb,
-            rho_unobs_hi=rho_fb, tabular_row_table=tab_table, kg_row_table=None,
-            gof_passed=False, gof_fallback_triggered=True,
-            gof_reason="observed_transition_outside_declared_support",
-            gof_n_row_violations=N, gof_max_patch_drift_ratio=float("inf"),
-            build_ms=1000.0 * (time.perf_counter() - t0),
-            invalid_support_detected=True,
-        )
+    if not (inside_tab and inside_inf):
+        return tabular_fallback("observed_transition_outside_declared_support", keep_support=False)
 
     cp_aligned = np.zeros(S_csr.nnz, dtype=float)
     if tab_table.P_lo_csr is not None and tab_table.P_lo_csr.nnz > 0:
         _, cp_aligned = _align_counts_to_support(tab_table.P_lo_csr, S_csr)
 
-    # Finding 01 Fail-Closed Rule: Track 2B WITHOUT warmup_dataset NEVER fits softmax over unverified radius C_csr!
     if support_track == "unknown_support_local_radius" and warmup_dataset is None:
-        P_lo_fb, P_hi_fb, rho_fb = _build_pure_tabular_fallback_on_support(
-            S_csr, tab_table, k_tab_aligned, cp_aligned, delta_unobs=delta_unobs
-        )
-        return KrigingTransitionCertificate(
-            n_states=N, support_track=support_track, p_total=0,
-            delta_trans_total=float(delta_trans), delta_kg=delta_kg,
-            delta_row_kl=delta_row_kl, delta_cp=delta_cp, delta_unobs=delta_unobs,
-            prior_sigma0=float(prior_sigma0), B_theta=float(B_theta), eps_logit_inf=float(eps_logit_inf),
-            theta_hat=np.zeros(0, dtype=float), ell_hat=float("-inf"),
-            logdet_hub_hi=float("inf"), tau_bar_hi=float("inf"),
-            curv_factor_c=0.0, ellipsoid_radius_R=float("inf"),
-            support_csr=S_csr, P_hat_kg_full_csr=tab_table.P_hat_csr,
-            P_lo_int_csr=P_lo_fb, P_hi_int_csr=P_hi_fb,
-            rho_unobs_hi=rho_fb, tabular_row_table=tab_table, kg_row_table=None,
-            gof_passed=False, gof_fallback_triggered=True,
-            gof_reason="track2b_requires_warmup_dataset_for_prefix_conditional_iia",
-            gof_n_row_violations=0, gof_max_patch_drift_ratio=0.0,
-            build_ms=1000.0 * (time.perf_counter() - t0),
-            invalid_support_detected=False,
-        )
+        return tabular_fallback("track2b_requires_warmup_dataset_for_prefix_conditional_iia", keep_support=True)
 
     # Determine predictable reference step h_ref & fitted model support M_csr (`N(i)` in 2A, `O_1(i)` in 2B!)
     if support_track == "known_local_support":
@@ -985,10 +1012,14 @@ def build_kriging_transition_certificate(
     basis_drift = build_spatial_kriging_basis(
         X, n_landmarks=n_landmarks_drift, kernel_kind=kernel_kind, lengthscale=lengthscale, c0_sq=c0_sq
     )
+    if not math.isfinite(basis_drift.max_nystrom_tail_sd):
+        return tabular_fallback("unverified_nystrom_basis", keep_support=True)
     if int(n_landmarks_self) >= 1:
         basis_self = build_spatial_kriging_basis(
             X, n_landmarks=int(n_landmarks_self), kernel_kind=kernel_kind, lengthscale=max(lengthscale, 0.50), c0_sq=0.50
         )
+        if not math.isfinite(basis_self.max_nystrom_tail_sd):
+            return tabular_fallback("unverified_nystrom_basis", keep_support=True)
         psi_self_mat = basis_self.Psi
     else:
         psi_self_mat = None
@@ -1008,7 +1039,10 @@ def build_kriging_transition_certificate(
     prior_std_vec = np.empty(p_tot, dtype=float)
     prior_std_vec[:n_dr_params] = float(prior_sigma0)
     prior_std_vec[n_dr_params:] = float(prior_sigma0_self)
-    inv_sigma0_diag = 1.0 / (prior_std_vec * prior_std_vec)
+    with np.errstate(over="ignore", under="ignore", divide="ignore"):
+        inv_sigma0_diag = (1.0 / prior_std_vec)**2
+    if np.any(~np.isfinite(inv_sigma0_diag)) or np.any(inv_sigma0_diag <= 0.0):
+        return tabular_fallback("uncertified_whitening", keep_support=True)
 
     # 1. Fit MAP estimate theta_hat on conditional/full model counts (k_model_eff, v_model_eff)
     theta_hat, ell_hat, probs_hat, grad_F_hat = _fit_softmax_map(
@@ -1071,16 +1105,19 @@ def build_kriging_transition_certificate(
         e_grid = m_starts[r_kd][:, None] + np.arange(kd, dtype=np.int64)[None, :]
         deg_groups_m[int(kd)] = (r_kd, vis_m_mask[r_kd], e_grid)
 
-    Phi_prior_T = Phi.T * prior_std_vec[:, None]
     omega0_rows = np.zeros(N, dtype=float)
     for kd, (r_kd, _, e_grid) in deg_groups_m.items():
         if kd <= 1:
             continue
-        U0_grp = Phi_prior_T[:, e_grid].transpose(1, 2, 0)
-        sq0 = np.sum(U0_grp * U0_grp, axis=2)
-        g0 = np.einsum("iap,ibp->iab", U0_grp, U0_grp)
-        d2_0 = np.maximum(0.0, sq0[:, :, None] + sq0[:, None, :] - 2.0 * g0)
-        omega0_rows[r_kd] = np.nextafter(np.sqrt(np.amax(d2_0, axis=(1, 2))) * (1.0 + (2.0 * p_tot + 16.0) * U_MACH_F64), float("inf"))
+        phi_grp = Phi[e_grid]
+        diff = (phi_grp[:, :, None, :] - phi_grp[:, None, :, :]) * prior_std_vec
+        _, prior_dist = _scaled_l2_bounds(diff)
+        prior_dist = np.nextafter(
+            prior_dist * (1.0 + 4.0 * U_MACH_F64)
+            + p_tot * ETA_SUB_F64 * max(1.0, float(np.max(prior_std_vec))),
+            np.inf,
+        )
+        omega0_rows[r_kd] = np.amax(prior_dist, axis=(1, 2))
     delta_ball_rows_hi = np.nextafter(_up1(theta_hat_mahal + float(B_theta)) * omega0_rows, float("inf"))
 
     min_inv_s0 = float(np.min(inv_sigma0_diag))
@@ -1128,7 +1165,11 @@ def build_kriging_transition_certificate(
 
         U_w_cand, u_err_cand = solve_whitened_with_residual_bound(L_cand, Phi.T, sv_lo_cand)
         g_w, g_err = solve_whitened_with_residual_bound(L_cand, grad_F_hat, sv_lo_cand)
-        g_pinv_hi = _up2(float(np.linalg.norm(g_w)) + float(g_err[0]) + grad_norm_pad / sv_lo_cand)
+        if not (np.all(np.isfinite(u_err_cand)) and np.all(np.isfinite(g_err))):
+            c_rows *= 0.25
+            continue
+        _, g_norm_hi = _scaled_l2_bounds(g_w)
+        g_pinv_hi = _up2(float(g_norm_hi) + float(g_err[0]) + grad_norm_pad / sv_lo_cand)
         R_cand = _up2(g_pinv_hi + math.sqrt(_up1(g_pinv_hi * g_pinv_hi + 2.0 * _up1(tau_bar_hi + 1e-11))))
 
         omega_rows = np.zeros(N, dtype=float)
@@ -1137,11 +1178,7 @@ def build_kriging_transition_certificate(
                 continue
             e_vis = e_grid[vis_kd]
             U_grp = U_w_cand[:, e_vis].transpose(1, 2, 0)
-            eu_grp = u_err_cand[e_vis]
-            sq_n = np.sum(U_grp * U_grp, axis=2)
-            gram = np.einsum("iap,ibp->iab", U_grp, U_grp)
-            d_raw = np.sqrt(np.maximum(0.0, sq_n[:, :, None] + sq_n[:, None, :] - 2.0 * gram) * (1.0 + (2.0 * p_tot + 16.0) * U_MACH_F64))
-            d_tot = np.nextafter(d_raw + eu_grp[:, :, None] + eu_grp[:, None, :], float("inf"))
+            d_tot = _pairwise_whitened_distances(U_grp, u_err_cand[e_vis])
             omega_rows[r_kd[vis_kd]] = np.amax(d_tot, axis=(1, 2))
 
         delta_ell_hi = np.nextafter(R_cand * omega_rows, float("inf"))
@@ -1160,12 +1197,14 @@ def build_kriging_transition_certificate(
         c_curv = 0.0
         L_P = np.diag(np.sqrt(inv_sigma0_diag))
         sigma_min_LP_lo = _dn2(float(np.min(np.sqrt(inv_sigma0_diag))))
+        if sigma_min_LP_lo <= 0.0 or not math.isfinite(sigma_min_LP_lo):
+            return tabular_fallback("uncertified_whitening", keep_support=True)
         g_pinv_hi = _up2(grad_norm_pad / sigma_min_LP_lo)
         R_ell = _up2(g_pinv_hi + math.sqrt(_up1(g_pinv_hi * g_pinv_hi + 2.0 * _up1(tau_bar_hi + 1e-11))))
-        U_whitened = Phi.T * prior_std_vec[:, None]
-        u_whitened_err = np.nextafter(2.0 * U_MACH_F64 * np.linalg.norm(U_whitened, axis=0) + p_tot * ETA_SUB_F64, float("inf"))
+        U_whitened, u_whitened_err = solve_whitened_with_residual_bound(L_P, Phi.T, sigma_min_LP_lo)
 
-    assert L_P is not None and U_whitened is not None and u_whitened_err is not None
+    if not (math.isfinite(R_ell) and np.all(np.isfinite(u_whitened_err))):
+        return tabular_fallback("uncertified_whitening", keep_support=True)
 
     # 5. Project certified ellipsoid onto M_csr (`N(i)` in 2A, `S_1(i)` in 2B)
     p_lo_model, p_hi_model, r_model, delta_rows_cert_hi = _project_ellipsoid_on_edge_table(
@@ -1384,16 +1423,7 @@ def build_kriging_transition_certificate(
         | (sum_hi_chk < 1.0 - 1e-12)
     )
 
-    # Finding 13: Signed row-KL lower bound sum_{j in O_i} p_emp[i,j] log(p_emp[i,j] / p_hi_int[i,j]) (NO per-edge max(0, .)!)
-    m_tab_row_edge = tab_ds.visit_counts[s_row_ids].astype(float)
-    p_emp_aligned = np.where(m_tab_row_edge > 0.0, k_tab_aligned / np.maximum(m_tab_row_edge, 1.0), 0.0)
-    pos_emp = p_emp_aligned > 0.0
-    kl_signed_edges = np.zeros_like(p_emp_aligned)
-    hi_pos = np.maximum(p_hi_int_data[pos_emp], 1e-300)
-    kl_signed_edges[pos_emp] = p_emp_aligned[pos_emp] * (np.log(p_emp_aligned[pos_emp]) - np.log(hi_pos))
-    raw_kl_rows = np.add.reduceat(kl_signed_edges, s_starts)
-    abs_kl_rows = np.add.reduceat(np.abs(kl_signed_edges), s_starts)
-    kl_min_rows_lo = np.nextafter(raw_kl_rows - (4.0 * s_deg + 8.0) * (U_MACH_F64 * abs_kl_rows + ETA_SUB_F64), -float("inf"))
+    kl_min_rows_lo = _signed_row_kl_lower(k_tab_aligned, tab_ds.visit_counts[s_row_ids], p_hi_int_data, s_starts)
     vis_tab_mask = tab_ds.visit_counts > 0
     row_kl_viol = vis_tab_mask & (kl_min_rows_lo > tab_table.kl_radii_hi + 1e-12)
     n_row_viol = int(np.sum(row_box_viol | row_kl_viol))

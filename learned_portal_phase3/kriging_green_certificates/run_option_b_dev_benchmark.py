@@ -6,7 +6,7 @@ Evaluates across:
   2. `e1_2d_active`:  E1 Rotated Multiroom 2D (`seeds 2000..2003`, `240k` portal-directed active, `4 x 16 = 64` tasks)
   3. `e2_3d_passive`: E2 Curved 3D Cave (`seeds 5000..5003`, `460k` passive, `4 x 24 = 96` tasks — ZERO holdout seeds!)
   4. `adversarial_cliff_2d`: Non-smooth discontinuous cost & shear-vortex cliff (`seed 9100`, `60k`, `16` tasks)
-  5. `track2b_radius_1p50_ablation`: Conservative diagonal-inclusive step radius `r_max = 1.50 * h_med` on E1 `2000` Active & E2 `5000`
+  5. `track2b_radius_1p50_ablation`: Conservative diagonal-inclusive step radius `r_max = 1.50 * h_grid` on E1 `2000` Active & E2 `5000`
 
 Saves strict JSON (`allow_nan=False`) `summary.json` and `REPORT_OPTION_B_DEV.md` in
 `retained_evidence/green_kriging_option_b_dev_20261201/`.
@@ -34,7 +34,6 @@ from learned_portal_phase3.kriging_green_certificates import (
     KrigingGreenSPQLPlanner,
     collect_chronological_split_active,
     collect_chronological_split_passive,
-    compute_median_observed_step,
     select_public_entry_states,
 )
 from learned_portal_phase3.row_confidence_study.run_fixed_data_row_confidence_study import (
@@ -63,6 +62,12 @@ REGIMES = (
     "regime_b2_track2b",
 )
 WARMUP_PREFIX_FRAC = 0.20
+SPLIT_FIELDS = (
+    "interaction_budget_steps",
+    "disjoint_prefix_visits",
+    "disjoint_suffix_visits",
+    "regime_fit_visits",
+)
 
 
 def build_adversarial_cliff_2d_env(seed: int = 9100, grid_n: int = 24) -> UnknownDiscreteKLEnv:
@@ -137,7 +142,8 @@ def _evaluate_single_seed_job(job: dict) -> dict:
     r_max_mult = job.get("r_max_mult", None)
 
     if panel in ("e1_2d_passive", "e1_2d_active"):
-        env = build_rotated_multiroom_2d_env(seed=sd, grid_n=40, angle_deg=37.0, door_half_width=0.10, add_baffles=True)
+        grid_n = 40
+        env = build_rotated_multiroom_2d_env(seed=sd, grid_n=grid_n, angle_deg=37.0, door_half_width=0.10, add_baffles=True)
         # Finding 04: Purely public F_0-measurable geometric entry states (ZERO room hints!)
         es = select_public_entry_states(env.coords, radius=0.25)
         tasks = sample_unseen_goal_tasks(env, n_tasks=16, seed=sd + 1000, goal_radius_nodes=6, avoid_states=None)
@@ -158,13 +164,15 @@ def _evaluate_single_seed_job(job: dict) -> dict:
         cand_streams = {sd, sd + 300, sd + 600}
         if (sd in holdout_seeds_set) or bool(cand_streams & holdout_streams) or not (5000 <= sd <= 5099):
             raise RuntimeError(f"Forbidden E2 holdout seed or stream overlap on seed {sd}!")
-        env = build_curved_3d_cave_env(seed=sd, gn=38)
+        grid_n = 38
+        env = build_curved_3d_cave_env(seed=sd, gn=grid_n)
         split = collect_chronological_split_passive(
             env, total_steps=460000, prefix_frac=WARMUP_PREFIX_FRAC, episode_len=100, seed=sd + 300
         )
         tasks = sample_unseen_goal_tasks(env, n_tasks=24, seed=sd + 600, goal_radius_nodes=12, avoid_states=None)
     elif panel == "adversarial_cliff_2d":
-        env = build_adversarial_cliff_2d_env(seed=sd, grid_n=24)
+        grid_n = 24
+        env = build_adversarial_cliff_2d_env(seed=sd, grid_n=grid_n)
         split = collect_chronological_split_passive(
             env, total_steps=60000, prefix_frac=WARMUP_PREFIX_FRAC, episode_len=80, seed=9200, ambient_reset_prob=1.0
         )
@@ -195,19 +203,14 @@ def _evaluate_single_seed_job(job: dict) -> dict:
     regimes_to_run = ("regime_0_tabular_multistep", "regime_b2_track2b") if r_max_mult is not None else REGIMES
     regime_out: Dict[str, dict] = {}
 
-    # Finding 02: Predictable ablation radius strictly from frozen Phase-1 warmup_dataset!
-    h_med_warm = compute_median_observed_step(env.coords, ds_warm.trans_counts)
-    r_max_arg = (float(r_max_mult) * h_med_warm) if r_max_mult is not None else None
+    # The public lattice has axis-neighbor steps. The cliff grid spans 1.7,
+    # so the same public 2.0 span also bounds its axis-neighbor steps.
+    h_grid = 2.0 / (grid_n - 1)
+    r_max_arg = (1.05 if r_max_mult is None else float(r_max_mult)) * h_grid
 
     for reg in regimes_to_run:
-        if reg in ("regime_b1_graph_green", "regime_b2_track2b"):
-            ds_in = ds_inf
-            warm_in = ds_warm
-            full_in = ds_full
-        else:
-            ds_in = ds_full
-            warm_in = ds_warm if (reg == "regime_0_tabular_multistep" and r_max_mult is not None) else None
-            full_in = ds_full
+        use_split = reg in ("regime_b1_graph_green", "regime_b2_track2b")
+        ds_in = ds_inf if use_split else ds_full
 
         if reg == "regime_0_tabular_multistep":
             c_in = env.coords if r_max_mult is not None else None
@@ -218,7 +221,7 @@ def _evaluate_single_seed_job(job: dict) -> dict:
 
         pl = KrigingGreenSPQLPlanner(
             ds_in, regime=reg, coords=c_in, known_support_csr=s_in, r_max=r_max_arg,
-            warmup_dataset=warm_in, full_dataset=full_in, delta=delta, eps_tol=eps_tol,
+            split_dataset=split if use_split else None, delta=delta, eps_tol=eps_tol,
         )
 
         full_records = []
@@ -321,10 +324,10 @@ def _evaluate_single_seed_job(job: dict) -> dict:
         regime_out[reg] = {
             "seed": sd,
             "n_states": int(env.n_states),
-            "total_budget_steps": int(np.sum(ds_full.visit_counts)),
-            "warmup_steps": int(np.sum(ds_warm.visit_counts)) if warm_in is not None else 0,
-            "inference_steps": int(np.sum(ds_in.visit_counts)),
-            "logged_visits": int(np.sum(ds_full.visit_counts)),
+            "interaction_budget_steps": split.warmup_budget_steps + split.inference_budget_steps,
+            "disjoint_prefix_visits": int(np.sum(ds_warm.visit_counts)),
+            "disjoint_suffix_visits": int(np.sum(ds_inf.visit_counts)),
+            "regime_fit_visits": int(np.sum(ds_in.visit_counts)),
             "offline_init_ms": float(pl.offline_init_ms),
             "q_width_median": qw_med,
             "r_kl_hi_median": _finite_float_or_str(r_kl_med),
@@ -444,9 +447,7 @@ def _aggregate_panel(panel_name: str, seed_results: List[dict]) -> dict:
         regimes_summary[rk] = {
             "n_seeds": len(r_seeds),
             "mean_n_states": float(np.mean([rs["n_states"] for rs in r_seeds])),
-            "mean_logged_visits": float(np.mean([rs["logged_visits"] for rs in r_seeds])),
-            "mean_warmup_steps": float(np.mean([rs["warmup_steps"] for rs in r_seeds])),
-            "mean_inference_steps": float(np.mean([rs["inference_steps"] for rs in r_seeds])),
+            **{f"mean_{field}": float(np.mean([rs[field] for rs in r_seeds])) for field in SPLIT_FIELDS},
             "mean_offline_init_ms": float(np.mean([rs["offline_init_ms"] for rs in r_seeds])),
             "median_q_width": float(np.mean([rs["q_width_median"] for rs in r_seeds])),
             "median_r_kl_hi": _finite_float_or_str(float(np.mean(r_kl_vals))),
@@ -460,6 +461,7 @@ def _aggregate_panel(panel_name: str, seed_results: List[dict]) -> dict:
             "coarse_spql": _aggregate_mode_records(coarse_all),
             "per_seed_tasks": {
                 str(rs["seed"]): {
+                    **{field: rs[field] for field in SPLIT_FIELDS},
                     "full_resolution": rs["full_res_tasks"],
                     "coarse_spql": rs["coarse_spql_tasks"],
                 }
@@ -563,7 +565,7 @@ def _write_markdown_report(summary: dict, out_path: Path) -> None:
     lines.extend([
         "---",
         "",
-        "## 2. Track 2B Conservative Step-Radius Sensitivity (`r_max = 1.50 * h_med_warm` Diagonal-Inclusive Ball with Wall-Blocked Candidates)",
+        "## 2. Track 2B Conservative Step-Radius Sensitivity (`r_max = 1.50 * h_grid` Diagonal-Inclusive Ball with Wall-Blocked Candidates)",
         "",
         "| Benchmark Slice | Regime | Mode | GoF (`q`/`P`) | Med `r_kl_hi` | Row $L_{\\mathrm{row}}$ | Row $U_{\\mathrm{row}}$ | **Best $L$** *(Direct)* | **Deployed $J$** *(Regret)* | **Mean $U_{\\mathrm{glob}}$** | **Best $U$** | **Best Width $U - L$** | 0-Slack Viols |",
         "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -575,7 +577,7 @@ def _write_markdown_report(summary: dict, out_path: Path) -> None:
             for mode_label, mk in (("Full-Res", "full_resolution"), ("Coarse-SPQL", "coarse_spql")):
                 m = rs[mk]
                 lines.append(
-                    f"| `{ab_key}` (`1.50 h_warm`) | `{rk}` | {mode_label} | {gof_str} | `{_fmt4(rs['median_r_kl_hi'])}` | "
+                    f"| `{ab_key}` (`1.50 h_grid`) | `{rk}` | {mode_label} | {gof_str} | `{_fmt4(rs['median_r_kl_hi'])}` | "
                     f"{_fmt(m['mean_L_row'])} | {_fmt(m['mean_U_row'])} | **{_fmt(m['mean_L'])}** (`{_fmt(m['mean_L_direct'])}`) | "
                     f"**{_fmt(m['mean_J'])}** (`{_fmt(m['mean_regret'])}`) | `{_fmt(m['mean_U_global'])}` | **{_fmt(m['mean_U'])}** | "
                     f"**{_fmt(m['mean_width'])}** | `{m['zero_slack_violations']}` |"
@@ -583,13 +585,33 @@ def _write_markdown_report(summary: dict, out_path: Path) -> None:
 
     lines.extend([
         "",
+        "## 3. Interaction and Fit Accounting",
+        "",
+        "Values are per-seed means. The disjoint prefix and suffix sum to the logged visits. "
+        "Fit visits count the main dataset passed to each regime. B1 structural cost and Track 2B "
+        "conditional transitions fit on the suffix. The B2 spatial cost and tabular certificates use the full log.",
+        "",
+        "| Benchmark slice | Regime | Interaction budget steps | Disjoint prefix visits | Disjoint suffix visits | Regime fit visits |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: |",
+    ])
+    for panel_key, panel in (*panels.items(), *ablation.items()):
+        for regime, record in panel["regimes"].items():
+            counts = " | ".join(f"{record[f'mean_{field}']:,.2f}" for field in SPLIT_FIELDS)
+            lines.append(f"| `{panel_key}` | `{regime}` | {counts} |")
+
+    lines.extend([
+        "",
         "---",
         "",
-        "## 3. Mechanistic Insights & Honest Attribution",
+        "## 4. Mechanisms and Attribution",
         "",
         "1. **Separating Multi-Step Continuation (`regime_0_tabular_multistep`) from Kriging–Green Tightening (`B1, B2-2A, B2-2B`)**:",
-        "   - Comparing `regime_0_tabular` (`1`-step Option A reference) against `regime_0_tabular_multistep` isolates the non-teleporting multi-step lower-bound lift cleanly (`0.026 -> ~1.1` on E2 3D), while comparing `regime_0_tabular_multistep` against `regime_b2_track2a` / `regime_b2_track2b` isolates the pure cross-state Kriging–Green + coupled `U_global(Pi)` tightening (`~1.1 -> ~5.0` on `L`, plus dramatic reductions in deployed `J` and certified `U - L`).",
-        "2. **Prefix-Frozen Conditional-IIA (`Track 2B`) Eliminates Wall-Blocked Radius Bias (`1.50 * h_med_warm`)**:",
+        "   - The two tabular regimes show the effect of multi-step continuation. The matched multi-step comparison "
+        "with B2 shows the combined effect of cross-state Kriging–Green and the coupled upper bound. "
+        "`regime_0_tabular_multistep` receives the full `delta=0.05` tabular budget. B2 splits the same "
+        "`delta=0.05` across structural and tabular intersection certificates, making the comparison conservative "
+        "in favor of the tabular baseline.",
+        "2. **Prefix-Frozen Conditional-IIA (`Track 2B`) Eliminates Wall-Blocked Radius Bias (`1.50 * h_grid`)**:",
         "   - Freezing observed outgoing sets $O_1(i) \\subseteq S^*(i)$ on the chronological `20%` warmup prefix guarantees **zero blocked wall edges** enter the Phase-2 conditional softmax denominator, while Softmax IIA cancels all unknown walls and unobserved edges outside $O_1(i)$ identically and `mpmath.iv`-verified Clopper–Pearson bounds Phase-2 escape mass $P^*(S^*(i) \\setminus O_1(i) \\mid i)$.",
         "3. **Adversarial Cliff Misspecification Safety (`Panel D`)**:",
         "   - On `AdversarialCliffShear2D` (`0.045 <-> 0.585` step cliffs + discontinuous shear vortex), both cost and transition Goodness-of-Fit (GoF) safety gates fire (`0/1` GoF passed), falling back cleanly to pure tabular `Row-KL cap CP + KT-Cost` (`rho_fb` computed purely from tabular quantities) with **0 violations at 0.0 slack**.",
@@ -626,7 +648,7 @@ def run_benchmark(max_workers: int = 0) -> dict:
         for fut in as_completed(fut_map):
             res = fut.result()
             done_cnt += 1
-            tag = f" (r={res['r_max_mult']}h_warm)" if res["r_max_mult"] is not None else ""
+            tag = f" (r={res['r_max_mult']}h_grid)" if res["r_max_mult"] is not None else ""
             print(f"[OptionB-Dev] [{done_cnt}/{len(jobs)}] Completed {res['panel']} seed={res['seed']}{tag}", flush=True)
             results.append(res)
 

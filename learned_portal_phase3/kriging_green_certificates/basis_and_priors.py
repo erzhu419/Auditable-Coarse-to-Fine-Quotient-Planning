@@ -13,10 +13,7 @@ Zero-Cheating Structural & Predictability Contract
        `GraphGreenBasis` strictly on the chronological prefix `warmup_dataset.trans_counts` (`F_{T_1}`-measurable!)
        before certifying costs on `inference_dataset`. On states unvisited during Phase 1 (`~active_mask`),
        `Psi[i] == 0` and `compute_kriging_cost_bounds` assigns exact range budget `sigma_q = (q_max - q_min)/2`.
-     - *Single-dataset transition-only mode*: When no `warmup_dataset` is used and trajectory acquisition
-       depends ONLY on transitions (never reading noisy cost realizations `q_tilde_t`), `T + T.T` is measurable
-       w.r.t. the full state-trajectory sigma-field `G_T` while sensor cost noises `eps_t` remain conditionally
-       independent and `sigma_q`-sub-Gaussian given `G_T` (a fixed-horizon trajectory-conditioned certificate).
+     - With no verified chronological prefix, the planner uses tabular KT cost and tabular transitions.
 
 2. **Regime B2 (`build_spatial_kriging_basis`, `build_transition_edge_features`)**:
    - Uses ONLY observed state coordinates `x_i in R^d` (**ZERO wall/room/doorway hints!**) and
@@ -34,7 +31,7 @@ import os
 for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
     os.environ[_k] = "1"
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import time
 from typing import Dict, List, Optional, Tuple
@@ -44,7 +41,6 @@ import scipy.linalg as la
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 from scipy.spatial import cKDTree
-from scipy.spatial.distance import cdist
 
 from learned_portal_phase3.spql_core import (
     ETA_SUB_F64,
@@ -88,7 +84,7 @@ class SpatialKrigingBasis:
     c0_sq: float
     landmark_indices: np.ndarray    # (p_req,) int64 deterministic farthest-point indices
     Psi: np.ndarray                 # (N, p_eff) float64 feature matrix; A_cert^T K_{ZZ,exact} A_cert <= I
-    nystrom_tail_sd: np.ndarray     # (N,) float64 certified upper bound on sqrt(1 - ||psi_exact[i]||^2) + ||err(Psi[i])||
+    nystrom_tail_sd: np.ndarray     # (N,) certified root residual plus feature error, or +inf if verification failed
     max_row_l2_norm: float
     max_nystrom_tail_sd: float
     gram_cert_scale: float
@@ -118,7 +114,7 @@ class TransitionEdgeFeatureTable:
     build_ms: float
 
 
-@dataclass
+@dataclass(frozen=True)
 class ChronologicalSplitDataset:
     """Exact chronological split of a single `total_steps` trajectory budget into a predictable
     Phase-1 prefix (`warmup_dataset`, `F_{T_1}`-measurable) and Phase-2 suffix (`inference_dataset`),
@@ -129,6 +125,79 @@ class ChronologicalSplitDataset:
     full_dataset: EmpiricalTrajectoryDataset
     warmup_budget_steps: int
     inference_budget_steps: int
+    _windows: Optional[Tuple[range, range]] = field(default=None, init=False, repr=False, compare=False)
+
+    @classmethod
+    def _from_collection(
+        cls,
+        prefix: EmpiricalTrajectoryDataset,
+        suffix: EmpiricalTrajectoryDataset,
+        full: EmpiricalTrajectoryDataset,
+        prefix_steps: int,
+        suffix_steps: int,
+    ) -> ChronologicalSplitDataset:
+        split = cls(prefix, suffix, full, prefix_steps, suffix_steps)
+        # Both collectors assign each interaction index to exactly one window.
+        object.__setattr__(split, "_windows", (range(prefix_steps), range(prefix_steps, prefix_steps + suffix_steps)))
+        split.verify()
+        return split
+
+    def verify(self) -> None:
+        """Verify collector provenance, window lengths, and independent count storage."""
+        prefix, suffix, full = self.warmup_dataset, self.inference_dataset, self.full_dataset
+        _require_independent_datasets(prefix, suffix)
+        _require_independent_datasets(prefix, full)
+        _require_independent_datasets(suffix, full)
+        stop = self.warmup_budget_steps + self.inference_budget_steps
+        if (
+            self.warmup_budget_steps <= 0
+            or self.inference_budget_steps <= 0
+            or self._windows != (range(self.warmup_budget_steps), range(self.warmup_budget_steps, stop))
+            or (prefix.total_steps, suffix.total_steps, full.total_steps)
+            != (self.warmup_budget_steps, self.inference_budget_steps, stop)
+        ):
+            raise ValueError("Chronological split requires verified disjoint collection windows.")
+
+        for window in (prefix, suffix):
+            if (window.n_states, window.q_min, window.q_max, window.lam) != (
+                full.n_states, full.q_min, full.q_max, full.lam
+            ):
+                raise ValueError("Split datasets must share state and cost parameters.")
+            if int(np.sum(window.visit_counts)) > window.total_steps:
+                raise ValueError("Logged visits exceed the interaction window.")
+        if (
+            not np.array_equal(prefix.visit_counts + suffix.visit_counts, full.visit_counts)
+            or (prefix.trans_counts + suffix.trans_counts != full.trans_counts).nnz
+        ):
+            raise ValueError("Full counts must equal the sum of the disjoint windows.")
+
+    def resolve(
+        self,
+        inference: EmpiricalTrajectoryDataset,
+        warmup: Optional[EmpiricalTrajectoryDataset] = None,
+        full: Optional[EmpiricalTrajectoryDataset] = None,
+    ) -> Tuple[EmpiricalTrajectoryDataset, EmpiricalTrajectoryDataset]:
+        self.verify()
+        if (
+            inference is not self.inference_dataset
+            or (warmup is not None and warmup is not self.warmup_dataset)
+            or (full is not None and full is not self.full_dataset)
+        ):
+            raise ValueError("Datasets must match the verified chronological split.")
+        return self.warmup_dataset, self.full_dataset
+
+
+def _require_independent_datasets(first: EmpiricalTrajectoryDataset, second: EmpiricalTrajectoryDataset) -> None:
+    if first is second or first.trans_counts is second.trans_counts:
+        raise ValueError("Aliased chronological datasets.")
+    for field_name in ("visit_counts", "cost_sums"):
+        left, right = getattr(first, field_name), getattr(second, field_name)
+        if left is right or np.shares_memory(left, right):
+            raise ValueError(f"Aliased chronological dataset {field_name}.")
+    for field_name in ("data", "indices", "indptr"):
+        left, right = getattr(first.trans_counts, field_name), getattr(second.trans_counts, field_name)
+        if left is right or np.shares_memory(left, right):
+            raise ValueError(f"Aliased chronological transition count {field_name}.")
 
 
 def select_public_entry_states(
@@ -266,13 +335,7 @@ def collect_chronological_split_passive(
     ds_warm = EmpiricalTrajectoryDataset(N, warm_steps, v1, _edge_dict_to_csr(e1, N), c1, env.q_min, env.q_max, env.lam)
     ds_inf = EmpiricalTrajectoryDataset(N, tot - warm_steps, v2, _edge_dict_to_csr(e2, N), c2, env.q_min, env.q_max, env.lam)
     ds_full = EmpiricalTrajectoryDataset(N, tot, vf, _edge_dict_to_csr(ef, N), cf, env.q_min, env.q_max, env.lam)
-    return ChronologicalSplitDataset(
-        warmup_dataset=ds_warm,
-        inference_dataset=ds_inf,
-        full_dataset=ds_full,
-        warmup_budget_steps=warm_steps,
-        inference_budget_steps=tot - warm_steps,
-    )
+    return ChronologicalSplitDataset._from_collection(ds_warm, ds_inf, ds_full, warm_steps, tot - warm_steps)
 
 
 def collect_chronological_split_active(
@@ -406,13 +469,7 @@ def collect_chronological_split_active(
 
     ds_inf = EmpiricalTrajectoryDataset(N, rem_steps, v2, _edge_dict_to_csr(e2, N), c2, env.q_min, env.q_max, env.lam)
     ds_full = EmpiricalTrajectoryDataset(N, tot, vf, _edge_dict_to_csr(ef, N), cf, env.q_min, env.q_max, env.lam)
-    return ChronologicalSplitDataset(
-        warmup_dataset=ds_warm,
-        inference_dataset=ds_inf,
-        full_dataset=ds_full,
-        warmup_budget_steps=warm_steps,
-        inference_budget_steps=rem_steps,
-    )
+    return ChronologicalSplitDataset._from_collection(ds_warm, ds_inf, ds_full, warm_steps, rem_steps)
 
 
 def _canonical_sign_columns(mat: np.ndarray) -> np.ndarray:
@@ -579,17 +636,57 @@ def farthest_point_landmarks(coords: np.ndarray, n_landmarks: int) -> np.ndarray
     p = min(int(n_landmarks), N)
     if p < 1:
         raise ValueError(f"n_landmarks must be >= 1, got {n_landmarks}")
-    center = np.mean(X, axis=0, keepdims=True)
-    first = int(np.argmin(np.sum((X - center) ** 2, axis=1)))
+    # Power-of-two scaling preserves the lattice geometry and avoids overflow.
+    _, exponent = math.frexp(float(np.max(np.abs(X))))
+    X_scaled = np.ldexp(X, -exponent)
+    center = np.mean(X_scaled, axis=0, keepdims=True)
+    first = int(np.argmin(np.hypot.reduce(X_scaled - center, axis=1)))
     idx = np.empty(p, dtype=np.int64)
     idx[0] = first
-    min_d2 = np.sum((X - X[first]) ** 2, axis=1)
+    min_dist = np.hypot.reduce(X_scaled - X_scaled[first], axis=1)
+    min_dist[first] = -1.0
     for k in range(1, p):
-        nxt = int(np.argmax(min_d2))
+        nxt = int(np.argmax(min_dist))
         idx[k] = nxt
-        d2 = np.sum((X - X[nxt]) ** 2, axis=1)
-        min_d2 = np.minimum(min_d2, d2)
+        dist = np.hypot.reduce(X_scaled - X_scaled[nxt], axis=1)
+        min_dist = np.minimum(min_dist, dist)
+        min_dist[nxt] = -1.0
     return idx
+
+
+def _scaled_l2_bounds(values: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Outward Euclidean norm on the last axis, using the maximum magnitude as scale."""
+    mag = np.abs(values)
+    scale = np.max(mag, axis=-1)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        normalized = mag / np.where((scale > 0.0) & np.isfinite(scale), scale, 1.0)[..., None]
+        unit_norm = np.sqrt(np.sum(normalized * normalized, axis=-1))
+        # Every nonzero normalized vector has a unit entry. Dropped subnormal
+        # terms therefore fit inside the relative roundoff allowance.
+        pad = (2.0 * values.shape[-1] + 8.0) * U_MACH_F64
+        lo = np.nextafter(scale * (unit_norm * (1.0 - pad)), -np.inf)
+        hi = np.nextafter(scale * (unit_norm * (1.0 + pad)), np.inf)
+    return np.maximum(0.0, lo), np.where(scale == 0.0, 0.0, hi)
+
+
+def _exp_neg_bounds(x: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Enclose exp(-x) for 0 <= x <= 64 by positive Taylor sums and squaring."""
+    _, exponent = np.frexp(x)
+    shifts = np.maximum(0, exponent + 1)
+    y = np.ldexp(x, -shifts)
+    poly = np.ones_like(y)
+    for k in range(16, 0, -1):
+        poly = 1.0 + (y / k) * poly
+    # y <= 1/2, so the omitted tail is < 2^-60. Positive Horner has
+    # 48 roundings, and the allowance also covers subnormal y.
+    pad = 64.0 * U_MACH_F64 * poly + 2.0**-60
+    lo = np.nextafter(1.0 / np.nextafter(poly + pad, np.inf), 0.0)
+    hi = np.nextafter(1.0 / np.nextafter(poly - pad, 0.0), np.inf)
+    for k in range(int(np.max(shifts))):
+        active = shifts > k
+        lo = np.where(active, np.nextafter(lo * lo, 0.0), lo)
+        hi = np.where(active, np.nextafter(hi * hi, np.inf), hi)
+    return lo, np.minimum(1.0, hi)
 
 
 def _eval_normalized_kernel(
@@ -598,24 +695,85 @@ def _eval_normalized_kernel(
     kernel_kind: str,
     lengthscale: float,
     c0_sq: float,
-) -> np.ndarray:
-    """Evaluates translation-invariant spatial Green/Kriging kernel normalized so `k(x, x) == 1.0`."""
-    r = cdist(X1, X2, metric="euclidean")
-    ell = float(lengthscale)
-    if kernel_kind == "rbf":
-        k_raw = np.exp(-0.5 * (r / ell) ** 2)
-    elif kernel_kind == "matern32":
-        u = math.sqrt(3.0) * r / ell
-        k_raw = (1.0 + u) * np.exp(-u)
-    elif kernel_kind == "matern52":
-        u = math.sqrt(5.0) * r / ell
-        k_raw = (1.0 + u + (u ** 2) / 3.0) * np.exp(-u)
-    else:
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Return a kernel approximation and a verified entrywise absolute error."""
+    if kernel_kind not in ("rbf", "matern32", "matern52"):
         raise ValueError(f"Unknown kernel_kind: {kernel_kind}")
-    if c0_sq > 0.0:
-        return (float(c0_sq) + k_raw) / (1.0 + float(c0_sq))
-    return k_raw
 
+    # The kernels decrease with radius. Saturating scaled differences at 64
+    # gives a finite upper bound on the kernel even at unrepresentable radii.
+    cap = 64.0
+    a, b = X1[:, None, :], X2[None, :, :]
+    with np.errstate(over="ignore", under="ignore"):
+        diff = np.abs(a - b)
+        overflow = np.isinf(diff)
+        if np.any(overflow):
+            diff = np.where(overflow, np.abs(0.5 * a - 0.5 * b), diff)
+        diff_lo = np.maximum(0.0, np.nextafter(diff, 0.0))
+        diff_hi = np.nextafter(diff, np.inf)
+        multiplier = np.where(overflow, 2.0, 1.0)
+        scaled_lo = np.maximum(0.0, np.nextafter(np.nextafter(diff_lo / lengthscale, 0.0) * multiplier, 0.0))
+        scaled_hi = np.where(a == b, 0.0, np.nextafter(np.nextafter(diff_hi / lengthscale, np.inf) * multiplier, np.inf))
+    radius_lo, _ = _scaled_l2_bounds(np.minimum(cap, scaled_lo))
+    _, radius_hi = _scaled_l2_bounds(np.minimum(cap, scaled_hi))
+    radius_hi = np.where(np.any(scaled_hi >= cap, axis=-1), np.inf, radius_hi)
+
+    if kernel_kind == "rbf":
+        # Evaluate the decay at enclosing distances. Exponents above the
+        # series range use exp(-64) as an upper bound and zero as a lower bound.
+        r_lo, r_hi = np.minimum(cap, radius_lo), np.minimum(cap, radius_hi)
+        u_lo = np.nextafter(0.5 * np.nextafter(r_lo * r_lo, 0.0), 0.0)
+        u_hi = np.nextafter(0.5 * np.nextafter(r_hi * r_hi, np.inf), np.inf)
+        lo, _ = _exp_neg_bounds(np.minimum(cap, u_hi))
+        _, hi = _exp_neg_bounds(np.minimum(cap, u_lo))
+        lo = np.where(u_hi > cap, 0.0, lo)
+    else:
+        root = math.sqrt(3.0 if kernel_kind == "matern32" else 5.0)
+
+        u_lo = np.nextafter(np.minimum(cap, radius_lo) * math.nextafter(root, 0.0), 0.0)
+        u_hi = np.nextafter(np.minimum(cap, radius_hi) * math.nextafter(root, math.inf), np.inf)
+        u_lo, u_hi = np.minimum(cap, u_lo), np.minimum(cap, u_hi)
+        lo_exp, _ = _exp_neg_bounds(u_hi)
+        _, hi_exp = _exp_neg_bounds(u_lo)
+        poly_lo, poly_hi = np.nextafter(1.0 + u_hi, 0.0), np.nextafter(1.0 + u_lo, np.inf)
+        if kernel_kind == "matern52":
+            sq_at_hi_lo = np.nextafter(u_hi * u_hi, 0.0)
+            sq_at_lo_hi = np.nextafter(u_lo * u_lo, np.inf)
+            poly_lo = np.nextafter(poly_lo + np.nextafter(sq_at_hi_lo / 3.0, 0.0), 0.0)
+            poly_hi = np.nextafter(poly_hi + np.nextafter(sq_at_lo_hi / 3.0, np.inf), np.inf)
+        lo = np.where(u_hi >= cap, 0.0, np.nextafter(poly_lo * lo_exp, 0.0))
+        hi = np.minimum(1.0, np.nextafter(poly_hi * hi_exp, np.inf))
+
+    if c0_sq > 0.0:
+        # k_normalized = 1 - (1 - k) / (1 + c0_sq).
+        den = 1.0 + c0_sq
+        den_lo, den_hi = math.nextafter(den, 0.0), math.nextafter(den, math.inf)
+        lo = np.maximum(0.0, np.nextafter(1.0 - np.nextafter(np.nextafter(1.0 - lo, np.inf) / den_lo, np.inf), 0.0))
+        hi = np.minimum(1.0, np.nextafter(1.0 - np.nextafter(np.nextafter(1.0 - hi, 0.0) / den_hi, 0.0), np.inf))
+    same = np.all(a == b, axis=-1)
+    lo, hi = np.where(same, 1.0, lo), np.where(same, 1.0, hi)
+    approx = 0.5 * (lo + hi)
+    error = np.nextafter(np.maximum(approx - lo, hi - approx), np.inf)
+    return approx, error
+
+
+def _kernel_gram_upper(K: np.ndarray, K_err: np.ndarray, A: np.ndarray, center: float = 1.0) -> float:
+    """Enclose the largest eigenvalue of A.T @ K_exact @ A."""
+    p_z, p_eff = A.shape
+    abs_A = np.abs(A)
+    gram = A.T @ (K @ A)
+    abs_product = abs_A.T @ (np.abs(K) @ abs_A)
+    kern_product = abs_A.T @ (K_err @ abs_A)
+    pad = (4.0 * p_z + 8.0) * U_MACH_F64
+    err = np.nextafter(
+        pad * abs_product + (1.0 + pad) * kern_product
+        + p_z * ETA_SUB_F64 * (1.0 + np.sum(abs_A, axis=0)[:, None]),
+        np.inf,
+    )
+    _, residual_hi = _scaled_l2_bounds((gram - center * np.eye(p_eff)).ravel())
+    _, error_hi = _scaled_l2_bounds(err.ravel())
+    residual_hi = _up1(float(residual_hi) * (1.0 + 2.0 * U_MACH_F64) + p_eff * ETA_SUB_F64)
+    return _up2(center + _up1(residual_hi + float(error_hi)))
 
 def build_spatial_kriging_basis(
     coords: np.ndarray,
@@ -642,54 +800,65 @@ def build_spatial_kriging_basis(
     Z = X[z_idx]
     p_z = int(len(z_idx))
 
-    K_zz = _eval_normalized_kernel(Z, Z, kernel_kind, lengthscale, c0_sq)
-    K_zz = 0.5 * (K_zz + K_zz.T)
-    K_xz = _eval_normalized_kernel(X, Z, kernel_kind, lengthscale, c0_sq)
+    def fallback() -> SpatialKrigingBasis:
+        return SpatialKrigingBasis(
+            N, d, p_z, 1, kernel_kind, float(lengthscale), float(c0_sq), z_idx,
+            np.zeros((N, 1)), np.full(N, np.inf), 0.0, np.inf, np.inf,
+            1000.0 * (time.perf_counter() - t0),
+        )
 
-    vals, vecs = la.eigh(K_zz)
+    K_zz, err_zz = _eval_normalized_kernel(Z, Z, kernel_kind, lengthscale, c0_sq)
+    if np.any(~np.isfinite(K_zz)) or np.any(~np.isfinite(err_zz)):
+        return fallback()
+    try:
+        vals, vecs = la.eigh(K_zz)
+    except la.LinAlgError:
+        return fallback()
     cutoff = float(eig_rel_cutoff) * max(1.0, float(np.max(vals)))
-    keep = vals > cutoff
+    keep = (vals > 0.0) & (vals > cutoff)
     if not np.any(keep):
-        raise RuntimeError("Nystrom landmark kernel matrix has no positive eigenvalues.")
+        return fallback()
 
-    vals_k = vals[keep]
-    vecs_k = _canonical_sign_columns(vecs[:, keep])
-    A0 = vecs_k * (1.0 / np.sqrt(vals_k))[None, :]
+    A0 = _canonical_sign_columns(vecs[:, keep]) * (1.0 / np.sqrt(vals[keep]))[None, :]
     p_eff = int(A0.shape[1])
-
-    # Certified PSD contraction: rescale A0 -> A_cert so A_cert^T K_{ZZ,exact} A_cert <= I_{p_eff}!
-    # Uniform entrywise kernel roundoff bound |k_exact(x, z) - k_hat(x, z)| <= (2*d + 24) * u_mach:
-    eps_kern = (2.0 * d + 24.0) * U_MACH_F64
-    KA = K_zz @ A0
-    M_hat = A0.T @ KA
-    abs_A0 = np.abs(A0)
-    err_M_matmul = ((2.0 * p_z + 8.0) * U_MACH_F64) * float(
-        la.norm(abs_A0.T @ (np.abs(K_zz) @ abs_A0), ord="fro")
-    ) + (p_eff * p_eff) * ETA_SUB_F64
-    err_M_kern = (p_z * eps_kern) * float(np.sum(A0 * A0))
-    res_frob = float(la.norm(M_hat - np.eye(p_eff, dtype=float), ord="fro"))
-    lmax_M_hi = _up2(1.0 + res_frob + err_M_matmul + err_M_kern)
-    gram_scale = _up2(math.sqrt(max(1.0, lmax_M_hi)))
+    gram_hi = _kernel_gram_upper(K_zz, err_zz, A0)
+    if not math.isfinite(gram_hi):
+        return fallback()
+    # Verify the stored, rounded coefficients after contraction. A bound on
+    # ||A.T K A - I|| alone cannot show a strict contraction, so use a shifted
+    # identity to turn the same residual enclosure into a one-sided check.
+    slack = gram_hi - 1.0
+    gram_scale = _up2(math.sqrt(gram_hi) * (1.0 + slack + 8.0 * U_MACH_F64))
     A_cert = A0 / gram_scale
+    if not _kernel_gram_upper(K_zz, err_zz, A_cert, center=(1.0 / gram_scale)**2) <= 1.0:
+        return fallback()
 
-    Psi = K_xz @ A_cert
+    Psi = np.empty((N, p_eff))
+    psi_entry_err = np.empty_like(Psi)
     abs_A_cert = np.abs(A_cert)
-    # Entrywise discrepancy |Psi[i, a] - psi_exact(x_i)_a| from matmul + kernel evaluation roundoff:
-    psi_entry_err = (
-        ((p_z + 4.0) * U_MACH_F64) * (np.abs(K_xz) @ abs_A_cert)
-        + eps_kern * np.sum(abs_A_cert, axis=0)[None, :]
-        + p_z * ETA_SUB_F64
-    )
-    psi_err_l2_hi = np.nextafter(
-        np.sqrt(np.sum(psi_entry_err * psi_entry_err, axis=1) * (1.0 + (p_eff + 4.0) * U_MACH_F64)),
-        float("inf"),
-    )
-
-    # Certified lower bound on ||psi_exact(x_i)||_2^2 and outward Nystrom tail:
-    psi_exact_abs_lo = np.maximum(0.0, np.abs(Psi) - psi_entry_err)
-    sq_lo = np.maximum(0.0, (1.0 - (p_eff + 4.0) * U_MACH_F64) * np.sum(psi_exact_abs_lo * psi_exact_abs_lo, axis=1))
-    rem_hi = np.nextafter(np.maximum(0.0, 1.0 - sq_lo), float("inf"))
-    tail_sd = np.nextafter(np.nextafter(np.sqrt(rem_hi), float("inf")) + psi_err_l2_hi, float("inf"))
+    pad = (2.0 * p_z + 8.0) * U_MACH_F64
+    for start in range(0, N, 512):
+        rows = slice(start, start + 512)
+        K_xz, err_xz = _eval_normalized_kernel(X[rows], Z, kernel_kind, lengthscale, c0_sq)
+        Psi[rows] = K_xz @ A_cert
+        psi_entry_err[rows] = np.nextafter(
+            pad * (np.abs(K_xz) @ abs_A_cert)
+            + (1.0 + pad) * (err_xz @ abs_A_cert) + p_z * ETA_SUB_F64,
+            np.inf,
+        )
+    _, psi_err_l2_hi = _scaled_l2_bounds(psi_entry_err)
+    # A_cert is a contraction in the landmark RKHS. For the exact projected
+    # features, K - Psi_exact Psi_exact.T is PSD and its diagonal is
+    # 1 - ||Psi_exact[i]||^2. Add the stored feature error via the triangle inequality.
+    psi_exact_abs_lo = np.maximum(0.0, np.nextafter(np.abs(Psi) - psi_entry_err, 0.0))
+    psi_norm_lo, _ = _scaled_l2_bounds(psi_exact_abs_lo)
+    sq_lo = np.nextafter(psi_norm_lo * psi_norm_lo, 0.0)
+    if np.any(~np.isfinite(psi_err_l2_hi)) or np.any(sq_lo > 1.0):
+        return fallback()
+    rem_hi = np.nextafter(1.0 - sq_lo, np.inf)
+    tail_sd = np.nextafter(np.nextafter(np.sqrt(rem_hi), np.inf) + psi_err_l2_hi, np.inf)
+    if np.any(~np.isfinite(tail_sd)):
+        return fallback()
 
     row_norms = np.linalg.norm(Psi, axis=1)
     return SpatialKrigingBasis(
