@@ -1,0 +1,170 @@
+\section{Time-Uniform Non-Rectangular Kriging--Green Ambiguity Sets}
+\label{sec:ambiguity}
+
+Even with exact portal condensation (\Cref{sec:portal}), equipping the planner with independent per-state tabular confidence sets hits the $s$-rectangular multi-step barrier of \Cref{prop:bauer-dumping}. We now construct time-uniform, cross-state coupled ambiguity sets $\Uq(\delta_q)$ and $\UP(\delta_P)$ from the predictable trajectory log $\mathcal{D}_T$ (\Cref{ass:logging}), splitting the instance failure budget $\delta = \delta_q + \delta_P \in (0, 1)$ across costs and transitions. Crucially, our construction requires neither asymptotic $\chi^2$ calibrations nor Laplace approximations, handles unknown local adjacency via chronological prefix-splitting, and guards against structural misspecification via an automatic goodness-of-fit fallback.
+
+\subsection{Self-Normalized RKHS / Nystr\"om Cost Ambiguity Set}
+\label{sec:ambiguity-cost}
+
+Center the unknown state cost around the midpoint $q_{\mathrm{mid}} := \frac{1}{2}(q_{\min} + q_{\max})$, writing $y^*(i) := q^*(i) - q_{\mathrm{mid}} \in [-\sigma_q, \sigma_q]$ with Hoeffding sub-Gaussian proxy $\sigma_q := \frac{1}{2}(q_{\max} - q_{\min})$. Let $\psi: \Sspace \to \R^{p_q}$ be an $\mathcal{F}_0$-measurable finite feature map (for instance, a Nystr\"om kernel feature basis built from state coordinates or graph-Laplacian coordinates), stacked row-wise into $\Psi \in \R^{N \times p_q}$.
+
+\begin{assumption}[Finite-Feature Cost Envelope]
+\label{ass:cost-rkhs}
+There exist declared nonnegative tail bounds $\tau_i \ge 0$ ($i \in \Sspace$), truncation tolerance $\varepsilon_{\mathrm{trunc}, q} \ge 0$, complexity bound $B_q > 0$, and an unknown parameter vector $w^* \in \R^{p_q}$ such that
+\begin{equation}
+  \norm{w^*}_2 \;\le\; B_q
+  \qquad\text{and}\qquad
+  \abs{y^*(i) - \psi(i)^\top w^*} \;\le\; \varepsilon_i \;:=\; B_q \tau_i + \varepsilon_{\mathrm{trunc}, q}
+  \qquad \forall\, i \in \Sspace.
+  \label{eq:cost-envelope}
+\end{equation}
+\end{assumption}
+
+Notice that if $y^*$ lies in a reproducing kernel Hilbert space (RKHS) $\mathcal{H}_k$ with $\norm{y^*}_{\mathcal{H}_k} \le B_q$, then projecting onto an $m$-landmark Nystr\"om subspace automatically satisfies \Cref{ass:cost-rkhs} with $\tau_i = \sqrt{k(i, i) - \psi(i)^\top \psi(i)}$ by the Cauchy--Schwarz inequality, while avoiding numerical ill-conditioning of full $N \times N$ Gram matrices in binary64 arithmetic.
+
+Using only the empirical sufficient statistics $n_T(i)$ and $S_T(i) := \sum_{t=1}^T \mathbf{1}\{X_t = i\}\tilde{q}_t$, define the ridge Gram matrix and feature-response vector (for regularization $\kappa_q > 0$)
+\begin{equation}
+  V_T \;:=\; \kappa_q I_{p_q} + \Psi^\top \mathrm{diag}(n_T)\Psi,
+  \qquad
+  b_T \;:=\; \Psi^\top \bigl(S_T - n_T q_{\mathrm{mid}}\bigr),
+  \qquad
+  \hat{w}_T \;:=\; V_T^{-1} b_T.
+  \label{eq:cost-ridge}
+\end{equation}
+Let $E_T := \sum_{t=1}^T \psi(X_t)(\tilde{q}_t - q^*_{X_t})$ denote the zero-mean vector martingale. By the self-normalized martingale concentration inequality of \citet{AbbasiYadkori2011} (extended to include bounded truncation residuals $\abs{r_{\mathrm{trunc}}(i)} \le \varepsilon_i$), we obtain both a coupled linear-functional upper bound and pointwise confidence bands.
+
+\begin{theorem}[Time-Uniform Kriging--Green Cost Ambiguity Set]
+\label{thm:cost-band}
+Under \Cref{ass:logging,ass:cost-rkhs}, allocate $\delta_q = \delta_{q,\mathrm{KG}} + \delta_{q,\mathrm{KT}}$. Define the time-uniform martingale noise radius
+\begin{equation}
+  \beta_{\mathrm{noise}, T}(\delta_{q,\mathrm{KG}}) \;:=\; \sigma_q \sqrt{2 \log\!\left(\frac{\det(V_T)^{1/2} \det(\kappa_q I_{p_q})^{-1/2}}{\delta_{q,\mathrm{KG}}}\right)}.
+  \label{eq:cost-beta}
+\end{equation}
+Then with probability at least $1 - \delta_{q,\mathrm{KG}}$, simultaneously for every stopping time $T \ge 1$ and every nonnegative weight vector $\nu \in \R_{\ge 0}^N$ (including unit basis vectors $\nu = e_i$ and arbitrary policy occupancy vectors $\nu = \nu^\pi$), letting $a_\nu := \Psi^\top \nu \in \R^{p_q}$ and $z_\nu := V_T^{-1} a_\nu$,
+\begin{equation}
+  \abs{\inner{\nu}{q^*} - \Bigl(\inner{\nu}{\onevec} q_{\mathrm{mid}} + z_\nu^\top b_T\Bigr)}
+  \;\le\; \beta_{\mathrm{noise}, T} \norm{z_\nu}_{V_T}
+  \;+\; \kappa_q B_q \norm{z_\nu}_2
+  \;+\; \sum_{j=1}^N n_T(j)\abs{z_\nu^\top \psi(j)}\varepsilon_j
+  \;+\; \sum_{i=1}^N \nu_i \varepsilon_i.
+  \label{eq:cost-functional-bound}
+\end{equation}
+Intersecting the pointwise ($\nu = e_i$) intervals $[q^{\mathrm{KG}}_{\mathrm{lo}, i}, q^{\mathrm{KG}}_{\mathrm{hi}, i}]$ with time-uniform continuous-KT betting intervals $[q^{\mathrm{KT}}_{\mathrm{lo}, i}, q^{\mathrm{KT}}_{\mathrm{hi}, i}]$ calibrated at $\delta_{q,\mathrm{KT}} / N$ \citep{WaudbySmithRamdas2024,OrabonaJun2024} defines a non-rectangular cost ambiguity set $\Uq(\delta_q)$ containing $q^*$ uniformly over all $T \ge 1$ with probability at least $1 - \delta_q$.
+\end{theorem}
+
+The exact proof (including how floating-point Gram assembly and Cholesky forward-error residuals are absorbed strictly outward into~\eqref{eq:cost-functional-bound}) appears in Electronic Companion~\texttt{EC.2} and \texttt{EC.4}. Observe the structural payoff in~\eqref{eq:cost-functional-bound}: for a trajectory occupancy vector $\nu^\pi$, the uncertainty scales with $\norm{V_T^{-1/2} \Psi^\top \nu^\pi}_2$ rather than the sum of pointwise radii $\sum_i \nu^\pi_i \norm{V_T^{-1/2} \psi(i)}_2$.
+
+\subsection{Exact B\"ohning--Ville Non-Rectangular Transition Ellipsoid (Known Adjacency)}
+\label{sec:ambiguity-trans-2a}
+
+Transition uncertainty accounts for the dominant share of certificate width in multi-step SSPs (\Cref{sec:computational}). Rather than treating each row $p^*_i$ as an independent multinomial urn, we model passive transition kernels as an exponential-family tilt over a shared cross-state parameter vector $\theta^* \in \R^{d_\theta}$. Given a declared local candidate support $N(i) \supseteq S^*(i)$, let $f_0(i, j)$ be a known reference log-weight and $\phi(i, j) \in \R^{d_\theta}$ be an $\mathcal{F}_0$-measurable edge feature vector combining smooth spatial or operational drift basis functions with a centered self-loop laziness indicator $\mathbf{1}\{j = i\} - 1/|N(i)|$. Centering the self-loop indicator prevents an uncentered constant offset from inflating $\norm{\theta^*}_2$ by an order of magnitude.
+
+\begin{assumption}[Exponential-Family Transition Drift Envelope]
+\label{ass:trans-expfam}
+Let $\Sigma_0 = \mathrm{diag}(\sigma_0^2 I_{d_{\mathrm{drift}}}, \sigma_{0,\mathrm{self}}^2 I_{d_{\mathrm{self}}}) \succ 0$ be a declared prior covariance matrix, with complexity bound $B_\theta > 0$ and uniform logit residual bound $\varepsilon_{\mathrm{logit}} \ge 0$. For every state $i \in \Sspace$ with $|S^*(i)| \ge 2$, the true transition kernel admits the representation
+\begin{equation}
+  p^*_{ij} \;=\; \frac{\exp\!\bigl(f_0(i, j) + \phi(i, j)^\top \theta^* + \varepsilon_{ij}\bigr)}{\sum_{u \in S^*(i)} \exp\!\bigl(f_0(i, u) + \phi(i, u)^\top \theta^* + \varepsilon_{iu}\bigr)},
+  \qquad j \in S^*(i),
+  \label{eq:expfam-kernel}
+\end{equation}
+where $\norm{\Sigma_0^{-1/2}\theta^*}_2 \le B_\theta$ and $\max_{j \in S^*(i)} \abs{\varepsilon_{ij}} \le \varepsilon_{\mathrm{logit}}$ (up to any state-dependent constant shift, which cancels in~\eqref{eq:expfam-kernel}).
+\end{assumption}
+
+For any parameter $\theta \in \R^{d_\theta}$ and support family $\mathcal{N} = \{N(i)\}_{i \in \Sspace}$, define the model transition distribution $p_\theta(j \mid i; N(i)) \propto \exp(f_0(i, j) + \phi(i, j)^\top \theta)$ for $j \in N(i)$, and the sequential log-likelihood on $\mathcal{D}_T$:
+\begin{equation}
+  \ell_T(\theta) \;:=\; \sum_{t=1}^T \log p_\theta\bigl(Y_t \mid X_t; N(X_t)\bigr).
+  \label{eq:seq-loglik}
+\end{equation}
+Let $\hat{\theta}_{\mathrm{MAP}} := \arg\max_{\theta \in \R^{d_\theta}} \bigl\{\ell_T(\theta) - \frac{1}{2}\theta^\top \Sigma_0^{-1}\theta\bigr\}$ be the unique strictly concave maximum a posteriori estimate.
+
+A classic obstacle to nonasymptotic confidence sets for multinomial logistic models is that the Hessian $-\nabla^2 \ell_T(\theta) = \sum_{i} n_T(i)\, \mathrm{Cov}_{p_\theta(\cdot|i)}(\phi(i, \cdot))$ depends on the unknown $\theta$. We overcome this obstacle with zero asymptotic or Laplace approximation error using \citet{Bohning1992}'s global Loewner curvature domination: for any probability vector $p \in \Delta(\{1, \dots, d\})$, $\mathrm{diag}(p) - p p^\top \preceq \frac{1}{2}\bigl(I_d - \frac{1}{d}\onevec_d\onevec_d^\top\bigr)$. Letting $\Phi_i \in \R^{|N(i)| \times d_\theta}$ stack $\phi(i, j)^\top$ for $j \in N(i)$ and $\bar{\phi}^{\mathrm{unif}}_i := \frac{1}{|N(i)|}\sum_{j \in N(i)} \phi(i, j)$, define the \emph{exact global B\"ohning Hessian upper bound}
+\begin{equation}
+  H_{\mathrm{ub}, T} \;:=\; \frac{1}{2} \sum_{i : |N(i)| \ge 2} n_T(i) \sum_{j \in N(i)} \bigl(\phi(i, j) - \bar{\phi}^{\mathrm{unif}}_i\bigr)\bigl(\phi(i, j) - \bar{\phi}^{\mathrm{unif}}_i\bigr)^\top \;\succeq\; -\nabla^2 \ell_T(\theta)
+  \qquad \forall\,\theta \in \R^{d_\theta}.
+  \label{eq:bohning-hub}
+\end{equation}
+
+\begin{theorem}[Exact B\"ohning--Ville Non-Rectangular Transition Ellipsoid — Known Adjacency]
+\label{thm:trans-ellipsoid}
+Suppose \Cref{ass:logging,ass:trans-expfam} hold with known local support $N(i) = S^*(i)$ (\texttt{KG-Known}). Let $\Lambda_0 := \Sigma_0^{-1}$, $J_{\mathrm{MAP}} := -\nabla^2 \ell_T(\hat{\theta}_{\mathrm{MAP}}) + \Lambda_0 \succ 0$, and define the time-uniform sublevel threshold
+\begin{equation}
+  \bar{\tau}_T(\delta_{\mathrm{KG}})
+  \;:=\; \frac{1}{2} B_\theta^2
+  \;+\; \frac{1}{2}\log\det\!\bigl(I_{d_\theta} + \Sigma_0^{1/2} H_{\mathrm{ub}, T} \Sigma_0^{1/2}\bigr)
+  \;+\; \log\!\left(\frac{1}{\delta_{\mathrm{KG}}}\right)
+  \;+\; 2\, T_{\mathrm{eff}}\, \varepsilon_{\mathrm{logit}},
+  \label{eq:ville-threshold}
+\end{equation}
+where $T_{\mathrm{eff}} := \sum_{i : |S^*(i)| \ge 2} n_T(i)$. Then with probability at least $1 - \delta_{\mathrm{KG}}$, simultaneously for all $T \ge 1$, the true structural parameter $\theta^*$ lies in the exact likelihood sublevel set
+\begin{equation}
+  \Theta^{\mathrm{sub}}_T(\delta_{\mathrm{KG}})
+  \;:=\; \left\{\theta \in \R^{d_\theta} : \ell_T(\hat{\theta}_{\mathrm{MAP}}) - \ell_T(\theta) + \frac{1}{2}\theta^\top \Lambda_0 \theta - \frac{1}{2}\hat{\theta}_{\mathrm{MAP}}^\top \Lambda_0 \hat{\theta}_{\mathrm{MAP}} \;\le\; \bar{\tau}_T(\delta_{\mathrm{KG}})\right\}.
+  \label{eq:theta-sublevel}
+\end{equation}
+Furthermore, using the self-concordance of the multinomial log-partition function with maximum edge-span constant $D_{\max}$, there is a closed-form curvature retention factor $c \in (0, 1]$ and Cholesky precision factor $L_P$ ($L_P^\top L_P = c\, J_{\mathrm{MAP}}$) such that $\Theta^{\mathrm{sub}}_T(\delta_{\mathrm{KG}})$ is enclosed by the certified quadratic ellipsoid
+\begin{equation}
+  \Theta_T(\delta_{\mathrm{KG}}) \;:=\; \left\{\theta \in \R^{d_\theta} : \norm{L_P(\theta - \hat{\theta}_{\mathrm{MAP}})}_2 \;\le\; R_T\right\},
+  \qquad R_T := \sqrt{2 \bar{\tau}_T(\delta_{\mathrm{KG}})}.
+  \label{eq:theta-ellipsoid}
+\end{equation}
+\end{theorem}
+
+\begin{proof}[Proof Sketch]
+Consider the Gaussian Bayes-mixture likelihood ratio
+\[
+  M_T \;:=\; \int_{\R^{d_\theta}} \exp\!\Bigl(\ell_T(\theta) - \ell_T(\theta^*) - 2 T_{\mathrm{eff}}\varepsilon_{\mathrm{logit}}\Bigr)\, d\mathcal{N}(0, \Sigma_0)(\theta).
+\]
+Under \Cref{ass:logging,ass:trans-expfam}, $\abs{\log p^*(Y_t \mid X_t) - \log p_{\theta^*}(Y_t \mid X_t)} \le 2\varepsilon_{\mathrm{logit}}$ on every multi-neighbor transition, so $\E[M_T / M_{T-1} \mid \mathcal{F}_{T-1}] \le 1$ and $(M_t)_{t \ge 0}$ is a nonnegative supermartingale with $M_0 \le 1$. By Ville's maximal inequality, $\Prob(\exists T \ge 1 : M_T \ge 1/\delta_{\mathrm{KG}}) \le \delta_{\mathrm{KG}}$. On the complementary event, because $-\nabla^2 \ell_T(\theta) \preceq H_{\mathrm{ub}, T}$ globally by~\eqref{eq:bohning-hub}, second-order Taylor expansion around $\hat{\theta}_{\mathrm{MAP}}$ yields $\ell_T(\theta) - \frac{1}{2}\theta^\top\Lambda_0\theta \ge \ell_T(\hat{\theta}_{\mathrm{MAP}}) - \frac{1}{2}\hat{\theta}_{\mathrm{MAP}}^\top\Lambda_0\hat{\theta}_{\mathrm{MAP}} - \frac{1}{2}(\theta - \hat{\theta}_{\mathrm{MAP}})^\top (H_{\mathrm{ub}, T} + \Lambda_0)(\theta - \hat{\theta}_{\mathrm{MAP}})$ for \emph{all} $\theta \in \R^{d_\theta}$. Integrating this global quadratic minorizer analytically produces the exact closed-form log-determinant term $\frac{1}{2}\log\det(I + \Sigma_0^{1/2} H_{\mathrm{ub}, T}\Sigma_0^{1/2})$ with zero asymptotic remainder. Self-concordance of the log-sum-exp objective then converts the sublevel set~\eqref{eq:theta-sublevel} into the certified ellipsoid~\eqref{eq:theta-ellipsoid}. Full details appear in \texttt{EC.2}.
+\end{proof}
+
+\subsection{Unknown Local Adjacency via Prefix-Frozen Conditional-IIA (\texttt{KG-Radius})}
+\label{sec:ambiguity-trans-2b}
+
+In many routing and operational settings, exact local obstacles or prohibited edges are not known in advance; only a coarse public candidate radius $r_{\max}$ enclosing the true transition support ($S^*(i) \subseteq C(i) := \{j : \norm{x_j - x_i}_2 \le r_{\max}\}$) is available. Fitting a softmax likelihood over $C(i)$ directly introduces severe \emph{wall-blocked candidate bias}, because forbidden edges in $C(i) \setminus S^*(i)$ still appear in the softmax denominator and distort the gradient of $\ell_T(\theta)$.
+
+We eliminate this bias cleanly via a chronological $50/50$ sample split $\mathcal{D}_T = \mathcal{D}^{(1)}_{1:T_1} \sqcup \mathcal{D}^{(2)}_{T_1+1:T}$ ($T_1 = \lfloor T/2 \rfloor$):
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Prefix Support Freezing ($\mathcal{F}_{T_1}$-measurable):} From the prefix $\mathcal{D}^{(1)}$ alone, freeze each state's observed outgoing neighbor set $O_1(i) := \{j \in \Sspace : k^{(1)}_{ij} \ge 1\}$. By construction, $O_1(i) \subseteq S^*(i)$ contains \emph{zero wall-blocked or forbidden edges}.
+  \item \textbf{Suffix Conditional-IIA Supermartingale:} On the suffix $\mathcal{D}^{(2)}$, whenever $Y_t \in O_1(X_t)$ with $|O_1(X_t)| \ge 2$, evaluate the conditional softmax likelihood $p_\theta(Y_t \mid X_t; O_1(X_t))$ restricted strictly to $O_1(X_t)$. By the Independence of Irrelevant Alternatives (IIA) property of the exponential family~\eqref{eq:expfam-kernel},
+  \begin{equation}
+    p^*(j \mid i, O_1(i)) \;=\; \frac{p^*_{ij}}{\sum_{u \in O_1(i)} p^*_{iu}}
+    \;=\; \frac{\exp\!\bigl(f_0(i, j) + \phi(i, j)^\top \theta^* + \varepsilon_{ij}\bigr)}{\sum_{u \in O_1(i)} \exp\!\bigl(f_0(i, u) + \phi(i, u)^\top \theta^* + \varepsilon_{iu}\bigr)},
+    \qquad j \in O_1(i),
+    \label{eq:conditional-iia}
+  \end{equation}
+  so every unknown wall and unobserved edge outside $O_1(i)$ cancels identically!
+  \item \textbf{Predictable Escape Mass Bound:} Bound the suffix escape probability $\rho^*_{\mathrm{out}}(i) := P^*(S^*(i) \setminus O_1(i) \mid i)$ for each state $i$ using exact time-uniform Clopper--Pearson binomial bounds \citep{ClopperPearson1934} on the suffix hit/escape counts $(m^{(2)}_i, m^{(2)}_{\mathrm{in}, i})$, yielding $\overline{\rho}_{\mathrm{out}}(i) \in [0, 1]$.
+\end{enumerate}
+
+\begin{theorem}[Prefix-Frozen Conditional-IIA Certificate — Unknown Adjacency]
+\label{thm:prefix-iia}
+Under \Cref{ass:logging,ass:trans-expfam} with public step-radius enclosure $S^*(i) \subseteq C(i)$, define on the suffix $t = T_1 + 1, \dots, T$ the predictable likelihood ratio
+\[
+  L_t(\theta) \;:=\;
+  \begin{cases}
+    p_\theta(Y_t \mid X_t; O_1(X_t)) / p^*(Y_t \mid X_t, O_1(X_t)), & \text{if } Y_t \in O_1(X_t) \text{ and } |O_1(X_t)| \ge 2,\\
+    1, & \text{otherwise.}
+  \end{cases}
+\]
+Then $\E[L_t(\theta) \mid \mathcal{F}_{t-1}] = 1$ identically, so applying \Cref{thm:trans-ellipsoid} to the suffix conditional hits yields an exact time-uniform ellipsoid $\Theta^{(2)}_T(\delta_{\mathrm{KG}})$ containing $\theta^*$ with probability at least $1 - \delta_{\mathrm{KG}}$ with zero wall-blocked candidate bias. Combining $\Theta^{(2)}_T$ with the suffix escape bound $\rho^*_{\mathrm{out}}(i) \le \overline{\rho}_{\mathrm{out}}(i)$ gives exact unconditional bounds on $C(i)$:
+\begin{align}
+  p^*_{ij} &\;\ge\; \bigl(1 - \overline{\rho}_{\mathrm{out}}(i)\bigr)\, p^{\mathrm{cond}}_{\mathrm{lo}}(j \mid i), \qquad j \in O_1(i), \label{eq:track2b-uncond}\\
+  \DKL(\pi_i \,\|\, p^*_i) &\;=\; \DKL\!\bigl(\pi_i \,\|\, p^*_{\mathrm{cond}, i}\bigr) - \log\bigl(1 - \rho^*_{\mathrm{out}}(i)\bigr)
+  \;\le\; \DKL\!\bigl(\pi_i \,\|\, p^*_{\mathrm{cond}, i}\bigr) - \log\bigl(1 - \overline{\rho}_{\mathrm{out}}(i)\bigr) \label{eq:track2b-kl}
+\end{align}
+for every policy row with $\mathrm{supp}(\pi_i) \subseteq O_1(i)$.
+\end{theorem}
+
+The proof appears in \texttt{EC.2}. Intersecting the structural transition ambiguity set (from \Cref{thm:trans-ellipsoid} or \Cref{thm:prefix-iia}) with time-uniform tabular row-KL and Clopper--Pearson intervals yields the combined transition set $\UP(\delta_P)$.
+
+\subsection{Falsifiable Goodness-of-Fit Guard and Safe Fallback}
+\label{sec:ambiguity-gof}
+
+What happens if \Cref{ass:cost-rkhs} or \Cref{ass:trans-expfam} is violated—for example, due to a sharp cost discontinuity (cliff), localized vortex shear, or an under-specified complexity bound $(B_q, B_\theta)$? To guarantee fail-closed robustness, we run two purely data-driven Goodness-of-Fit (GoF) checks before deploying structural bounds: (i) for costs, checking whether any visited state has an empty intersection $[q^{\mathrm{KG}}_{\mathrm{lo}, i}, q^{\mathrm{KG}}_{\mathrm{hi}, i}] \cap [q^{\mathrm{KT}}_{\mathrm{lo}, i}, q^{\mathrm{KT}}_{\mathrm{hi}, i}] = \emptyset$ or excessive localized patch residual; and (ii) for transitions, checking whether the certified structural row model violates the empirical row-KL confidence ball on visited rows (via a downward-rounded signed KL lower bound) or localized patch drift tests.
+
+\begin{proposition}[Fail-Closed Validity Under Structural Misspecification]
+\label{prop:gof-fallback}
+Whenever either GoF detector rejects on $\mathcal{D}_T$, the planner discards the structural ellipsoid for that component and reverts entirely to the non-parametric tabular confidence set (continuous-KT costs and $s$-rectangular \texttt{Row-KL $\cap$ CP} transitions calibrated on the same failure budget). Under \Cref{ass:logging} alone (without \Cref{ass:cost-rkhs} or \Cref{ass:trans-expfam}), any fallback certificate remains statistically valid at the declared level $\delta$ on the tabular event; under \Cref{ass:cost-rkhs,ass:trans-expfam}, the joint event $\mathcal{E}_{\mathrm{valid}}(\delta)$ covers both GoF acceptance and fallback branches simultaneously with no post-selection leakage.
+\end{proposition}
+
+As we verify in \Cref{sec:exp-misspec}, this GoF guard catches adversarial discontinuities and under-specified prior bounds cleanly (maintaining zero certificate violations across the entire misspecification sweep) while triggering zero false fallbacks across all eight confirmation instances.

@@ -1,0 +1,432 @@
+\documentclass[11pt,letterpaper]{article}
+
+% =============================================================================
+% Electronic Companion for INFORMS Operations Research Submission
+% =============================================================================
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amsthm}
+\usepackage{newtxtext,newtxmath}
+\usepackage{microtype}
+\usepackage{setspace}
+\onehalfspacing
+
+\usepackage{mathtools}
+\usepackage{bm}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage[authoryear,round,semicolon]{natbib}
+\usepackage{xr-hyper}
+\usepackage[colorlinks=true,linkcolor=blue!55!black,citecolor=blue!55!black,urlcolor=blue!55!black]{hyperref}
+\usepackage[nameinlink,noabbrev]{cleveref}
+\usepackage{enumitem}
+
+% EC numbering convention matching INFORMS Operations Research Electronic Companions
+\renewcommand{\thesection}{EC.\arabic{section}}
+\renewcommand{\thesubsection}{EC.\arabic{section}.\arabic{subsection}}
+\renewcommand{\theequation}{EC.\arabic{equation}}
+\renewcommand{\thetable}{EC.\arabic{table}}
+\renewcommand{\thefigure}{EC.\arabic{figure}}
+
+\theoremstyle{plain}
+\newtheorem{eclemma}{Lemma}[section]
+\renewcommand{\theeclemma}{EC.\arabic{section}.\arabic{eclemma}}
+
+\newcommand{\Sspace}{\mathcal{S}}
+\newcommand{\Xext}{\mathcal{X}_G}
+\newcommand{\Eport}{E_\Gamma}
+\newcommand{\DKL}{D_{\mathrm{KL}}}
+\newcommand{\Uq}{\mathcal{U}_{q,T}}
+\newcommand{\UP}{\mathcal{U}_{P,T}}
+\newcommand{\Uglob}{U_{\mathrm{global}}}
+\newcommand{\Urow}{U_{\mathrm{row}}}
+\newcommand{\Lpoly}{L_{\mathrm{poly}}}
+\newcommand{\Lrow}{L_{\mathrm{row}}}
+\newcommand{\gprior}{\gamma_{\mathrm{prior}}}
+\newcommand{\onevec}{\mathbf{1}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\Prob}{\mathbb{P}}
+\newcommand{\norm}[1]{\left\|#1\right\|}
+\newcommand{\abs}[1]{\left|#1\right|}
+\newcommand{\inner}[2]{\left\langle #1, #2 \right\rangle}
+
+\externaldocument{main_or}
+
+\title{\textbf{Electronic Companion to\\``Non-Rectangular Statistical Certification and Spectral-Portal Quotient Planning for KL-Regularized Stochastic Shortest Paths''}}
+\author{Anonymous Authors}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\noindent
+This Electronic Companion provides complete proofs of all propositions, theorems, and corollaries stated in the main paper (\texttt{EC.1}--\texttt{EC.3}), finite-precision outward verification and zero-slack oracle specifications (\texttt{EC.4}), per-instance confirmation and structural witness tables (\texttt{EC.5}), and extended computational ablations (\texttt{EC.6}). All notation follows the canonical symbol table in the main manuscript identically.
+
+% =============================================================================
+\section{Proofs of Structural Failure Modes and Portal Quotient Theorems}
+\label{ec:proofs-portal}
+% =============================================================================
+
+\subsection{Proof of Proposition~1 (Plug-In Certainty Equivalence Self-Underestimation)}
+\begin{proof}
+(a) Fix $P^*$ and target $G$. For every proper stationary policy $\pi$ supported on $S^*$, equation~\eqref{eq:policy-cost} expresses $J^\pi(s_0; q, P^*) = \inner{\nu^\pi}{q} + \lambda \sum_{i \in \Xext} \nu^\pi_i \DKL(\pi_i \,\|\, p^*_i)$, which is an affine function of $q$. Because $V(s_0; q, P^*) = \inf_{\pi \in \Pi_{\mathrm{prop}}} J^\pi(s_0; q, P^*)$ is the pointwise infimum of affine functions, $q \mapsto V(s_0; q, P^*)$ is concave. By Jensen's inequality, for any unbiased estimator $\E[\hat{q}] = q^*$,
+\[
+  \E\bigl[V(s_0; \hat{q}, P^*)\bigr] \;\le\; V(s_0; \E[\hat{q}], P^*) \;=\; V^*(s_0; G),
+\]
+with strict inequality whenever $\hat{q}$ puts positive probability on realizations where distinct proper paths become strictly optimal. Meanwhile, by definition of $V^*$ on $(q^*, P^*)$, $V^*(s_0; G) \le J^{\hat{\pi}_{\mathrm{CE}}}(s_0; q^*, P^*)$ deterministically, hence $V^*(s_0; G) \le \E[J^{\hat{\pi}_{\mathrm{CE}}}(s_0; G)]$.
+
+(b) Fix exact unit costs $q^* \equiv 1$ and $\lambda = 1$, and consider a 3-state network $\Sspace = \{s_0, s_1, G\}$ with $G$ absorbing, passive transitions from $s_0$ going to $s_1$ or $G$ with probabilities $(1/2, 1/2)$, and passive transitions from $s_1$ looping to $s_1$ with probability $p^*_{\mathrm{fail}} = 1 - \eta$ and entering $G$ with probability $\eta \in (0, 1/2)$. After $n$ independent draws from $s_1$, with positive probability $(1 - \eta)^n$ (or whenever the empirical success frequency $\hat{\eta} > \eta$), the empirical plug-in model strictly overestimates $\eta$ (or omits the failure loop when $\hat{\eta} = 1$), yielding $\hat{V}(s_0; G) < V^*(s_0; G) \le J^{\hat{\pi}_{\mathrm{CE}}}(s_0; G)$. In the mirror regime where $s_0$ has a rare catastrophic loop edge $p^*_{\mathrm{fail}} \in (0, 1)$ that goes unsampled ($\hat{p}_{\mathrm{fail}} = 0$ with probability $(1 - p^*_{\mathrm{fail}})^n > 0$), $\hat{\pi}_{\mathrm{CE}}$ places positive mass only on observed edges, incurring an unbounded relative discrepancy between $\hat{V}(s_0; G)$ and $J^{\hat{\pi}_{\mathrm{CE}}}(s_0; G)$ as the missed loop probability approaches $1$ or redirects flow through high-cost detours.
+\end{proof}
+
+\subsection{Proof of Proposition~2 (Bauer Simplex Slack Dumping)}
+\begin{proof}
+Fix any state $i \in \Xext$ and any proper policy row $\pi_i$ with $\pi_{ij} > 0$ for $j \in S^*(i)$. On the compact convex polytope $\mathcal{P}^{\mathrm{box}}_i = \{p_i \in \R^{|S^*(i)|} : l_{ij} \le p_{ij} \le u_{ij},\; \sum_j p_{ij} = 1\}$, the objective
+\[
+  p_i \;\longmapsto\; \DKL(\pi_i \,\|\, p_i) \;=\; \sum_{j \in S^*(i)} \pi_{ij} \log \pi_{ij} - \sum_{j \in S^*(i)} \pi_{ij} \log p_{ij}
+\]
+is strictly convex in $p_i$. By the Bauer maximum principle, its maximum over $\mathcal{P}^{\mathrm{box}}_i$ is attained at an extreme point of $\mathcal{P}^{\mathrm{box}}_i$. Construct the feasible candidate $\tilde{p}_i \in \mathcal{P}^{\mathrm{box}}_i$ by setting $\tilde{p}_{ij} = l_{ij}$ for all $j \neq k_{\min}$ and $\tilde{p}_{i, k_{\min}} = l_{i, k_{\min}} + \rho_i$, which satisfies $\tilde{p}_{i, k_{\min}} \le u_{i, k_{\min}}$ by hypothesis and $\sum_j \tilde{p}_{ij} = \sum_j l_{ij} + \rho_i = 1$. Since $\max_{p_i \in \mathcal{P}^{\mathrm{box}}_i} \DKL(\pi_i \,\|\, p_i) \ge \DKL(\pi_i \,\|\, \tilde{p}_i)$, we immediately obtain
+\[
+  \max_{p_i \in \mathcal{P}^{\mathrm{box}}_i} \DKL(\pi_i \,\|\, p_i)
+  \;\ge\; \sum_{j \neq k_{\min}} \pi_{ij} \log \frac{\pi_{ij}}{l_{ij}}
+  \;+\; \pi_{i, k_{\min}} \log \frac{\pi_{i, k_{\min}}}{l_{i, k_{\min}} + \rho_i}.
+\]
+Comparing with the unnormalized entrywise lower-envelope bound $\sum_j \pi_{ij}\log(\pi_{ij}/l_{ij})$, the exact difference is $\pi_{i, k_{\min}} \log\bigl(1 + \rho_i / l_{i, k_{\min}}\bigr) = O(\pi_{i, k_{\min}})$, proving the claim.
+\end{proof}
+
+\subsection{Proof of Proposition~3 (Rank-One Portal Aliasing and Orthogonal-SVD Failure)}
+\begin{proof}
+Construct a symmetric two-room network $\mathcal{R}_1 \sqcup \Gamma \sqcup \mathcal{R}_2$ with portal $\Gamma = \{\gamma_1, \gamma_2\}$ separated by an interior baffle in $\mathcal{R}_2$ such that $\gamma_1$ leads directly to the absorbing goal $G \subset \mathcal{R}_2$ in one hop (cost $q_0$), while $\gamma_2$ enters a dead-end corridor of length $L_b \ge 2$ before wrapping around the baffle to $G$. Thus $z^*_G(\gamma_1) = e^{-q_0/\lambda}$ while $z^*_G(\gamma_2) \le e^{-(L_b+1)q_0/\lambda} \ll z^*_G(\gamma_1)$.
+(a) Any rank-one aggregation constraining $\hat{z}(\gamma_1) = \hat{z}(\gamma_2) = \bar{z}$ produces symmetric transition tilts in $\mathcal{R}_1$ whenever $s_0 \in \mathcal{R}_1$ is equidistant to $\gamma_1$ and $\gamma_2$, routing half the probability mass into the costly baffle channel $\gamma_2$ and incurring $\Omega(L_b q_0) = \Omega(1)$ regret regardless of sample size.
+(b) Let $K_{\Gamma\Gamma} \in \R^{n_\Gamma \times n_\Gamma}_{\ge 0}$ be a nonnegative asymmetric or multi-mode portal operator with singular value decomposition $K_{\Gamma\Gamma} = \sum_{r=1}^{n_\Gamma} \sigma_r u_r v_r^\top$. Whenever $n_\Gamma \ge 3$ and $K_{\Gamma\Gamma}$ has rank $\ge 2$, every singular vector $u_r, v_r$ for $r \ge 2$ is orthogonal to the strictly positive leading Perron/singular vector ($u_1 > 0, v_1 > 0$), so $u_r, v_r$ must change sign. Truncating to rank $k \in \{2, \dots, n_\Gamma - 1\}$ generically yields negative entries in $K^{(k)} = \sum_{r=1}^k \sigma_r u_r v_r^\top$, breaking $K^{(k)} \ge 0$ and destroying inverse-positivity of $I - K^{(k)}$.
+\end{proof}
+
+\subsection{Proof of Theorem~1 (Seam-Free Cone Positivity and Binary PoU Child Conservation)}
+\begin{proof}
+(a) Because $q_i \ge q_{\min} > 0$, $\beta_i = e^{-q_i/\lambda} \le \beta_{\max} := e^{-q_{\min}/\lambda} < 1$ for all $i \in \Xext$. Since $P \ge 0$ is row-stochastic, $M = \mathrm{diag}(\beta) P \ge 0$ satisfies $\norm{M_{\Xext\Xext}}_\infty \le \beta_{\max} < 1$. Every principal submatrix of $A = I - M_{\Xext\Xext}$—in particular $D = A_{\Eport\Eport}$ and each interior block $A_{\mathcal{R}_c^G \mathcal{R}_c^G}$—is strictly diagonally dominant with positive diagonal and nonpositive off-diagonal entries, hence a nonsingular M-matrix whose inverse is entrywise nonnegative \citep[Theorem~6.2.3]{BermanPlemmons1994}. Thus $B = \sum_{c=1}^C M_{\Eport \mathcal{R}_c^G} A_{\mathcal{R}_c^G \mathcal{R}_c^G}^{-1} M_{\mathcal{R}_c^G \Eport} \ge 0$ and $K_{\Gamma\Gamma} = D^{-1}B \ge 0$.
+
+To show $\norm{K_{\Gamma\Gamma}}_\infty < 1$, observe that the full matrix $A = I - M_{\Xext\Xext}$ satisfies $A \onevec_{\Xext} = (I - M_{\Xext\Xext})\onevec_{\Xext} \ge (1 - \beta_{\max})\onevec_{\Xext} > 0$. Applying block Gaussian elimination (Schur complement identity) to the vector $\onevec_{\Xext} = (\onevec_{\Eport}; \onevec_{\mathcal{R}^G})$ gives
+\[
+  S_{\Gamma\Gamma}\onevec_{\Eport}
+  \;=\; (A\onevec_{\Xext})_{\Eport} + \sum_{c=1}^C M_{\Eport \mathcal{R}_c^G} A_{\mathcal{R}_c^G \mathcal{R}_c^G}^{-1} (A\onevec_{\Xext})_{\mathcal{R}_c^G}
+  \;\ge\; (1 - \beta_{\max})\onevec_{\Eport} \;>\; 0,
+\]
+since $M_{\Eport\mathcal{R}_c^G} \ge 0$ and $A_{\mathcal{R}_c^G\mathcal{R}_c^G}^{-1} \ge 0$. Pre-multiplying by $D^{-1} \ge 0$ (whose rows have strictly positive row sums because $D \onevec_{\Eport} \le \onevec_{\Eport}$ implies $D^{-1}\onevec_{\Eport} \ge \onevec_{\Eport}$) yields
+\[
+  (I - K_{\Gamma\Gamma})\onevec_{\Eport} \;=\; D^{-1} S_{\Gamma\Gamma} \onevec_{\Eport} \;\ge\; (1 - \beta_{\max}) D^{-1}\onevec_{\Eport} \;\ge\; (1 - \beta_{\max})\onevec_{\Eport} \;>\; 0.
+\]
+Hence every row sum of the nonnegative matrix $K_{\Gamma\Gamma}$ satisfies $(K_{\Gamma\Gamma}\onevec_{\Eport})_i \le \beta_{\max} < 1$, proving $\rho(K_{\Gamma\Gamma}) \le \norm{K_{\Gamma\Gamma}}_\infty \le \beta_{\max} < 1$ and $(I - K_{\Gamma\Gamma})^{-1} = \sum_{k=0}^\infty K_{\Gamma\Gamma}^k \ge 0$. This holds identically when $G \cap \Gamma \neq \emptyset$ because goal portal vertices are simply excluded from $\Eport = \Gamma \setminus G$ and absorbed into the forcing vector $r_{\Xext}$.
+
+(b) For any disjoint partition $B_{\mathrm{par}} = \bigsqcup_{q=1}^k B_{\mathrm{ch}, q}$, the indicator vectors satisfy $\onevec_{B_{\mathrm{par}}} = \sum_{q=1}^k \onevec_{B_{\mathrm{ch}, q}}$. Linearity of the operator $H_c := A_{\mathcal{R}_c^G \mathcal{R}_c^G}^{-1} M_{\mathcal{R}_c^G \Eport}$ immediately yields~\eqref{eq:pou-conservation}, so computing $H_c \onevec_{B_{\mathrm{ch}, q}}$ for $q = 1, \dots, k-1$ determines the $k$-th child exactly via subtraction.
+\end{proof}
+
+\subsection{Proof of Theorem~2 (Monotone Nested-Cut Tightening and Certified Proper Lifting)}
+\begin{proof}
+(a) Since $0 \le \underline{M} \le M^* \le \overline{M}$ and the map $M \mapsto (I - M_{\Xext\Xext})^{-1} M_{\Xext G}\onevec_G$ is entrywise nondecreasing on nonnegative sub-Markov matrices, the full-resolution envelopes satisfy $\underline{z}^* \le z^*_{\Xext} \le \overline{z}^*$. On cut $\mathcal{B}$, for any $i \in B_a$ and any nonnegative $u \in \R^m_{\ge 0}$,
+\[
+  (L_{\mathcal{B}}\underline{K}_{\mathcal{B}} u)_i \;=\; \sum_{b=1}^m (\underline{K}_{\mathcal{B}})_{ab} u_b
+  \;\le\; \sum_{b=1}^m (\underline{K}_{\Gamma\Gamma} L_{\mathcal{B}})_{ib} u_b
+  \;=\; (\underline{K}_{\Gamma\Gamma} L_{\mathcal{B}} u)_i,
+\]
+and $(L_{\mathcal{B}}\underline{f}_{\mathcal{B}})_i \le \underline{f}_i$. Thus $\underline{z}_{\mathcal{B},\Eport} := L_{\mathcal{B}}\underline{u}_{\mathcal{B}}$ satisfies
+\[
+  (I - \underline{K}_{\Gamma\Gamma}) \underline{z}_{\mathcal{B},\Eport}
+  \;\le\; L_{\mathcal{B}}(I - \underline{K}_{\mathcal{B}})\underline{u}_{\mathcal{B}}
+  \;=\; L_{\mathcal{B}}\underline{f}_{\mathcal{B}}
+  \;\le\; \underline{f}_{\Eport}
+  \;=\; (I - \underline{K}_{\Gamma\Gamma})\underline{z}^*_{\Eport}.
+\]
+Pre-multiplying by $(I - \underline{K}_{\Gamma\Gamma})^{-1} \ge 0$ gives $\underline{z}_{\mathcal{B},\Eport} \le \underline{z}^*_{\Eport} \le z^*_{\Eport}$. Interior reconstruction~\eqref{eq:interior-recon} uses the nonnegative matrix $A_{\mathcal{R}_c^G\mathcal{R}_c^G}^{-1} \ge 0$, preserving $\underline{z}_{\mathcal{B}} \le z^*_{\Xext}$ globally. The symmetric inequality using $\overline{K}_{\mathcal{B}}$ and $\overline{f}_{\mathcal{B}}$ (under $\rho(\overline{K}_{\mathcal{B}}) < 1$) gives $z^*_{\Xext} \le \overline{z}_{\mathcal{B}}$. Taking $-\lambda \log(\cdot)$ (strictly decreasing) yields $L(\mathcal{B}) \le V^*(s_0; G) \le U_{\mathrm{sub}}(\mathcal{B})$.
+
+(b) If $\mathcal{B}' \prec \mathcal{B}$, every fine block $B'_{a'} \subseteq B_a$ satisfies $\min_{i \in B_a} (\cdot) \le \min_{i \in B'_{a'}} (\cdot)$ and $\max_{i \in B'_{a'}} (\cdot) \le \max_{i \in B_a} (\cdot)$. Substituting into $(I - \underline{K}_{\mathcal{B}'}) \underline{u}_{\mathcal{B}'}$ versus the piecewise-constant lifting of $\underline{u}_{\mathcal{B}}$ onto $\mathcal{B}'$ and applying inverse-positivity of $(I - \underline{K}_{\mathcal{B}'})^{-1} \ge 0$ (and symmetrically $(I - \overline{K}_{\mathcal{B}'})^{-1} \ge 0$) gives $\underline{z}_{\mathcal{B}} \le \underline{z}_{\mathcal{B}'} \le z^*_{\Xext} \le \overline{z}_{\mathcal{B}'} \le \overline{z}_{\mathcal{B}}$.
+
+(c) Let $\underline{z}_{\mathcal{B}} > 0$ be extended by $\underline{z}_{\mathcal{B}}(G) = \onevec_G$, and define the nonnegative Lyapunov vector $v_i := -\lambda \log \underline{z}_{\mathcal{B}}(i) \ge 0$ ($v_G = 0$). By construction, $\underline{z}_{\mathcal{B}} \le \underline{M}_{\Xext\Xext}\underline{z}_{\mathcal{B}} + \underline{M}_{\Xext G}\onevec_G$ on $\Xext$, with $\underline{M}_{ij} \le e^{-q_{\min}/\lambda} \hat{p}_{ij}$. Because the tilted policy $\hat{\pi}_{\mathcal{B}}(j \mid i) \propto \hat{p}_{ij} \underline{z}_{\mathcal{B}}(j)$ achieves the exact variational minimum of $\lambda \DKL(\pi_i \,\|\, \hat{p}_i) + \sum_j \pi_{ij} v_j$, we obtain for every $i \in \Xext$:
+\begin{align*}
+  q_{\min} + (\Pi_{\Xext\Xext} v)_i
+  &\;\le\; q_{\min} + \lambda \DKL(\hat{\pi}_{\mathcal{B}, i} \,\|\, \hat{p}_i) + \sum_{j \in \Sspace} \hat{\pi}_{\mathcal{B}}(j \mid i) v_j \\
+  &\;=\; q_{\min} - \lambda \log \sum_{j \in \Sspace} \hat{p}_{ij}\underline{z}_{\mathcal{B}}(j)
+  \;\le\; -\lambda \log \underline{z}_{\mathcal{B}}(i) \;=\; v_i.
+\end{align*}
+Hence $(I - \Pi_{\Xext\Xext}) v_{\Xext} \ge q_{\min}\onevec > 0$ with $v_{\Xext} \ge 0$. By M-matrix theory \citep[Theorem~6.2.3]{BermanPlemmons1994}, $\rho(\Pi_{\Xext\Xext}) < 1$, proving that $\hat{\pi}_{\mathcal{B}}$ is strictly proper.
+\end{proof}
+
+% =============================================================================
+\section{Proofs of Non-Rectangular Kriging--Green Ambiguity Sets}
+\label{ec:proofs-ambiguity}
+% =============================================================================
+
+\subsection{Proof of Theorem~3 (Time-Uniform RKHS / Nystr\"om Cost Ambiguity Set)}
+\begin{proof}
+Write $y^*(i) = \psi(i)^\top w^* + r_{\mathrm{trunc}}(i)$ with $\norm{w^*}_2 \le B_q$ and $\abs{r_{\mathrm{trunc}}(i)} \le \varepsilon_i$ by Assumption~2. Recall $V_T = \kappa_q I_{p_q} + \Psi^\top \mathrm{diag}(n_T)\Psi$ and $b_T = \Psi^\top (S_T - n_T q_{\mathrm{mid}})$. Decomposing each centered observation $\tilde{q}_t - q_{\mathrm{mid}} = \psi(X_t)^\top w^* + r_{\mathrm{trunc}}(X_t) + \xi_t$ (where $\xi_t := \tilde{q}_t - q^*_{X_t}$ is $\sigma_q$-sub-Gaussian conditional on $\mathcal{F}_{t-1}$ by Assumption~1), we obtain the exact algebraic identity
+\[
+  b_T \;=\; (V_T - \kappa_q I_{p_q}) w^* \;+\; \sum_{j=1}^N n_T(j)\, \psi(j)\, r_{\mathrm{trunc}}(j) \;+\; E_T,
+\]
+where $E_T := \sum_{t=1}^T \psi(X_t)\xi_t$. For any nonnegative vector $\nu \in \R_{\ge 0}^N$ with $a_\nu = \Psi^\top \nu$ and $z_\nu = V_T^{-1} a_\nu$,
+  \begin{align*}
+    \inner{\nu}{q^*} - \bigl(\inner{\nu}{\onevec} q_{\mathrm{mid}} + z_\nu^\top b_T\bigr)
+    &= \inner{\nu}{y^*} - z_\nu^\top b_T \\
+    &= a_\nu^\top w^* + \sum_{i=1}^N \nu_i r_{\mathrm{trunc}}(i)
+       - z_\nu^\top (V_T - \kappa_q I_{p_q}) w^* \\
+    &\quad - \sum_{j=1}^N n_T(j)(z_\nu^\top \psi(j)) r_{\mathrm{trunc}}(j)
+       - z_\nu^\top E_T \\
+    &= \kappa_q z_\nu^\top w^* - z_\nu^\top E_T
+       - \sum_{j=1}^N n_T(j)(z_\nu^\top \psi(j)) r_{\mathrm{trunc}}(j)
+       + \sum_{i=1}^N \nu_i r_{\mathrm{trunc}}(i),
+  \end{align*}
+using $z_\nu^\top V_T = a_\nu^\top$. Taking absolute values and applying Cauchy--Schwarz yields
+\[
+  \abs{\inner{\nu}{q^*} - \bigl(\inner{\nu}{\onevec} q_{\mathrm{mid}} + z_\nu^\top b_T\bigr)}
+  \;\le\; \norm{z_\nu}_{V_T}\norm{E_T}_{V_T^{-1}}
+  + \kappa_q B_q \norm{z_\nu}_2
+  + \sum_{j=1}^N n_T(j)\abs{z_\nu^\top \psi(j)}\varepsilon_j
+  + \sum_{i=1}^N \nu_i \varepsilon_i.
+\]
+By Theorem~1 of \citet{AbbasiYadkori2011}, $\Prob\bigl(\forall T \ge 1:\; \norm{E_T}_{V_T^{-1}} \le \beta_{\mathrm{noise}, T}(\delta_{q,\mathrm{KG}})\bigr) \ge 1 - \delta_{q,\mathrm{KG}}$. Simultaneously, applying the time-uniform continuous Krichevsky--Trofimov betting confidence sequence \citep{WaudbySmithRamdas2024,OrabonaJun2024} to each state $i \in \Sspace$ at level $\delta_{q,\mathrm{KT}}/N$ and taking a union bound gives $\Prob(\forall T \ge 1, \forall i:\; q^*_i \in [q^{\mathrm{KT}}_{\mathrm{lo}, i}, q^{\mathrm{KT}}_{\mathrm{hi}, i}]) \ge 1 - \delta_{q,\mathrm{KT}}$. Combining the two events by a union bound yields $\Prob(\forall T \ge 1:\; q^* \in \Uq(\delta_q)) \ge 1 - \delta_q$.
+\end{proof}
+
+\subsection{Proof of Theorem~4 (Exact B\"ohning--Ville Non-Rectangular Transition Ellipsoid)}
+\begin{proof}
+Let $\ell_T(\theta) = \sum_{t=1}^T \log p_\theta(Y_t \mid X_t; S^*(X_t))$ and $T_{\mathrm{eff}} = \sum_{i : |S^*(i)| \ge 2} n_T(i)$. Under Assumption~3, for any transition with $|S^*(i)| \ge 2$ and $\max_{j \in S^*(i)}\abs{\varepsilon_{ij}} \le \varepsilon_{\mathrm{logit}}$,
+\[
+  \frac{p_{\theta^*}(j \mid i)}{p^*_{ij}}
+  \;=\; \frac{\sum_{u \in S^*(i)} \exp(f_0(i, u) + \phi(i, u)^\top\theta^* + \varepsilon_{iu})}{\exp(\varepsilon_{ij})\sum_{u \in S^*(i)} \exp(f_0(i, u) + \phi(i, u)^\top\theta^*)}
+  \;\le\; e^{2\varepsilon_{\mathrm{logit}}},
+\]
+hence $\log p_{\theta^*}(Y_t \mid X_t) - \log p^*(Y_t \mid X_t) \le 2\varepsilon_{\mathrm{logit}}$. Define the Gaussian prior mixture process
+\[
+  M_T \;:=\; \int_{\R^{d_\theta}} \exp\!\Bigl(\ell_T(\theta) - \ell_T(\theta^*) - 2 T_{\mathrm{eff}} \varepsilon_{\mathrm{logit}}\Bigr)\, d\mathcal{N}(0, \Sigma_0)(\theta).
+\]
+For every fixed $\theta$, letting $L^{\mathrm{true}}_t(\theta) := p_\theta(Y_t \mid X_t)/p^*(Y_t \mid X_t)$, we have $\E[L^{\mathrm{true}}_t(\theta) \mid \mathcal{F}_{t-1}] = \sum_{j \in S^*(X_t)} p_\theta(j \mid X_t) = 1$, and because $\exp(\log p_\theta - \log p_{\theta^*} - 2\varepsilon_{\mathrm{logit}}) \le L^{\mathrm{true}}_t(\theta)$ whenever $|S^*(X_t)| \ge 2$ (and equals $1$ when $|S^*(X_t)| = 1$), Tonelli's theorem gives $\E[M_T \mid \mathcal{F}_{T-1}] \le M_{T-1}$ with $M_0 = 1$. Thus $(M_t)_{t \ge 0}$ is a nonnegative supermartingale, and Ville's inequality gives
+\[
+  \Prob\!\left(\exists\, T \ge 1 : M_T \ge \frac{1}{\delta_{\mathrm{KG}}}\right) \;\le\; \delta_{\mathrm{KG}}.
+\]
+
+Next, we lower-bound $M_T$ analytically with zero approximation error. For each state $i$ with $d_i := |S^*(i)| \ge 2$, the multinomial negative Hessian in logits is $\mathrm{diag}(p) - pp^\top \preceq \frac{1}{2}(I_{d_i} - \frac{1}{d_i}\onevec\onevec^\top)$ for all $p \in \Delta(\{1, \dots, d_i\})$ \citep{Bohning1992}. Pre- and post-multiplying by $\Phi_i^\top$ and $\Phi_i$ and summing over $n_T(i)$ yields $-\nabla^2 \ell_T(\theta) \preceq H_{\mathrm{ub}, T}$ globally for every $\theta \in \R^{d_\theta}$. Let $g_T(\theta) := \ell_T(\theta) - \frac{1}{2}\theta^\top\Lambda_0\theta$ with unique maximizer $\hat{\theta}_{\mathrm{MAP}}$ ($\nabla g_T(\hat{\theta}_{\mathrm{MAP}}) = 0$). By global Hessian domination,
+\[
+  g_T(\theta) \;\ge\; g_T(\hat{\theta}_{\mathrm{MAP}}) - \frac{1}{2}(\theta - \hat{\theta}_{\mathrm{MAP}})^\top (H_{\mathrm{ub}, T} + \Lambda_0)(\theta - \hat{\theta}_{\mathrm{MAP}})
+  \qquad \forall\,\theta \in \R^{d_\theta}.
+\]
+Substituting into $M_T$ and integrating the multivariate Gaussian exactly gives
+\begin{align*}
+  M_T &= \exp\bigl(-\ell_T(\theta^*) - 2T_{\mathrm{eff}}\varepsilon_{\mathrm{logit}}\bigr)
+         \det(2\pi\Sigma_0)^{-1/2} \int_{\R^{d_\theta}} \exp\bigl(g_T(\theta)\bigr)\, d\theta \\
+      &\ge \exp\bigl(g_T(\hat{\theta}_{\mathrm{MAP}}) - \ell_T(\theta^*) - 2T_{\mathrm{eff}}\varepsilon_{\mathrm{logit}}\bigr)
+         \det(I_{d_\theta} + \Sigma_0^{1/2} H_{\mathrm{ub}, T}\Sigma_0^{1/2})^{-1/2}.
+\end{align*}
+On the Ville event $\{M_T < 1/\delta_{\mathrm{KG}}\}$, taking logarithms and adding $\frac{1}{2}(\theta^*)^\top\Lambda_0\theta^* \le \frac{1}{2}B_\theta^2$ gives
+\[
+  g_T(\hat{\theta}_{\mathrm{MAP}}) - g_T(\theta^*)
+  \;\le\; \frac{1}{2}B_\theta^2 + \frac{1}{2}\log\det(I_{d_\theta} + \Sigma_0^{1/2}H_{\mathrm{ub}, T}\Sigma_0^{1/2}) + \log\frac{1}{\delta_{\mathrm{KG}}} + 2T_{\mathrm{eff}}\varepsilon_{\mathrm{logit}}
+  \;=\; \bar{\tau}_T(\delta_{\mathrm{KG}}),
+\]
+proving $\theta^* \in \Theta^{\mathrm{sub}}_T(\delta_{\mathrm{KG}})$.
+
+Finally, for any direction $v \in \R^{d_\theta}$ and scalar $s \ge 0$, each row log-partition function $A_i(\theta) = \log \sum_{j \in S^*(i)} \exp(f_0(i,j) + \phi(i,j)^\top \theta)$ has third derivative bounded by $\abs{\frac{d^3}{ds^3} A_i(\hat{\theta} + s v)} \le D_i(v) \frac{d^2}{ds^2} A_i(\hat{\theta} + s v)$ where $D_i(v) := \max_{j, u}\abs{(\phi(i,j) - \phi(i,u))^\top v}$ (self-concordance of the log-sum-exp function). Integrating twice yields the exact lower curvature bound $g_T(\hat{\theta}) - g_T(\hat{\theta} + \delta\theta) \ge \frac{1}{2} c\, \delta\theta^\top J_{\mathrm{MAP}} \delta\theta$ on $\Theta^{\mathrm{sub}}_T$ for the self-concordant retention factor $c = \psi_{\mathrm{sc}}(-D_{\max} R_0) \in (0, 1]$ (where $\psi_{\mathrm{sc}}(-t) = 2(e^{-t} + t - 1)/t^2$). Factoring $c\, J_{\mathrm{MAP}} = L_P^\top L_P$ yields $\norm{L_P(\theta^* - \hat{\theta}_{\mathrm{MAP}})}_2 \le \sqrt{2\bar{\tau}_T(\delta_{\mathrm{KG}})} = R_T$.
+\end{proof}
+
+\subsection{Proof of Theorem~5 (Prefix-Frozen Conditional-IIA Certificate)}
+\begin{proof}
+Because $O_1(i) = \{j : k^{(1)}_{ij} \ge 1\}$ depends exclusively on the prefix $\mathcal{D}^{(1)}_{1:T_1}$, the set family $\{O_1(i)\}$ is $\mathcal{F}_{T_1}$-measurable, hence predictable for every suffix step $t \in \{T_1 + 1, \dots, T\}$. Moreover, $O_1(i) \subseteq S^*(i)$ deterministically, so zero forbidden or wall-blocked edges enter $O_1(i)$. For any $t > T_1$, let $E_t := \{Y_t \in O_1(X_t) \text{ and } |O_1(X_t)| \ge 2\}$. Conditional on $\mathcal{F}_{t-1}$, if $|O_1(X_t)| \ge 2$, then
+\begin{align*}
+  \E\bigl[L_t(\theta) \mid \mathcal{F}_{t-1}\bigr]
+  &= \Prob\bigl(Y_t \in O_1(X_t) \mid \mathcal{F}_{t-1}\bigr)\, \sum_{j \in O_1(X_t)} p^*(j \mid X_t, O_1(X_t)) \frac{p_\theta(j \mid X_t; O_1(X_t))}{p^*(j \mid X_t, O_1(X_t))} \\
+  &\quad + \Prob\bigl(Y_t \notin O_1(X_t) \mid \mathcal{F}_{t-1}\bigr) \cdot 1
+  \;=\; \Prob(Y_t \in O_1(X_t)) \cdot 1 + \Prob(Y_t \notin O_1(X_t)) \cdot 1 \;=\; 1,
+\end{align*}
+and trivially $\E[L_t(\theta) \mid \mathcal{F}_{t-1}] = 1$ when $|O_1(X_t)| < 2$. By~\eqref{eq:expfam-kernel}, restricting $p^*_i$ to $O_1(i)$ cancels the unknown full normalizer $\sum_{u \in S^*(i)} \exp(\cdot)$ identically, so $p^*(j \mid i, O_1(i))$ obeys~\eqref{eq:conditional-iia} with the exact same $\theta^*$ and residual bound $\varepsilon_{\mathrm{logit}}$. Applying the proof of Theorem~4 to the suffix conditional likelihood establishes $\theta^* \in \Theta^{(2)}_T(\delta_{\mathrm{KG}})$ with probability at least $1 - \delta_{\mathrm{KG}}$.
+
+Independently on the suffix $\mathcal{D}^{(2)}$, each indicator $\mathbf{1}\{Y_t \in O_1(X_t)\}$ given $X_t = i$ is Bernoulli with exact hit probability $1 - \rho^*_{\mathrm{out}}(i) = \sum_{j \in O_1(i)} p^*_{ij}$. Applying time-uniform Clopper--Pearson binomial lower bounds to $(m^{(2)}_i, m^{(2)}_{\mathrm{in}, i})$ across states yields $1 - \rho^*_{\mathrm{out}}(i) \ge 1 - \overline{\rho}_{\mathrm{out}}(i)$ simultaneously. Since $p^*_{ij} = (1 - \rho^*_{\mathrm{out}}(i)) p^*(j \mid i, O_1(i))$ for all $j \in O_1(i)$,~\eqref{eq:track2b-uncond} and~\eqref{eq:track2b-kl} follow immediately by substituting $\log p^*_{ij} = \log p^*(j \mid i, O_1(i)) + \log(1 - \rho^*_{\mathrm{out}}(i))$ into $\DKL(\pi_i \,\|\, p^*_i)$.
+\end{proof}
+
+\subsection{Proof of Proposition~4 (Fail-Closed Goodness-of-Fit Fallback)}
+\begin{proof}
+Let $\mathcal{E}_{\mathrm{tab}}$ denote the time-uniform event that $q^*$ lies in the continuous-KT intervals and $P^*$ lies in the $s$-rectangular tabular \texttt{Row-KL $\cap$ CP} set (calibrated on budgets $\delta_{q,\mathrm{KT}}$ and $\delta_{\mathrm{row\text{-}KL}} + \delta_{\mathrm{CP}} + \delta_{\mathrm{unobs}}$), and let $\mathcal{E}_{\mathrm{struct}}$ denote the event of Theorems~3--5 under Assumptions~2--3. Let $F \in \{0, 1\}$ be the $\mathcal{F}_T$-measurable indicator that a GoF detector triggers fallback.
+(i) Under Assumption~1 alone (even when Assumptions~2--3 fail), whenever $F = 1$ the planner deploys strictly the tabular certificate valid on $\mathcal{E}_{\mathrm{tab}}$; hence on the event $\{F = 1\} \cap \mathcal{E}_{\mathrm{tab}}$, all bounds hold with probability at least $1 - \delta_{\mathrm{tab}}$ (note that GoF can only falsify misspecification on visited states and never certifies unvisited states when $F = 0$ under violated Assumptions~2--3).
+(ii) Under Assumptions~1--3 simultaneously, $\mathcal{E}_{\mathrm{valid}} := \mathcal{E}_{\mathrm{tab}} \cap \mathcal{E}_{\mathrm{struct}}$ holds with probability at least $1 - \delta$ by a union bound, and \emph{both} the structural branch ($F = 0$) and the tabular fallback branch ($F = 1$) are simultaneously valid on $\mathcal{E}_{\mathrm{valid}}$, eliminating any post-selection inflation.
+\end{proof}
+
+% =============================================================================
+\section{Proofs of Global Occupancy Duality and Polymatroid Lower Bounds}
+\label{ec:proofs-duality}
+% =============================================================================
+
+\subsection{Proof of Theorem~6 (Global Coupled Occupancy Upper Bound \texorpdfstring{$\Uglob(\pi)$}{U\_global(pi)})}
+\begin{proof}
+Let $\pi$ be proper on $\Xext$, so $\rho(\Pi_{\Xext\Xext}) < 1$ and $\nu^\pi = (I - \Pi_{\Xext\Xext}^\top)^{-1} e_{s_0} \ge 0$ is uniquely defined and independent of $(q^*, P^*)$. By~\eqref{eq:cost-decomp}, $J^\pi(s_0; G) = \inner{\nu^\pi}{q^*} + \lambda \sum_{i \in \Xext} \nu^\pi_i \DKL(\pi_i \,\|\, p^*_i)$.
+(a) On $\mathcal{E}_{\mathrm{valid}}(\delta)$, Theorem~3 with $\nu = \nu^\pi \ge 0$ directly bounds $\inner{\nu^\pi}{q^*}$ by both the pointwise sum $\sum_i \nu^\pi_i q_{\mathrm{hi}, i}$ and the coupled ridge-ellipsoid bound~\eqref{eq:cost-functional-bound}, yielding $\inner{\nu^\pi}{q^*} \le U^{\mathrm{cost}}_{\mathrm{global}}(\nu^\pi)$.
+
+(b) For the transition term, consider first \texttt{KG-Known} ($r_{\mathrm{unobs}, i} = 0$). Writing $\theta^* = \hat{\theta} + \delta\theta$ with $\norm{L_P \delta\theta}_2 \le R_T$, for every state $i \in \Xext$ with $|S^*(i)| \ge 2$ we decompose
+\[
+  \DKL(\pi_i \,\|\, p^*_i)
+  \;=\; \DKL(\pi_i \,\|\, p_{\theta^*, i}) + \sum_{j \in S^*(i)} \pi_{ij}\log\frac{p_{\theta^*, ij}}{p^*_{ij}}.
+\]
+Letting $u_{ij} := \varepsilon_{ij}$ with $\abs{u_{ij}} \le \varepsilon_{\mathrm{logit}}$ (Assumption~3), the exact logit perturbation identity gives
+\[
+  \sum_{j \in S^*(i)} \pi_{ij} \log \frac{p_{\theta^*, ij}}{p^*_{ij}}
+  \;=\; \log \sum_{v \in S^*(i)} p_{\theta^*, iv}\, e^{u_{iv}} \;-\; \sum_{j \in S^*(i)} \pi_{ij}\, u_{ij}
+  \;\le\; \varepsilon_{\mathrm{logit}} - (-\varepsilon_{\mathrm{logit}})
+  \;=\; 2\,\varepsilon_{\mathrm{logit}},
+\]
+uniformly for every policy row $\pi_i \in \Delta(S^*(i))$.
+
+Next, expand $\DKL(\pi_i \,\|\, p_{\theta^*, i})$ around $\hat{\theta}$:
+\[
+  \DKL(\pi_i \,\|\, p_{\hat{\theta}+\delta\theta, i}) - \DKL(\pi_i \,\|\, p_{\hat{\theta}, i})
+  \;=\; \bigl(A_i(\hat{\theta}+\delta\theta) - A_i(\hat{\theta})\bigr) - \bar{\phi}_{\pi, i}^\top \delta\theta,
+\]
+where $A_i(\theta) = \log \sum_j \exp(f_0(i,j) + \phi(i,j)^\top \theta)$. For the second-order remainder $A_i(\hat{\theta}+\delta\theta) - A_i(\hat{\theta}) - \bar{\phi}_{\hat{\theta}, i}^\top \delta\theta$, we have two simultaneous exact upper bounds: (i) by self-concordance of the log-sum-exp function $A_i$ with $\bar{\delta}_i \ge \max_{j, u}\abs{(\phi(i,j) - \phi(i,u))^\top \delta\theta}$ over $\norm{L_P \delta\theta}_2 \le R_T$, it is bounded by $\frac{1}{2}\psi_{\mathrm{sc}}(\bar{\delta}_i)\, \delta\theta^\top \mathrm{Cov}_{p_{\hat{\theta}, i}}(\phi(i, \cdot))\, \delta\theta$; and (ii) by \citet{Bohning1992}'s global Hessian domination $\nabla^2 A_i(\theta) \preceq \frac{1}{2}\sum_j (\phi(i,j) - \bar{\phi}^{\mathrm{unif}}_i)(\phi(i,j) - \bar{\phi}^{\mathrm{unif}}_i)^\top$, it is simultaneously bounded by the global quadratic form generated by $Q^\pi_{\mathrm{Bohn}}$. Multiplying by $\nu^\pi_i \ge 0$, summing over $i \in \Xext$, and substituting $\zeta := L_P \delta\theta$ ($\norm{\zeta}_2 \le R_T$) yields
+\begin{align*}
+  \sum_{i \in \Xext} \nu^\pi_i \bigl(\DKL(\pi_i \,\|\, p_{\theta^*, i}) - \DKL(\pi_i \,\|\, p_{\hat{\theta}, i})\bigr)
+  &\;\le\; R_T \norm{L_P^{-\top} g^\pi}_2 \\
+  &\quad + \frac{R_T^2}{2}\min\Bigl\{\lambda_{\max}\!\bigl(L_P^{-\top} Q^\pi_{\mathrm{sc}} L_P^{-1}\bigr),\; \lambda_{\max}\!\bigl(L_P^{-\top} Q^\pi_{\mathrm{Bohn}} L_P^{-1}\bigr)\Bigr\}.
+\end{align*}
+Under \texttt{KG-Radius}, Theorem~5 adds the exact escape-mass term $-\log(1 - \rho^*_{\mathrm{out}}(i)) \le -\log(1 - \overline{\rho}_{\mathrm{out}}(i)) = r_{\mathrm{unobs}, i}$ per state $i$. Combining parts (a) and (b) establishes $J^\pi(s_0; G) \le \Uglob(\pi)$.
+\end{proof}
+
+\subsection{Proof of Theorem~7 (Certified Non-Teleporting Optimistic Lower Bounds)}
+\begin{proof}
+Fix any query $(s_0, G)$ and condition on $\mathcal{E}_{\mathrm{valid}}(\delta)$, so $q^*_i \ge q_{\mathrm{lo}, i}$ (hence $\beta^*_i \le \overline{\beta}_i$) and $p^*_i \in \mathcal{P}_i$ for all $i \in \Xext$. Let $\overline{z} \in (0, 1]^N$ satisfy $\overline{z}_G = \onevec_G$ and the supersolution inequality~\eqref{eq:optimistic-supersol}. Since $p^*_i \in \mathcal{P}_i$ and $\beta^*_i \le \overline{\beta}_i$,
+\[
+  \overline{z}_i \;\ge\; \overline{\beta}_i \max_{p_i \in \mathcal{P}_i} \sum_j p_{ij}\overline{z}_j
+  \;\ge\; \beta^*_i \sum_{j \in S^*(i)} p^*_{ij}\overline{z}_j
+  \;=\; (M^*_{\Xext\Xext}\overline{z}_{\Xext} + M^*_{\Xext G}\onevec_G)_i
+  \qquad \forall\, i \in \Xext.
+\]
+Subtracting~\eqref{eq:mmatrix-system} gives $(I - M^*_{\Xext\Xext})(\overline{z}_{\Xext} - z^*_{\Xext}) \ge 0$. Because $(I - M^*_{\Xext\Xext})^{-1} \ge 0$, we obtain $\overline{z}_{\Xext} \ge z^*_{\Xext}$ componentwise, hence $-\lambda \log \overline{z}(s_0) \le -\lambda \log z^*_G(s_0) = V^*(s_0; G)$.
+
+It remains to verify that both inner maximizations over $\mathcal{P}_i$ are solved (or upper-bounded) exactly:
+(1) \textbf{Polymatroid Water-Filling ($\Lpoly$):} For a state $i$ with local candidate set $C(i) = O_1(i) \sqcup U_1(i)$ ($U_1(i) := C(i) \setminus O_1(i)$ unobserved candidates, with $U_1(i) = \emptyset$ under \texttt{KG-Known}), define the feasible set
+\[
+  \mathcal{P}^{\mathrm{poly}}_i \;:=\; \left\{p_i \in \R^{|C(i)|}_{\ge 0} : l_{ij} \le p_{ij} \le u_{ij},\; \sum_{j \in U_1(i)} p_{ij} \le \overline{\rho}_{\mathrm{out}}(i),\; \sum_{j \in C(i)} p_{ij} = 1\right\}.
+\]
+Writing $x_j := p_{ij} - l_{ij} \ge 0$ (with $l_{ij} = 0$ on $U_1(i)$), the capacity constraints $x_j \le u_{ij} - l_{ij}$, $\sum_{j \in U_1(i)} x_j \le \overline{\rho}_{\mathrm{out}}(i)$, and $\sum_{j \in C(i)} x_j = 1 - \sum_j l_{ij}$ define a polymatroid base polytope of a laminar rank function \citep{Edmonds1970}. By Edmonds's greedy theorem, sorting $j \in C(i)$ in nonincreasing order of $\overline{z}_j$ and greedily assigning $x_j$ up to its residual box and shared escape capacities attains the exact global maximum; moreover, the dual variables $(\mu_{\mathrm{sum}}, \mu_{\mathrm{esc}}, \alpha_j) \ge 0$ recovered directly from the threshold values of $\overline{z}_j$ satisfy LP weak duality $\sum_j p_{ij}\overline{z}_j \le \sum_j l_{ij}\overline{z}_j + \mu_{\mathrm{sum}}(1 - \sum_j l_{ij}) + \mu_{\mathrm{esc}}\overline{\rho}_{\mathrm{out}}(i) + \sum_j \alpha_j(u_{ij} - l_{ij})$ with zero duality gap, enabling exact outward-rounded verification in floating-point arithmetic.
+(2) \textbf{Multi-Step Row-KL ($\Lrow$):} On the convex intersection $\mathcal{P}^{\mathrm{KL}}_i = \{p_i \in [l_i, u_i] : \sum_j p_{ij} = 1,\; \DKL(p_{\hat{\theta}, i} \,\|\, p_i) \le r_i\}$, strong Lagrangian duality \citep{BenTal2013} reduces $\max_{p_i \in \mathcal{P}^{\mathrm{KL}}_i} \sum_j p_{ij}\overline{z}_j$ to a 1D convex dual minimization over the KL multiplier $\eta \ge 0$; any feasible dual pair $(\eta, \nu)$ yields a strictly valid upper bound on the inner maximum, certifying~\eqref{eq:optimistic-supersol}.
+\end{proof}
+
+% =============================================================================
+\section{Finite-Precision Outward Verification and Zero-Slack Oracle Protocol}
+\label{ec:ieee}
+% =============================================================================
+
+Every numerical certificate returned by Algorithm~\ref{alg:pq-kg} is hardened against IEEE-754 binary64 rounding errors ($u_{\mathrm{mach}} = 2^{-53}$, subnormal threshold $\eta_{\mathrm{sub}} = 2^{-1074}$) via a posteriori residual enclosures \citep{Higham2002}:
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Occupancy Residual Enclosure:} After solving $(I - \Pi_{\Xext\Xext}^\top)\hat{\nu} \approx e_{s_0}$, we compute the outward-rounded residual norm $\norm{(I - \Pi_{\Xext\Xext}^\top)\hat{\nu} - e_{s_0}}_1$, propagate source-row stochasticity drift, and add the exact Neumann-series amplification factor into $U^{\mathrm{cost}}_{\mathrm{global}}$ and $U^{\mathrm{KL}}_{\mathrm{global}}$.
+  \item \textbf{Whitened Cholesky Perturbation Guard:} Rather than trusting the smallest diagonal entry of $L_P$, we certify a strict lower bound $\sigma_{\min,\mathrm{lo}}(L_P) > 0$ via scaled SVD reconstruction and Weyl's perturbation theorem, enclosing $\norm{L_P^{-\top} g^\pi}_2$ using forward residuals $\norm{L_P Y - B}_2 / \sigma_{\min,\mathrm{lo}}(L_P)$.
+  \item \textbf{Log-Partition, Simplex-Row, and Supersolution Enclosure:} Self-concordance multipliers $\psi_{\mathrm{sc}}(\cdot)$ use cancellation-free alternating series near zero; lower-bound supersolutions~\eqref{eq:optimistic-supersol} round all matrix-vector products upward and evaluate $L = -\lambda \log_{\mathrm{hi}} \overline{z}(s_0)$ using the upper log endpoint so $L$ rounds strictly downward. In the counterfactual lower-bound attribution study (\Cref{sec:exp-conservatism}), simplex row upper caps $u_{ij} \le 1 - \sum_{k \neq j} l_{ik}$ are computed via exact exclusion prefix/suffix downward sums with outward upward complement (verified against exact rational arithmetic across all $62{,}433$ rows with $0$ exclusions, avoiding cancellation when a single entry dominates the row sum; the baseline confirmation planner retains its original sealed implementation untouched and is verified post-seal by the zero-slack oracle below).
+  \item \textbf{Post-Seal Zero-Slack Interval Oracle:} All empirical audits in Section~6 deserialize the sealed policy $\hat{\pi}$ independently from the planner, evaluate the exact ground-truth linear system on $(q^*, P^*)$ using escalating arbitrary-precision interval arithmetic with zero numerical tolerance slack, and classify every bound check strictly as \texttt{PASS}, \texttt{VIOLATION}, or \texttt{UNDECIDED}.
+\end{enumerate}
+
+% =============================================================================
+\section{Extended Benchmark Protocols and Per-Instance Confirmation Tables}
+\label{ec:tables}
+% =============================================================================
+
+\Cref{tab:ec-permap} reports the complete per-instance confirmation ratios and deployed-cost deltas across all eight independently generated 3D bottleneck networks ($192$ unseen queries, $43{,}968$ zero-slack oracle checks, $0$ violations). \Cref{tab:ec-witnesses} reports the post-seal finite-feature structural witness diagnostics (cost contracts $8/8$ and transition contracts $16/16$ across both \texttt{KG-Known} and \texttt{KG-Radius}). \Cref{tab:ec-fulfillment-pernet} and \Cref{tab:ec-amortization} report per-network fulfillment-transfer ratios and the full projected serial multi-query amortization schedule from Section~6.
+
+\begin{table}[ht]
+\centering
+\caption{Per-Instance Out-of-Sample Confirmation Metrics Across Eight Independent 3D Bottleneck Networks ($24$ Unseen Queries per Network). Primary Endpoint Is $R_m = \overline{W}^{\mathrm{PQ\text{-}KG\text{-}Known}}_m / \overline{W}^{\mathrm{PQ\text{-}Tabular\text{-}RDP}}_m$ ($8/8 < 0.50$, Exact Sign-Test $p = 1/256$).}
+\label{tab:ec-permap}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}rrrrrrrr@{}}
+\toprule
+\textbf{Instance} & \textbf{Primary $R_m$} & \textbf{PQ / Row-KL} & \textbf{FS / Row-KL} & \textbf{PQ $\Delta J$} & \textbf{FS $\Delta J$} & \textbf{PQ KG-Rad.} & \textbf{FS KG-Rad.} \\
+\textbf{Seed} & (\texttt{PQ-KG/Tab}) & (Width Ratio) & (Width Ratio) & (vs.\ \texttt{Row-KL}) & (vs.\ \texttt{Row-KL}) & (vs.\ Rad.\ Tab.) & (vs.\ Rad.\ Tab.) \\
+\midrule
+2111130386 & 0.1868 & 0.2161 & 0.2037 & $-24.891$ & $-18.908$ & 0.5284 & 0.5144 \\
+387613768  & 0.1914 & 0.2218 & 0.2082 & $-25.371$ & $-18.910$ & 0.5608 & 0.5384 \\
+1175961594 & 0.1887 & 0.2199 & 0.2042 & $-24.467$ & $-19.432$ & 0.5649 & 0.5409 \\
+576794867  & 0.1915 & 0.2227 & 0.2104 & $-21.666$ & $-16.443$ & 0.5415 & 0.5311 \\
+311023027  & 0.1925 & 0.2251 & 0.2112 & $-23.366$ & $-17.565$ & 0.5627 & 0.5403 \\
+2146205772 & 0.1912 & 0.2220 & 0.2070 & $-23.674$ & $-18.003$ & 0.5450 & 0.5332 \\
+1881862522 & 0.1914 & 0.2214 & 0.2069 & $-27.679$ & $-19.398$ & 0.5309 & 0.5176 \\
+1386095214 & 0.1823 & 0.2132 & 0.2027 & $-28.993$ & $-21.902$ & 0.5423 & 0.5294 \\
+\midrule
+\textbf{Mean / Pooled} & \textbf{0.1895} & \textbf{0.2201} & \textbf{0.2066} & \textbf{$-25.013$} & \textbf{$-18.820$} & \textbf{0.5469} & \textbf{0.5305} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[ht]
+\centering
+\caption{Post-Seal Structural Witness Diagnostics on the Eight Confirmation Instances (Cost Bound $B_q = 0.50$; Transition Diagnostic Bounds $B_\theta = 1.30$, $\varepsilon_{\mathrm{logit}} = 0.028$). All Cost ($8/8$) and Transition ($16/16$) Checks Pass.}
+\label{tab:ec-witnesses}
+\footnotesize
+\setlength{\tabcolsep}{4.2pt}
+\begin{tabular}{@{}rrrrrrr@{}}
+\toprule
+\textbf{Instance Seed} & \textbf{Cost $\norm{w^*}_2$} & \textbf{Max Tail Ratio} & \textbf{Suffix Escape} & \textbf{Eff.\ Cond.\ Hits} & \textbf{Cost Witness} & \textbf{Trans.\ Witness} \\
+\midrule
+2111130386 & 0.4342 & 0.0641 & 10.77\% & 204,957 & Pass & Pass (2/2) \\
+387613768  & 0.4362 & 0.0782 & 10.79\% & 204,981 & Pass & Pass (2/2) \\
+1175961594 & 0.4385 & 0.0618 & 11.01\% & 204,480 & Pass & Pass (2/2) \\
+576794867  & 0.4371 & 0.0617 & 10.85\% & 204,864 & Pass & Pass (2/2) \\
+311023027  & 0.4364 & 0.0678 & 11.24\% & 203,931 & Pass & Pass (2/2) \\
+2146205772 & 0.4377 & 0.0642 & 11.03\% & 204,384 & Pass & Pass (2/2) \\
+1881862522 & 0.4374 & 0.0601 & 11.26\% & 203,872 & Pass & Pass (2/2) \\
+1386095214 & 0.4367 & 0.0674 & 11.19\% & 204,015 & Pass & Pass (2/2) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[ht]
+\centering
+\caption{Per-Network Results and Structural Witnesses on the Six-Hub Stochastic Fulfillment Transfer Study ($16$ Cross-Hub Queries per Network, $0$ Fallbacks, $0$ Oracle Violations).}
+\label{tab:ec-fulfillment-pernet}
+\footnotesize
+\setlength{\tabcolsep}{4.2pt}
+\begin{tabular}{@{}rrrrrrrr@{}}
+\toprule
+\textbf{Network} & \textbf{States $N$} & \textbf{Portals (\%)} & \textbf{PQ KG-Known} & \textbf{PQ KG-Known} & \textbf{PQ KG-Rad.} & \textbf{Cost Wit.} & \textbf{Trans.\ Wit.} \\
+\textbf{Seed} & & & \textbf{/ Tab.\ Known} & \textbf{/ Row-KL} & \textbf{/ Tab.\ Rad.} & ($\norm{w^*}_2$) & (Whitened Norm) \\
+\midrule
+7000 & 2,593 & 54 (2.08\%) & 0.3562 & 0.3552 & 0.4780 & Pass (0.5000) & Pass (0.9415) \\
+7001 & 2,573 & 54 (2.10\%) & 0.3454 & 0.3476 & 0.4769 & Pass (0.1873) & Pass (0.9008) \\
+7002 & 2,574 & 54 (2.10\%) & 0.3491 & 0.3475 & 0.4894 & Pass (0.1948) & Pass (0.8928) \\
+7003 & 2,575 & 54 (2.10\%) & 0.3507 & 0.3502 & 0.4825 & Pass (0.1797) & Pass (0.9185) \\
+\midrule
+\textbf{Pooled} & \textbf{2,578.8} & \textbf{54 (2.09\%)} & \textbf{0.3502} & \textbf{0.3501} & \textbf{0.4816} & \textbf{Pass (4/4)} & \textbf{Pass (8/8)} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[ht]
+\centering
+\caption{Projected Serial Multi-Query Amortization Schedule Derived from the Eight-Network Confirmation Study ($T_{\mathrm{init}} = 51.48\,\text{s}$; Per-Query Latency $12.33\,\text{s}$ for \texttt{PQ-KG-Known} vs.\ $18.08\,\text{s}$ for \texttt{FS-KG-Known}).}
+\label{tab:ec-amortization}
+\footnotesize
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}rrrrrrr@{}}
+\toprule
+\textbf{Queries $K$} & \textbf{PQ Total (s)} & \textbf{PQ / Query (s)} & \textbf{FS Total (s)} & \textbf{FS / Query (s)} & \textbf{Total Speedup} & \textbf{Policy-Only Speedup} \\
+\midrule
+1   &   63.81 & 63.81 &   69.56 & 69.56 & $1.09\times$ & $1.10\times$ \\
+5   &  113.12 & 22.62 &  141.89 & 28.38 & $1.25\times$ & $1.31\times$ \\
+10  &  174.77 & 17.48 &  232.30 & 23.23 & $1.33\times$ & $1.43\times$ \\
+24  &  347.37 & 14.47 &  485.45 & 20.23 & $1.40\times$ & $1.55\times$ \\
+50  &  667.91 & 13.36 &  955.58 & 19.11 & $1.43\times$ & $1.61\times$ \\
+100 & 1284.34 & 12.84 & 1859.68 & 18.60 & $1.45\times$ & $1.65\times$ \\
+250 & 3133.63 & 12.53 & 4571.98 & 18.29 & $1.46\times$ & $1.67\times$ \\
+500 & 6215.77 & 12.43 & 9092.47 & 18.18 & $1.46\times$ & $1.68\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% =============================================================================
+\section{Extended Scalability and Auxiliary Ablations}
+\label{ec:ablations}
+% =============================================================================
+
+\paragraph{Known-Model High-Resolution PoU Scaling ($47^3$ Networks).}
+To isolate the pure computational speedup of binary Partition-of-Unity child conservation (\Cref{thm:pou-conservation}) at higher spatial resolution, we evaluate $12$ independent $47^3$ multi-chamber networks under known passive dynamics against a matched sparse matrix-free solver. Binary PoU saves $28.80\%$ of net planning time on average ($11/12$ faster; $28.03\%$ including GP fitting and operator assembly) with zero certificate violations across $2{,}304$ method-tagged task events ($900$ distinct geometric queries) and $792$ exact deployed-policy evaluations.
+
+\paragraph{Graph-Laplacian Cost-Only Ablation.}
+Replacing tabular cost intervals with smooth graph-Laplacian RKHS cost certificates while keeping tabular transition bounds tightens 3D certificate widths by less than $2\%$ relative to full tabular baselines, confirming that cross-state transition coupling (\Cref{thm:trans-ellipsoid,thm:global-occupancy})—rather than cost smoothing alone—is the primary driver of the $81.05\%$ reduction in \Cref{tab:confirm-3d}.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}

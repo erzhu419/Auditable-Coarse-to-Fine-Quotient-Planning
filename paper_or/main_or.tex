@@ -1,0 +1,113 @@
+\documentclass[11pt,letterpaper]{article}
+
+% =============================================================================
+% INFORMS Operations Research Style Preamble (11pt Times, 1-in margins, 1.5x)
+% =============================================================================
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amsthm}
+\usepackage{newtxtext,newtxmath}
+\usepackage{microtype}
+\usepackage{setspace}
+\onehalfspacing
+
+\usepackage{mathtools}
+\usepackage{bm}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,calc,backgrounds}
+
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[authoryear,round,semicolon]{natbib}
+\usepackage[colorlinks=true,linkcolor=blue!55!black,citecolor=blue!55!black,urlcolor=blue!55!black]{hyperref}
+\usepackage[nameinlink,noabbrev]{cleveref}
+\usepackage{enumitem}
+
+% Clean INFORMS-style headers & theorem environments
+\theoremstyle{plain}
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+\newtheorem{corollary}{Corollary}
+
+\theoremstyle{definition}
+\newtheorem{assumption}{Assumption}
+\newtheorem{definition}{Definition}
+\newtheorem{example}{Example}
+
+\crefname{assumption}{Assumption}{Assumptions}
+\Crefname{assumption}{Assumption}{Assumptions}
+\crefname{remark}{Remark}{Remarks}
+\Crefname{remark}{Remark}{Remarks}
+
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}
+
+% Canonical single-meaning macros (locked to TERMINOLOGY_AND_SYMBOLS.md)
+\newcommand{\Sspace}{\mathcal{S}}
+\newcommand{\Xext}{\mathcal{X}_G}
+\newcommand{\Eport}{E_\Gamma}
+\newcommand{\DKL}{D_{\mathrm{KL}}}
+\newcommand{\Uq}{\mathcal{U}_{q,T}}
+\newcommand{\UP}{\mathcal{U}_{P,T}}
+\newcommand{\Uglob}{U_{\mathrm{global}}}
+\newcommand{\Urow}{U_{\mathrm{row}}}
+\newcommand{\Lpoly}{L_{\mathrm{poly}}}
+\newcommand{\Lrow}{L_{\mathrm{row}}}
+\newcommand{\gprior}{\gamma_{\mathrm{prior}}}
+\newcommand{\onevec}{\mathbf{1}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\Prob}{\mathbb{P}}
+\newcommand{\norm}[1]{\left\|#1\right\|}
+\newcommand{\abs}[1]{\left|#1\right|}
+\newcommand{\inner}[2]{\left\langle #1, #2 \right\rangle}
+
+% Compact math/table spacing
+\setlength{\parskip}{3pt}
+\allowdisplaybreaks
+
+\title{\textbf{Non-Rectangular Statistical Certification and Spectral-Portal Quotient Planning for KL-Regularized Stochastic Shortest Paths}}
+
+\author{Anonymous Authors\thanks{Manuscript prepared for submission to \emph{Operations Research} (Area of Review: Stochastic Models / Optimization). Electronic Companion (\texttt{EC.1}--\texttt{EC.6}) accompanies this paper.}}
+
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+We study data-driven multi-query planning in large Kullback--Leibler (KL)-regularized stochastic shortest path (KL-SSP) problems, where a decision maker must answer repeated unseen target queries from a finite logged trajectory dataset while certifying rigorous two-sided performance guarantees $L \le V^* \le J^{\hat{\pi}} \le U$. Existing methodologies face an acute rectangularity--scalability dilemma: plug-in certainty equivalence systematically underestimates its own deployed cost; classical $s$-rectangular robust Markov decision processes project coupled statistical confidence regions onto independent state-wise rows, causing $\Theta(\sqrt{r_i})$ ambiguity penalties to compound over long horizons; general non-rectangular robust MDPs are strongly NP-hard; and standard state-aggregation heuristics lose cone positivity or incur nonvanishing aliasing regret.
+
+We resolve this dilemma through two mutually reinforcing constructions. First, we introduce a \emph{seam-free spectral-portal quotient operator} $K_{\Gamma\Gamma} = D^{-1}B \ge 0$ obtained by preconditioning the exact M-matrix Schur complement on bottleneck vertex separators $\Gamma$, together with binary Fiedler Partition-of-Unity refinement that conserves boundary data with 50\% fewer backsolves and monotone nested-cut bounds. Second, we construct time-uniform, non-rectangular \emph{Kriging--Green ambiguity sets} combining self-normalized reproducing-kernel martingale bands for costs, a B\"ohning-dominated Ville Bayes-mixture supermartingale for log-linear transition drifts (extended to unknown local adjacency via chronological prefix-frozen conditional independence of irrelevant alternatives), and a falsifiable goodness-of-fit fallback. Exploiting the exact transient occupancy measure $\nu^\pi = (I - \Pi_{\Xext\Xext}^\top)^{-1} e_{s_0}$ of any proper policy $\pi$, we show that global non-rectangular upper certification over a single shared structural parameter reduces to a tractable concave program, paired with a Rado--Edmonds polymatroid water-filling optimistic lower bound.
+
+Across eight independently generated 3D bottleneck networks ($N \approx 15{,}600$, 192 unseen queries, 43,968 zero-slack oracle checks with zero violations), our portal-quotient non-rectangular planner reduces certified width by $81.05\%$ relative to matched multi-step tabular robust dynamic programming ($38.66$ vs.\ $204.19$, winning $8/8$ instances with exact sign-test $p = 1/256$; same-policy global occupancy alone cuts upper bounds by $37.04\%$) and lowers deployed cost to $20.24$ (regret $1.18$, outperforming both $s$-rectangular row-KL robust DP at $45.25$ and uncertified plug-in control at $36.56$) while cutting policy-synthesis latency by $40.8\%$ relative to full-state planning, though an ultra-tight absolute width target of $0.15$ remains unreached ($0/192$) at finite sample budgets. Four supplementary computational studies ($64{,}192$ additional zero-slack checks, zero violations) further establish $27.3\%$ width tightening under $61.8\%$ false-positive radius edges, $65.0\%$ width reduction and sub-plug-in deployed cost ($21.30$ vs.\ $22.10$) on a six-hub stochastic fulfillment network, transition-dominated remaining gap attribution ($72.5\%$ of upper excess) with an explicit conservatism--latency Pareto frontier, and zero-violation fail-safe behavior across prior-complexity misspecification up to $2.0\times$ and non-smooth regime discontinuities.
+
+\medskip
+\noindent\textbf{Keywords:} robust Markov decision processes; non-rectangular ambiguity sets; stochastic shortest paths; KL-regularized control; Schur complement; time-uniform confidence sequences; occupancy duality.
+\end{abstract}
+
+\newpage
+
+% =============================================================================
+% Main Text Sections (Target: 30-32 pages excluding References)
+% =============================================================================
+\input{sections/sec1_introduction}
+\input{sections/sec2_problem_and_failures}
+\input{sections/sec3_portal_quotient}
+\input{sections/sec4_kriging_green_ambiguity}
+\input{sections/sec5_occupancy_duality_and_synthesis}
+\input{sections/sec6_computational_study}
+\input{sections/sec7_insights_and_conclusion}
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}

@@ -1,0 +1,103 @@
+\section{Problem Formulation and Structural Failure Modes}
+\label{sec:problem}
+
+\subsection{Multi-Query KL-Regularized Stochastic Shortest Paths}
+\label{sec:problem-model}
+
+Consider a finite state space $\Sspace = \{1, \dots, N\}$ equipped with an unknown passive Markov transition kernel $P^* = (p^*_{ij})_{i,j \in \Sspace}$ ($P^* \onevec = \onevec$, $p^*_{ij} \ge 0$) with per-state support $S^*(i) := \{j \in \Sspace : p^*_{ij} > 0\}$, and an unknown strictly positive state-cost vector $q^* \in [q_{\min}, q_{\max}]^N$ with known bounds $0 < q_{\min} \le q_{\max} < \infty$. A decision maker faces a sequence of unseen \emph{target queries}, each specified by an initial state $s_0 \in \Sspace$ and a non-empty absorbing target set $G \subset \Sspace$ carrying terminal cost $\phi_{\mathrm{goal}} \in \R$ (without loss of generality, $\phi_{\mathrm{goal}} = 0$ by shifting costs). Let $\Xext := \Sspace \setminus G$ denote the transient exterior.
+
+At each transient state $i \in \Xext$, a stationary Markov control policy $\pi$ selects a controlled transition distribution $\pi_i \in \Delta(\Sspace)$ absolutely continuous with respect to $p^*_i$ ($\mathrm{supp}(\pi_i) \subseteq S^*(i)$), incurring the single-stage KL-regularized cost
+\begin{equation}
+  c_i(\pi_i; p^*_i, q^*_i) \;:=\; q^*_i \;+\; \lambda\,\DKL(\pi_i \,\|\, p^*_i),
+  \qquad
+  \DKL(\pi_i \,\|\, p^*_i) \;:=\; \sum_{j \in S^*(i)} \pi_{ij} \log \frac{\pi_{ij}}{p^*_{ij}},
+  \label{eq:stage-cost}
+\end{equation}
+where $\lambda > 0$ is the KL control temperature governing the trade-off between holding/congestion cost and deviation from the passive system dynamics \citep{Kappen2005,Todorov2006}. Let $\tau_G := \inf\{t \ge 0 : X_t \in G\}$ be the hitting time of $G$. Following \citet{BertsekasTsitsiklis1991}, a policy $\pi$ is \emph{proper} for $G$ if $\Prob^\pi_i(\tau_G < \infty) = 1$ for all $i \in \Xext$, equivalently $\rho(\Pi_{\Xext\Xext}) < 1$, where $\Pi$ is the transition matrix with rows $\pi_i$. Its exact closed-loop expected cost-to-go is
+\begin{equation}
+  J^\pi(i; G) \;:=\; \E^\pi_i\!\left[\sum_{t=0}^{\tau_G - 1} c_{X_t}\!\left(\pi_{X_t}; p^*_{X_t}, q^*_{X_t}\right)\right]
+  \;=\; e_i^\top (I - \Pi_{\Xext\Xext})^{-1} c^\pi_{\Xext}(P^*, q^*)
+  \;=\; \inner{\nu^\pi_{i}}{c^\pi_{\Xext}(P^*, q^*)},
+  \label{eq:policy-cost}
+\end{equation}
+where $\nu^\pi_i := (I - \Pi_{\Xext\Xext}^\top)^{-1} e_i \in \R_{\ge 0}^{|\Xext|}$ is the \emph{transient expected occupancy vector} starting from $i$ (we write $\nu^\pi$ when $i = s_0$ is fixed). If $\pi$ is improper from $i$ or places positive mass outside $S^*(i)$, then $J^\pi(i; G) = +\infty$.
+
+Assuming the passive kernel $P^*$ can reach $G$ from every state in $\Xext$ (so the passive policy $\pi = P^*$ is proper), the optimal value vector $V^*(\cdot; G) = \inf_\pi J^\pi(\cdot; G)$ satisfies the Bellman equation
+\begin{equation}
+  V^*(i; G) \;=\; q^*_i \;-\; \lambda \log \sum_{j \in S^*(i)} p^*_{ij} \exp\!\left(-\frac{V^*(j; G)}{\lambda}\right),
+  \qquad i \in \Xext,
+  \label{eq:bellman-kl}
+\end{equation}
+with boundary condition $V^*(i; G) = 0$ for $i \in G$. Applying the Cole--Hopf transformation
+\begin{equation}
+  z^*_G(i) \;:=\; \exp\!\left(-\frac{V^*(i; G)}{\lambda}\right) \in (0, 1],
+  \qquad
+  \beta^*_i \;:=\; \exp\!\left(-\frac{q^*_i}{\lambda}\right) \in (0, 1),
+  \qquad
+  M^* \;:=\; \mathrm{diag}(\beta^*) P^*,
+  \label{eq:cole-hopf}
+\end{equation}
+linearizes~\eqref{eq:bellman-kl} into the nonsingular M-matrix exterior Dirichlet problem \citep{BermanPlemmons1994,Todorov2009PNAS}
+\begin{equation}
+  \bigl(I - M^*_{\Xext\Xext}\bigr) z^*_{\Xext} \;=\; M^*_{\Xext G} \onevec_G,
+  \label{eq:mmatrix-system}
+\end{equation}
+whose unique solution $z^*_{\Xext} > 0$ yields the optimal policy $\pi^*_{ij} = p^*_{ij} z^*_G(j) / \sum_{k \in S^*(i)} p^*_{ik} z^*_G(k)$ for $i \in \Xext$. Crucially, because $q^*_i \ge q_{\min} > 0$, $\norm{M^*_{\Xext\Xext}}_\infty \le e^{-q_{\min}/\lambda} < 1$, so $(I - M^*_{\Xext\Xext})^{-1} = \sum_{k=0}^\infty (M^*_{\Xext\Xext})^k \ge 0$ is strictly order-preserving (inverse-positive).
+
+\subsection{Predictable Logged Data and the Multi-Query Certification Objective}
+\label{sec:problem-data}
+
+The decision maker does not observe $(P^*, q^*)$ directly. Instead, prior to receiving target queries, the system collects a sequential trajectory log $\mathcal{D}_T = \{(X_t, Y_t, \tilde{q}_t)\}_{t=1}^T$ under the passive dynamics (using either passive or adaptive exploration policies that select which state or episode to sample next based strictly on past history).
+
+\begin{assumption}[Predictable Logging Protocol]
+\label{ass:logging}
+Let $(\mathcal{F}_t)_{t \ge 0}$ be the natural filtration of $\mathcal{D}_t$. For every $t \ge 1$, the starting state $X_t$ is $\mathcal{F}_{t-1}$-measurable, and conditional on $\mathcal{F}_{t-1}$:
+\begin{enumerate}[label=(\alph*),leftmargin=2em,itemsep=1pt]
+  \item the observed successor $Y_t \in \Sspace$ is drawn independently from $p^*_{X_t, \cdot}$;
+  \item the observed stage cost $\tilde{q}_t \in [q_{\min}, q_{\max}]$ satisfies $\E[\tilde{q}_t \mid \mathcal{F}_{t-1}] = q^*_{X_t}$ and sub-Gaussian conditional noise $\tilde{q}_t - q^*_{X_t}$ with known proxy $\sigma_q \le (q_{\max} - q_{\min})/2$.
+\end{enumerate}
+\end{assumption}
+
+Let $n_T(i) := \sum_{t=1}^T \mathbf{1}\{X_t = i\}$ and $k_T(i, j) := \sum_{t=1}^T \mathbf{1}\{X_t = i, Y_t = j\}$ denote the visit and transition counts. Given failure probability $\delta \in (0, 1)$, our objective is to construct from $\mathcal{D}_T$ a single reusable statistical-and-quotient model event $\mathcal{E}_{\mathrm{valid}}(\delta)$ with $\Prob(\mathcal{E}_{\mathrm{valid}}(\delta)) \ge 1 - \delta$ such that, on $\mathcal{E}_{\mathrm{valid}}(\delta)$, \emph{simultaneously for all target queries $(s_0, G)$ and all candidate or post-selection policies}, the planner returns a certified proper policy $\hat{\pi}$ and finite bounds $L(s_0; G), U(s_0; G)$ satisfying~\eqref{eq:intro-sandwich}. Note that $\delta$ controls the simultaneous validity of the shared model event on a single network instance across all queried targets and adaptive stopping times $T$.
+
+\subsection{Three Structural Failure Modes of Existing Approaches}
+\label{sec:problem-failures}
+
+Before introducing our methodology, we establish three minimalist mathematical counterexamples demonstrating why naive plug-in estimation, $s$-rectangular tabular ambiguity sets, and standard low-rank state abstractions fail structurally in KL-SSPs. All proofs appear in Electronic Companion~\texttt{EC.1}.
+
+\begin{proposition}[Systematic Self-Underestimation of Plug-In Certainty Equivalence]
+\label{prop:plugin-bias}
+Fix any target $G$ and consider an estimator $(\hat{q}, \hat{P})$ of $(q^*, P^*)$ with plug-in optimal value $\hat{V}(s_0; G) := V(s_0; \hat{q}, \hat{P})$ and plug-in policy $\hat{\pi}_{\mathrm{CE}} \in \arg\min_\pi J^\pi(s_0; \hat{q}, \hat{P})$.
+\begin{enumerate}[label=(\alph*),leftmargin=2em,itemsep=1pt]
+  \item \textbf{Cost-Uncertainty Optimizer's Curse:} For fixed $P^*$, the optimal KL-SSP value $q \mapsto V(s_0; q, P^*)$ is concave (as the pointwise infimum of affine functions $\inner{\nu^\pi}{q} + \lambda \sum_i \nu^\pi_i \DKL(\pi_i \,\|\, p^*_i)$). Hence, for any unbiased cost estimator $\E[\hat{q}] = q^*$, Jensen's inequality gives
+  \[
+    \E\bigl[V(s_0; \hat{q}, P^*)\bigr] \;\le\; V^*(s_0; G) \;\le\; \E\bigl[J^{\hat{\pi}_{\mathrm{CE}}}(s_0; G)\bigr],
+  \]
+  with strict inequality whenever $\hat{q}$ has positive variance across competing proper paths.
+  \item \textbf{Transition-Estimation Optimism and Support Omission:} Even with exact costs $q^*$, there exists a 3-state parallel-path network with a rare failure edge ($p^*_{\mathrm{fail}} > 0$) on which the empirical plug-in policy $\hat{\pi}_{\mathrm{CE}}$ violates $\hat{V}(s_0; G) < V^*(s_0; G) \le J^{\hat{\pi}_{\mathrm{CE}}}(s_0; G)$ with strictly positive probability and exhibits unbounded relative self-underestimation when the rare branch goes unsampled ($\hat{p}_{\mathrm{fail}} = 0$).
+\end{enumerate}
+\end{proposition}
+
+\begin{proposition}[Bauer Simplex Slack Dumping in $s$-Rectangular Ambiguity Sets]
+\label{prop:bauer-dumping}
+Consider any transient state $i \in \Xext$ whose entrywise transition confidence intervals are $[l_{ij}, u_{ij}]$ for $j \in S^*(i)$ with total slack $\rho_i := 1 - \sum_{j \in S^*(i)} l_{ij} > 0$, and let $\mathcal{P}^{\mathrm{box}}_i := \{p_i \in [l_i, u_i] : \sum_j p_{ij} = 1\}$ be the resulting row-normalized polytope. For any fixed proper policy $\pi$ with positive support on $S^*(i)$, maximizing the stage cost $q_i + \lambda \DKL(\pi_i \,\|\, p_i)$ over $p_i \in \mathcal{P}^{\mathrm{box}}_i$ is attained at an extreme point (Bauer maximum principle). Whenever there exists a backward or low-probability edge $k_{\min} \in S^*(i)$ with $\pi_{i, k_{\min}} \ll 1$ and $u_{i, k_{\min}} - l_{i, k_{\min}} \ge \rho_i$, the worst-case kernel dumps the entire slack $\rho_i$ onto $k_{\min}$, yielding
+\[
+  \max_{p_i \in \mathcal{P}^{\mathrm{box}}_i} \DKL(\pi_i \,\|\, p_i)
+  \;\ge\; \sum_{j \neq k_{\min}} \pi_{ij} \log \frac{\pi_{ij}}{l_{ij}}
+  \;+\; \pi_{i, k_{\min}} \log \frac{\pi_{i, k_{\min}}}{l_{i, k_{\min}} + \rho_i},
+\]
+which differs from the unnormalized entrywise lower-envelope penalty $\sum_j \pi_{ij} \log(\pi_{ij}/l_{ij})$ by at most $\pi_{i, k_{\min}} \log(1 + \rho_i / l_{i, k_{\min}}) = O(\pi_{i, k_{\min}})$.
+\end{proposition}
+
+\Cref{prop:bauer-dumping} explains a striking empirical phenomenon documented in \Cref{sec:computational}: imposing exact simplex normalization $P_i \onevec = 1$ onto entrywise Clopper--Pearson confidence boxes reduces 3D upper bounds by less than $0.002\%$ per map, because goal-directed policies assign small probability to reverse edges that absorb all probability slack with virtually no penalty reduction. Even replacing entrywise boxes with coupled row-wise KL balls (\texttt{Row-KL RDP}) still allows nature to perturb every state independently along an $H$-step path, accumulating $\Theta(\sum_{t=0}^{H-1} \sqrt{r_{X_t}})$ excess cost.
+
+\begin{proposition}[Rank-One Portal Aliasing and Orthogonal-SVD Cone-Positivity Failure]
+\label{prop:portal-failure}
+There exists a symmetric two-room KL-SSP connected by a two-state bottleneck portal $\Gamma = \{\gamma_1, \gamma_2\}$ containing an interior baffle such that:
+\begin{enumerate}[label=(\alph*),leftmargin=2em,itemsep=1pt]
+  \item Any rank-one portal aggregation equating $z(\gamma_1) = z(\gamma_2)$ incurs an irreducible $\Omega(1)$ asymptotic regret strictly bounded away from zero even with exact knowledge of $(q^*, P^*)$;
+  \item Any sign-changing orthogonal low-rank projection (e.g., truncated SVD of $K_{\Gamma\Gamma}$) violates the nonnegative cone invariance ($P_{\mathrm{orth}} v \not\ge 0$ for $v \ge 0$), producing strictly negative entries in the projected portal operator and destroying M-matrix monotonicity of the resulting sub- and supersolution envelopes.
+\end{enumerate}
+\end{proposition}
+
+Together, \Cref{prop:plugin-bias,prop:bauer-dumping,prop:portal-failure} dictate our exact design requirements: we must (1) preserve cone positivity and adaptive portal resolution via non-negative Partition-of-Unity sub-portal trees (\Cref{sec:portal}), (2) replace independent state-wise urns with time-uniform cross-state structural confidence sets (\Cref{sec:ambiguity}), and (3) evaluate policies against a \emph{single shared parameter} via transient occupancy duality while pairing them with non-teleporting optimistic lower bounds (\Cref{sec:duality}).

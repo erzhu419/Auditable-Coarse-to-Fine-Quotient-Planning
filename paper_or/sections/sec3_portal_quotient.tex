@@ -1,0 +1,98 @@
+\section{Seam-Free Spectral-Portal Quotient Operators}
+\label{sec:portal}
+
+To answer streams of unseen target queries $(s_0, G)$ on large networks without solving a full $N$-state system per query, we first develop an exact, cone-preserving operator condensation onto bottleneck vertex separators $\Gamma \subset \Sspace$. Throughout this section, we consider any nonnegative sub-Markov matrix $M = \mathrm{diag}(\beta) P$ with survival weights $\beta_i = e^{-q_i/\lambda} \in (0, 1)$ and stochastic kernel $P$ (instantiated later on nominal, pessimistic, or optimistic envelopes).
+
+\subsection{Bottleneck Vertex Separators and Killed-Portal Schur Condensation}
+\label{sec:portal-schur}
+
+Suppose the state space admits a vertex separator $\Gamma = \bigsqcup_{p=1}^P \Gamma_p \subset \Sspace$ ($n_\Gamma := |\Gamma| \ll N$) whose removal disconnects the remaining states into $C$ mutually non-communicating interior components (``rooms'' or ``zones'') $\mathcal{R}_1, \dots, \mathcal{R}_C$, so that $\Sspace = \Gamma \sqcup \bigsqcup_{c=1}^C \mathcal{R}_c$ and $M_{\mathcal{R}_c \mathcal{R}_{c'}} = 0$ for all $c \neq c'$. In trajectory-only settings where network geometry is not explicitly parsed, $\Gamma$ is identified directly from the undirected empirical transition-flux graph via recursive normalized spectral cuts (Fiedler partitioning) on the trajectory support.
+
+Fix any non-empty target set $G \subset \Sspace$, which may intersect both interiors and portals ($G \cap \Gamma \neq \emptyset$ is explicitly permitted). Define the active portal exterior $\Eport := \Gamma \setminus G$ and the active interior components $\mathcal{R}_c^G := \mathcal{R}_c \setminus G$, with union $\mathcal{R}^G := \bigsqcup_{c=1}^C \mathcal{R}_c^G$. Ordering the transient exterior $\Xext = \Eport \sqcup \mathcal{R}^G$ writes the Cole--Hopf M-matrix system $A z_{\Xext} = r_{\Xext}$ (where $A := I - M_{\Xext\Xext}$ and $r_{\Xext} := M_{\Xext G} \onevec_G$) in block-arrow form:
+\begin{equation}
+  \begin{pmatrix}
+    A_{\Eport\Eport} & -M_{\Eport \mathcal{R}_1^G} & \cdots & -M_{\Eport \mathcal{R}_C^G} \\
+    -M_{\mathcal{R}_1^G \Eport} & A_{\mathcal{R}_1^G \mathcal{R}_1^G} & & 0 \\
+    \vdots & & \ddots & \\
+    -M_{\mathcal{R}_C^G \Eport} & 0 & & A_{\mathcal{R}_C^G \mathcal{R}_C^G}
+  \end{pmatrix}
+  \begin{pmatrix} z_{\Eport} \\ z_{\mathcal{R}_1^G} \\ \vdots \\ z_{\mathcal{R}_C^G} \end{pmatrix}
+  \;=\;
+  \begin{pmatrix} r_{\Eport} \\ r_{\mathcal{R}_1^G} \\ \vdots \\ r_{\mathcal{R}_C^G} \end{pmatrix}.
+  \label{eq:block-arrow}
+\end{equation}
+Because every diagonal block $A_{\mathcal{R}_c^G \mathcal{R}_c^G} = I - M_{\mathcal{R}_c^G \mathcal{R}_c^G}$ is a strictly diagonally dominant nonsingular M-matrix (as $\beta_i \le e^{-q_{\min}/\lambda} < 1$), eliminating all interior blocks in parallel produces the exact portal Schur complement system
+\begin{equation}
+  S_{\Gamma\Gamma} z_{\Eport} \;=\; \tilde{r}_{\Eport},
+  \label{eq:schur-system}
+\end{equation}
+where
+\begin{align}
+  S_{\Gamma\Gamma} &\;:=\; \underbrace{A_{\Eport\Eport}}_{=: D} \;-\; \underbrace{\sum_{c=1}^C M_{\Eport \mathcal{R}_c^G} A_{\mathcal{R}_c^G \mathcal{R}_c^G}^{-1} M_{\mathcal{R}_c^G \Eport}}_{=: B}, \label{eq:schur-split}\\
+  \tilde{r}_{\Eport} &\;:=\; r_{\Eport} \;+\; \sum_{c=1}^C M_{\Eport \mathcal{R}_c^G} A_{\mathcal{R}_c^G \mathcal{R}_c^G}^{-1} r_{\mathcal{R}_c^G}. \label{eq:schur-rhs}
+\end{align}
+Once $z_{\Eport}$ is obtained, every interior solution is reconstructed independently per zone via the harmonic extension
+\begin{equation}
+  z_{\mathcal{R}_c^G} \;=\; A_{\mathcal{R}_c^G \mathcal{R}_c^G}^{-1}\!\left(r_{\mathcal{R}_c^G} + M_{\mathcal{R}_c^G \Eport} z_{\Eport}\right), \qquad c = 1, \dots, C.
+  \label{eq:interior-recon}
+\end{equation}
+Crucially, for any zone $c$ disjoint from the target set ($\mathcal{R}_c \cap G = \emptyset$), the factorization of $A_{\mathcal{R}_c \mathcal{R}_c}$ and its portal-to-portal harmonic Green operator $H_c := A_{\mathcal{R}_c \mathcal{R}_c}^{-1} M_{\mathcal{R}_c \Gamma}$ are \emph{completely independent of the query $G$} and can be cached offline once and reused across all future queries. Only the single zone (or zones) containing $G$ requires a local solve upon arrival of a new target.
+
+\subsection{The Seam-Free Second-Kind Portal Integral Operator}
+\label{sec:portal-seamfree}
+
+Forming $S_{\Gamma\Gamma}$ directly can suffer from poor conditioning along portal seams when adjacent portal vertices communicate strongly inside $A_{\Eport\Eport}$, and orthogonal Galerkin projections onto $S_{\Gamma\Gamma}$ lose nonnegativity (\Cref{prop:portal-failure}). Preconditioning~\eqref{eq:schur-system} on the left by $D^{-1} = A_{\Eport\Eport}^{-1}$ resolves both issues simultaneously. Define the \emph{seam-free second-kind portal integral operator}
+\begin{equation}
+  K_{\Gamma\Gamma} \;:=\; D^{-1} B \;=\; A_{\Eport\Eport}^{-1} \sum_{c=1}^C M_{\Eport \mathcal{R}_c^G} A_{\mathcal{R}_c^G \mathcal{R}_c^G}^{-1} M_{\mathcal{R}_c^G \Eport},
+  \label{eq:portal-integral}
+\end{equation}
+so that~\eqref{eq:schur-system} becomes the Fredholm second-kind fixed-point equation
+\begin{equation}
+  \bigl(I - K_{\Gamma\Gamma}\bigr) z_{\Eport} \;=\; D^{-1} \tilde{r}_{\Eport}.
+  \label{eq:second-kind}
+\end{equation}
+
+\subsection{Binary Partition-of-Unity Refinement and Monotone Envelopes}
+\label{sec:portal-pou}
+
+Even after interior elimination, wide separator portals in three-dimensional or dense multi-hub networks may contain hundreds to thousands of portal states. Rather than projecting onto sign-changing eigenvectors, we organize $\Eport$ into a hierarchical \emph{Partition-of-Unity (PoU) sub-portal tree}. A coarse \emph{cut} $\mathcal{B} = \{B_1, \dots, B_m\}$ partitions $\Eport = \bigsqcup_{a=1}^m B_a$ with binary piecewise-constant lifting matrix $L_{\mathcal{B}} \in \{0, 1\}^{|\Eport| \times m}$, $(L_{\mathcal{B}})_{ia} = \mathbf{1}\{i \in B_a\}$. Refining a cut replaces a parent sub-portal block $B_{\mathrm{par}} \in \mathcal{B}$ with a disjoint child partition $B_{\mathrm{par}} = B_{\mathrm{ch}, 1} \sqcup \cdots \sqcup B_{\mathrm{ch}, k}$ (specifically $k = 2$ via a spectral Fiedler bisection of the portal subgraph).
+
+\begin{theorem}[Seam-Free Cone Positivity and Binary PoU Child Conservation]
+\label{thm:pou-conservation}
+For every strictly positive cost vector $q \ge q_{\min}\onevec$, every stochastic matrix $P$, and every non-empty target set $G \subset \Sspace$ (including $G \cap \Gamma \neq \emptyset$):
+\begin{enumerate}[label=(\alph*),leftmargin=2em,itemsep=2pt]
+  \item Both $D^{-1}$ and $B$ are entrywise nonnegative, so $K_{\Gamma\Gamma} = D^{-1} B \ge 0$ maps the nonnegative cone into itself and is strictly sub-Markov: $\rho(K_{\Gamma\Gamma}) \le \norm{K_{\Gamma\Gamma}}_\infty < 1$. In particular, $(I - K_{\Gamma\Gamma})^{-1} = \sum_{k=0}^\infty K_{\Gamma\Gamma}^k \ge 0$ is strictly order-preserving.
+  \item For any interior component $c$ and any sub-portal split $B_{\mathrm{par}} = \bigsqcup_{q=1}^k B_{\mathrm{ch}, q}$, the exact harmonic extension satisfies the Partition-of-Unity conservation identity
+  \begin{equation}
+    A_{\mathcal{R}_c^G \mathcal{R}_c^G}^{-1} M_{\mathcal{R}_c^G \Eport} \onevec_{B_{\mathrm{par}}}
+    \;=\; \sum_{q=1}^k A_{\mathcal{R}_c^G \mathcal{R}_c^G}^{-1} M_{\mathcal{R}_c^G \Eport} \onevec_{B_{\mathrm{ch}, q}}.
+    \label{eq:pou-conservation}
+  \end{equation}
+  Consequently, given the cached parent response $h_c(B_{\mathrm{par}})$, refining into $k$ children requires solving only $k - 1$ interior right-hand sides (a $50\%$ reduction on binary Fiedler trees) and recovering the $k$-th child exactly by subtraction $h_c(B_{\mathrm{ch}, k}) = h_c(B_{\mathrm{par}}) - \sum_{q=1}^{k-1} h_c(B_{\mathrm{ch}, q})$.
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}[Proof Sketch]
+Since $M \ge 0$ and $\norm{M_{\Xext\Xext}}_\infty \le e^{-q_{\min}/\lambda} < 1$, both $D = I - M_{\Eport\Eport}$ and $A_{\mathcal{R}_c^G\mathcal{R}_c^G}$ are strictly diagonally dominant M-matrices with nonnegative inverses \citep{BermanPlemmons1994}, yielding $K_{\Gamma\Gamma} \ge 0$. Applying the block identity to $\onevec_{\Xext}$ gives $(I - K_{\Gamma\Gamma})\onevec_{\Eport} = D^{-1}(S_{\Gamma\Gamma}\onevec_{\Eport}) > 0$ componentwise, which forces $\norm{K_{\Gamma\Gamma}}_\infty < 1$. Part~(b) follows directly from linearity of $A_{\mathcal{R}_c^G \mathcal{R}_c^G}^{-1} M_{\mathcal{R}_c^G \Eport}$ applied to $\onevec_{B_{\mathrm{par}}} = \sum_{q=1}^k \onevec_{B_{\mathrm{ch}, q}}$. Full details appear in \texttt{EC.1}.
+\end{proof}
+
+To turn any coarse cut $\mathcal{B}$ into sound two-sided envelopes, let $K_{\Gamma\Gamma}$ act on piecewise-constant vectors $L_{\mathcal{B}} u$ ($u \in \R^m_{\ge 0}$) and define the $m \times m$ \emph{coarse lower and upper portal operators}
+\begin{equation}
+  (\underline{K}_{\mathcal{B}})_{ab} \;:=\; \min_{i \in B_a} (K_{\Gamma\Gamma} L_{\mathcal{B}})_{ib},
+  \qquad
+  (\overline{K}_{\mathcal{B}})_{ab} \;:=\; \max_{i \in B_a} (K_{\Gamma\Gamma} L_{\mathcal{B}})_{ib},
+  \label{eq:coarse-operators}
+\end{equation}
+with analogous block-min and block-max forcing vectors $\underline{f}_{\mathcal{B}}, \overline{f}_{\mathcal{B}}$ of $f_{\Eport} := D^{-1}\tilde{r}_{\Eport}$. Whenever $0 \le \underline{M} \le M^* \le \overline{M}$ (built from certified ambiguity envelopes), evaluating $\underline{K}_{\mathcal{B}}$ on $\underline{M}$ and $\overline{K}_{\mathcal{B}}$ on $\overline{M}$ yields compact $m \times m$ systems whose lifted solutions certify the full $N$-state problem.
+
+\begin{theorem}[Monotone Nested-Cut Tightening and Certified Proper Lifting]
+\label{thm:monotone-cuts}
+Suppose $0 \le \underline{M} \le M^* \le \overline{M}$ with $\rho(\overline{K}_{\mathcal{B}}) < 1$ on cut $\mathcal{B}$. Let $\underline{u}_{\mathcal{B}} := (I - \underline{K}_{\mathcal{B}})^{-1} \underline{f}_{\mathcal{B}}$ and $\overline{u}_{\mathcal{B}} := (I - \overline{K}_{\mathcal{B}})^{-1} \overline{f}_{\mathcal{B}}$, and let $\underline{z}_{\mathcal{B}}, \overline{z}_{\mathcal{B}}$ denote their lifted vectors on $\Xext$ reconstructed via~\eqref{eq:interior-recon}. Then:
+\begin{enumerate}[label=(\alph*),leftmargin=2em,itemsep=2pt]
+  \item $\underline{z}_{\mathcal{B}} \le z^*_{\Xext} \le \overline{z}_{\mathcal{B}}$ componentwise, yielding certified value bounds $L(\mathcal{B}) := -\lambda \log \overline{z}_{\mathcal{B}}(s_0) \le V^*(s_0; G) \le -\lambda \log \underline{z}_{\mathcal{B}}(s_0) =: U_{\mathrm{sub}}(\mathcal{B})$.
+  \item For any finer cut $\mathcal{B}' \prec \mathcal{B}$, $\underline{z}_{\mathcal{B}} \le \underline{z}_{\mathcal{B}'} \le z^*_{\Xext} \le \overline{z}_{\mathcal{B}'} \le \overline{z}_{\mathcal{B}}$ componentwise, so the certified interval tightens monotonically: $L(\mathcal{B}) \le L(\mathcal{B}') \le V^*(s_0; G) \le U_{\mathrm{sub}}(\mathcal{B}') \le U_{\mathrm{sub}}(\mathcal{B})$.
+  \item Whenever $\underline{z}_{\mathcal{B}} > 0$ on the backward-reachable set of $G$, the tilted full-state policy $\hat{\pi}_{\mathcal{B}}(j \mid i) \propto \hat{p}_{ij} \underline{z}_{\mathcal{B}}(j)$ (with $\hat{p}_{ij} > 0$ on certified support) is strictly proper ($\rho(\Pi_{\Xext\Xext}) < 1$).
+\end{enumerate}
+\end{theorem}
+
+The full proof, together with our adjoint-oscillation refinement criterion $\psi_a \cdot \mathrm{osc}_{B_a}(z)$ that splits only blocks contributing significantly to portal oscillation, is given in Electronic Companion~\texttt{EC.1}. In \Cref{sec:duality}, we combine this fast coarse portal solver with non-rectangular global occupancy certification so that policy synthesis exploits an $83\%$ portal degree-of-freedom compression while upper bounds are evaluated against the exact non-rectangular ambiguity set.
