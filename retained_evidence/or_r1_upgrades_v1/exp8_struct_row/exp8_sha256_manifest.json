@@ -1,0 +1,10 @@
+{
+  "experiment": "exp8_struct_row_planner",
+  "files_sha256": {
+    "exp8_struct_row_planner.json": "e2c35aedd15b97b66cee6f5ad72764c069fc585d567a59a7632de0dd4c4c36e1",
+    "exp8_struct_row_planner.md": "59701260250c35a182d3c7c6dcd1004e0c5f86682157064dad430dd4a453109e"
+  },
+  "smoke": false,
+  "source_sha256": "f648c3ef1194e45b411f12228d14310ff5be282d6b73a339347a84e26941f7ab",
+  "status": "PASS"
+}

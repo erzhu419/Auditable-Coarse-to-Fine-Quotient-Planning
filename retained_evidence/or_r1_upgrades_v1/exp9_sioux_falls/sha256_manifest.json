@@ -1,0 +1,13 @@
+{
+  "all_verified": true,
+  "all_witnesses_passed": true,
+  "exp9_source_sha256": "d423d085c6869c601112798f1bb9f24f3dee3910d35866beaed43b276dd62d2b",
+  "experiment": "exp9_sioux_falls_network",
+  "generated_files_sha256": {
+    "exp9_sioux_falls_network.json": "efed824703726abbc30fa280cf6d53759933c4f2c135c7ff42de811d92d0fa4c",
+    "exp9_sioux_falls_network.md": "2638c45ac6d46a763542f4a4d1eb98d060f44d485785288456cf5feb0ba2f819"
+  },
+  "status": "PASS",
+  "undecided_checks": 0,
+  "zero_slack_violations": 0
+}

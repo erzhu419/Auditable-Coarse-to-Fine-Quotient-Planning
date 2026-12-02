@@ -1,0 +1,10 @@
+{
+  "experiment": "exp6_pq_scale_crossover",
+  "files_sha256": {
+    "exp6_pq_scale_crossover.json": "41d72f95ec073b2d25fcb3263a6ec9f7fe511a36b0ad2f5a6834deac42d85f43",
+    "exp6_pq_scale_crossover.md": "aedc110bb1d0d7fec71a09b624038fb4461515a2d57db14bf5507a30cda73987"
+  },
+  "smoke": false,
+  "source_sha256": "3ef45e1a05a011e265e66aa982134317e375f9f588d051ae8827834ec3ac51c8",
+  "status": "PASS"
+}
