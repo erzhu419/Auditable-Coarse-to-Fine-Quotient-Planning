@@ -1,0 +1,15 @@
+**`PASS_CLEAN` for `67e593f` — P0 = 0, P1 = 0.**
+
+`git diff a3c3b12..67e593f --stat` showed exactly eight paths, all in `learned_portal_phase3/or_supplementary/` or `tests/test_or_supplementary.py`. All 11 files enumerated by `_configuration()` are byte-identical to `7a103e9` and match the retained protocol hashes.
+
+All seven accepted fixes were verified:
+
+- **P0-1** — Missing or non-finite mandatory bounds and explicit non-finite `U_global` fail closed. Candidate `U_struct_row` and explicit `U_map_global` are checked against their policy values. [Verifier](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/learned_portal_phase3/or_supplementary/oracle_and_utils.py:238>)
+- **P0-2** — Injecting unresolved `PlugIn_CE` intervals marked both smoke tasks undecided in the Exp 2 total and left their costs null. [Exp 2 aggregation](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/learned_portal_phase3/or_supplementary/exp2_or_fulfillment_network.py:622>)
+- **P0-4** — Exp 3B uses outward-rounded true-kernel KL plus a certified occupancy-weighted cost bound. Exact-rational checks found **0 exclusions across 62,433 rows** on seeds `5000–5003`. [Cost-only bound](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/learned_portal_phase3/or_supplementary/exp3_conservatism_and_gap.py:126>)
+- **P1-1** — Unavailable escape metrics are null and flagged unavailable. Exp 1 records the raw suffix escape rate and documents the frozen Track 2B intersection and its time-uniform budgets. [Exp 1 diagnostics](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/learned_portal_phase3/or_supplementary/exp1_radius_false_positives.py:61>)
+- **P1-2** — Cross-relaxation ordering failures stay out of the oracle soundness count. [Exp 3B checks](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/learned_portal_phase3/or_supplementary/exp3_conservatism_and_gap.py:330>)
+- **P1-3** — The default Exp 3 path requires `summary_verified.json` and enforces the pinned SHA-256. The retained file matches, and the missing-file and digest-mismatch tests passed. [Fresh-8 validation](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/learned_portal_phase3/or_supplementary/exp3_conservatism_and_gap.py:575>)
+- **P1-4** — The manifest includes only current-run writes. The reused-directory test confirmed that stale files were excluded and rewritten files had current hashes. [Manifest writer](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/learned_portal_phase3/or_supplementary/run_or_supplementary_suite.py:119>)
+
+The requested `python3 -B -m pytest -q -W error tests/test_or_supplementary.py` command returned **30 passed in 92.63 s** with the specified environment. Execution was limited to the test suite and focused read-only probes.

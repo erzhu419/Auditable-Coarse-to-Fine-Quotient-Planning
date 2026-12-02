@@ -1,0 +1,11 @@
+**NEEDS_FIX — P0 = 0, P1 = 1.** Read-only audit of `570d0f513903de1d3622d36f8129ef2f768ed2fe`.
+
+**P1-1 remains open.** The verifier catches changes to the winner label, deployed policy, and deployed upper in the tested cases, and ties go to row. But on a three-state SSP with distinct row and MAP policies, changing only `U_map_global` from `2.0` to `7.0` or `+inf` produced **zero violations** while the winning MAP breakdown still said `2.0`. Blanking the supplied deployment hash also passed. The reported winner can still depend on a raw availability flag or a candidate upper the oracle flagged as invalid. [Supplementary verifier](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/learned_portal_phase3/or_supplementary/oracle_and_utils.py:318>) · [Frozen verifier](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/learned_portal_phase3/kriging_green_certificates/verify_option_b_confirmation.py:268>)
+
+- **Scope verified.** `a3c3b12..570d0f5` adds seven files under `or_supplementary/` and `tests/test_or_supplementary.py`. Direct byte comparisons against `7a103e9` confirmed all 11 frozen sources. `_configuration()` returned `CONF_OK 11 16`.
+- **P0-1 closed.** Exp 3B sums only the other entries with downward rounding and rounds the complement upward. The adversarial cap `9007199254740991/9007199254740992` strictly exceeds `48038396025285280/48038396025285289`. [Row-cap code](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/learned_portal_phase3/or_supplementary/exp3_conservatism_and_gap.py:217>)
+- **P1-2 closed.** A verified same-policy row bound backed `U_global = +inf`, yielding `UNAVAILABLE` with zero violations. Malformed, unbacked, and nonfinite mandatory claims failed closed in targeted probes.
+- **P1-3 closed.** The two seed-7000 tasks retained both finite structural/global pairs despite two infinite tabular bounds and zero complete triples. Mean occupancy gain was `1.782443`.
+- **P1-4 closed.** The unresolved Exp 1 probe persisted JSON before rendering, printed `N/A`, wrote `FAIL_OR_UNDECIDED`, and exited `1`. Exp 4 reports component GoF fallbacks, witness checks, and deployed oracle outcomes separately.
+
+The requested pytest command passed all **42 tests in 110.94 seconds** with the specified environment. The full live sweep was not run.

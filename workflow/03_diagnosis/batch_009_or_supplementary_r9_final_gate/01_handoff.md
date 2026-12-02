@@ -1,0 +1,29 @@
+# Round 9 Pre-Large-Sweep Final Sign-Off Handoff (`be45331`)
+
+- **Public Repository**: `https://github.com/erzhu419/Auditable-Coarse-to-Fine-Quotient-Planning`
+- **Branch**: `feat/green-kriging-control-1a`
+- **Pushed Commit SHA**: `be4533160d6bb110b2a62a48a0e3082657bead14` (tree `68ad316a891972b9ed76705ec12148b0526fb384`, diff `67e593f..be45331`)
+- **Frozen Scope**: Strictly zero modifications to any frozen `7a103e9` file (`CONF_OK 11 16` byte-identical; `git diff a3c3b12..be45331` touches ONLY `learned_portal_phase3/or_supplementary/*` and `tests/test_or_supplementary.py`).
+
+## 1. Exact Closure of All 5 Round 8 Findings (`P0 = 1, P1 = 4`)
+
+| Round 8 Finding | Exact Fix in `be45331` | Regression Verification (`43/43` `pytest -W error`) |
+| :--- | :--- | :--- |
+| **P0-1** (Exp 3B `trans_only` row-complement cancellation) | Replaced `total_sum - focal_entry` with strict exclusion summation over other entries (`prefix_dn + suffix_dn` with downward rounding and subnormal guard) + upward complement `1 - other_lo_dn` in `exp3_conservatism_and_gap.py`. | Exact 4-edge regression (`p_lo = [s, 0.5, s, s]`, `s = 9 * 2**-57`): produces cap `9007199254740991/9007199254740992 > 48038396025285280/48038396025285289` (`0` exclusions). |
+| **P1-1** (Verifier trusted `selected_candidate` label & loose bindings) | `oracle_and_utils.py` now recomputes candidate availability and winner (`row` vs. `map`, ties to `row`) directly from sealed policies & oracle-valid candidate uppers, rejects empty `""` policy hashes (`sha is not None`), binds deployed policy/upper, binds `U_row` and `Pi_row_csr` to the best row-only candidate, binds `U_map_global` to `info_map["U_global"]`, retains role hashes, and flags any tampering as `VIOLATION`. | 6-probe tampering regression (`U_map_global` changed to `7.0`/`+inf`, `policy_sha256=""`, `Pi_row_csr` swapped, `map_available=False`, invalid winning upper `0.1`, `selected_candidate` swapped) all trigger `VIOLATION` cleanly. |
+| **P1-2** (Valid optional `U_global = +inf` fallback counted as `VIOLATION`) | `oracle_and_utils.py` classifies documented `U_global = +inf` fallback backed by a verified finite same-policy `U_row` as `"UNAVAILABLE"` (`0` violations), while keeping strict fail-closed `VIOLATION` for `NaN`, `-inf`, malformed values, unbacked `+inf`, and non-finite mandatory claims. | Dedicated two-state fallback regression (`U = U_row` finite, `U_global = +inf`) passes with `0` violations and `"UNAVAILABLE"`, while `NaN` / non-finite mandatory `U` fail closed. |
+| **P1-3** (Exp 2 dropped finite `(U_struct_row, U_global)` pairs when `U_tabular_row = +inf`) | `exp2_or_fulfillment_network.py` now computes separate denominators per comparison pair (`n_finite_struct_vs_global`, `n_inf_tabular_row`, `n_complete_triple`, `n_unavailable_global`) across the full roster and displays all counts in JSON + Markdown. | Two-task regression with `U_tab = +inf` preserves both valid pairs (`n_finite_struct_vs_global = 2`, mean gain `2.700`, `8.77%`). |
+| **P1-4** (Unresolved `mean_J = None` crashed formatter before persisting JSON/manifest) | `run_or_supplementary_suite.py` persists every experiment's structured JSON before rendering Markdown, guards all formatters (`exp1..exp4` + runner) for `None`/`non-finite -> "N/A"`, and emits a terminal `FAIL_OR_UNDECIDED` manifest with full `UNDECIDED` evidence before non-zero exit. `exp4_prior_misspecification.py` also separates component GoF fallbacks (`cost_gof_fallback`, `trans_gof_fallback`), witness checks, and deployed oracle outcomes. | Injected unresolved Exp 1 oracle regression persists JSON, renders `N/A`, writes `FAIL_OR_UNDECIDED` manifest, and exits `1` cleanly with zero `TypeError`. |
+
+## 2. Explicit Acceptance of All 4 *Operations Research* Claim Boundaries
+
+We adopt every single OR manuscript claim boundary from your Round 8 review verbatim into `paper_or/sections/sec6_computational_study.tex` and `sec7_insights_and_conclusion.tex`:
+1. **Exp 1**: Paired radius-sensitivity claim on 4 dev maps under the enlarged envelope (noting explicitly the implemented effective degree cap of `19` vs. tabular `8`, and that zero false edges in $O_1(i)$ follows from sampling actual transitions).
+2. **Exp 2**: Synthetic domain transfer to a 6-hub fulfillment interpretation of an engineered 3D feature lattice (noting public radius recovers exact topology, $n = 4$ network replication unit / exact one-sided sign test floor $p = 1/16$, and Option A described accurately as anchored 2-round Row-KL).
+3. **Exp 3**: Comparison of 5 solver settings (motivating, not claiming sole causality for, the fresh-8 cost gap), explicit relaxation-order & signed-residual reporting in 3B, and labeling $T_{\mathrm{init}} + K \bar{t}_{\mathrm{query}}$ as *projected serial time* in 3C.
+4. **Exp 4**: Transparently publishing component-level GoF decisions (`cost_gof_fallback` vs. `trans_gof_fallback`), witness infeasibility (explicitly highlighting the mild-under-specification transition detection miss at $\gamma = 0.25$ on smooth seed `5000` where `0.336 > 0.325` with zero deployed-value violations—confirming Proposition 4's exact theoretical scope!), and deployed-value oracle outcomes separately.
+5. **Qualification on frozen row-cap expression**: We keep frozen `7a103e9` byte-identical and include a concise technical scope note in `EC.4` regarding the fixed-grid verification of the frozen row-cap expression (`0` exclusions across all `62,433` checked rows and sealed confirmation).
+
+## 3. Gate Question
+
+Attached is the independent Round 9 Codex `read-only` confirmation audit (`02b_codex_reaudit.md`) of **`be45331`**. Please inspect `67e593f..be45331` on GitHub and confirm whether commit **`be45331`** is cleared (`APPROVED_FOR_LARGE_SWEEP`, `P0 = 0, P1 = 0`) to launch the full 8-core 4-experiment OR supplementary sweep (`retained_evidence/or_supplementary_v1/`).
