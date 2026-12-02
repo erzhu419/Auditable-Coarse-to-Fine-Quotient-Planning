@@ -129,7 +129,8 @@ def test_exp7_zero_oracle_and_zero_suffix_leakage_invariance():
     )
     res_ref = pl_ref.solve_coarse_spql_policy(s0, gm, include_row_kl_lower=True)
 
-    # 1. Poison `env.q_true` and `env.P_true` with NaNs in-memory and re-run calibration + planning
+    # 1. Poison `env.q_true` and `env.P_true` with NaNs in-memory and re-run BOTH Track 2A and Track 2B
+    # (Track 2B uses zero support derived from P_true — only public coords + r_max!)
     env.q_true[:] = np.nan
     env.P_true.data[:] = np.nan
     cal_poisoned = exp7.calibrate_structural_hyperparameters_from_prefix(
@@ -142,6 +143,16 @@ def test_exp7_zero_oracle_and_zero_suffix_leakage_invariance():
     )
     scaled_poisoned = exp7.apply_asymmetric_safety_factor(cal_poisoned, 1.5)
     assert scaled_poisoned == scaled_ref
+
+    cal_2b_poisoned = exp7.calibrate_structural_hyperparameters_from_prefix(
+        bundle.cal_fit_dataset,
+        bundle.cal_val_dataset,
+        bundle.cal_full_dataset,
+        env.coords,
+        support_track="unknown_support_local_radius",
+        known_support_csr=None,
+    )
+    assert all(np.isfinite(float(cal_2b_poisoned[k])) for k in ("B_q_raw", "eps_trunc_q_raw", "B_theta_raw", "eps_logit_raw"))
 
     pl_poisoned = KrigingGreenSPQLPlanner(
         bundle.suffix_full_dataset,

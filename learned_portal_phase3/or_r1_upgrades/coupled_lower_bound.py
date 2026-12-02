@@ -1002,12 +1002,16 @@ def build_constrained_operational_policies(
             st, en = indptr[r], indptr[r + 1]
             p_r = p_nom_norm[st:en]
             pi0 = pi_u_aligned[st:en]
-            ub = (kappa - 1e-11) * p_r
+            # Strict binary64-safe cap: never exceeds kappa * p_r even at subnormal coordinates
+            ub_raw = np.minimum((float(kappa) - 1e-11) * p_r, float(kappa) * p_r)
+            ub = np.where(p_r > 0.0, np.nextafter(ub_raw, 0.0), 0.0)
             pos_p = p_r > 0.0
             if np.any(pos_p):
                 max_ratio_uncon = max(max_ratio_uncon, float(np.max(pi0[pos_p] / p_r[pos_p])))
             if np.any(pi0 > ub):
                 n_bind += 1
+                dat[st:en] = _project_row_onto_cap_simplex(pi0, ub)
+            elif abs(math.fsum(pi0) - 1.0) > 0.0:
                 dat[st:en] = _project_row_onto_cap_simplex(pi0, ub)
             else:
                 dat[st:en] = pi0
@@ -1124,7 +1128,7 @@ def certify_constrained_policies_prop5(
         )
         eval_ms = 1000.0 * (time.perf_counter() - t0)
         j_lo, j_hi = certify_true_policy_value_interval(env, Pi_c, goal_mask, phi_goal, s0)
-        properness_verified = math.isfinite(j_lo) and math.isfinite(j_hi) and 0.0 <= j_lo <= j_hi
+        properness_verified = math.isfinite(j_lo) and math.isfinite(j_hi) and (j_lo <= j_hi)
         j_mid = 0.5 * float(j_lo) + 0.5 * float(j_hi) if properness_verified else None
 
         u_glob = float(info.get("U_global", float("inf")))

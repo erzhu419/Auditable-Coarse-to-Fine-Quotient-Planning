@@ -81,7 +81,9 @@ def test_exp6_crossover_algebra_and_amortization_monotonicity():
     boundary = exp6.compute_crossover_k_star(np.nextafter(1.0, np.inf), 1, 0, 2)
     assert boundary["exact_K_star"] == 2
     assert boundary["grid_first_K_star"] == 5
-    assert exp6.compute_crossover_k_star(1.0, 1, 0, 2)["exact_K_star"] == 2
+    exact_tie = exp6.compute_crossover_k_star(1.0, 1, 0, 2)
+    assert exact_tie["exact_K_star"] == 1
+    assert exact_tie["grid_first_K_star"] == 1
     assert exp6.compute_crossover_k_star(0, 1, 0, 1)["crossover_regime"] == "never_faster"
 
     # Amortized time per query strictly decreases in K when init_s > 0.

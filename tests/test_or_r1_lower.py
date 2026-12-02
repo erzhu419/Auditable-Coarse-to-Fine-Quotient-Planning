@@ -282,7 +282,7 @@ def test_prop5_constrained_policies_and_high_dim_asymmetry() -> None:
         P_nom_dense_ratio.append(float(np.max(pi_r / np.maximum(p_r, 1e-300))))
     assert max(P_nom_dense_ratio) <= 1.5 + 1e-8
 
-    # Verify Proposition 5 certification & zero-slack oracle checks
+    # Verify Proposition 5 certification & zero-slack oracle checks (both phi_goal=0 and negative phi_goal=-10)
     p5 = certify_constrained_policies_prop5(env, pl, res_pq["Pi_ext_csr"], gm, s0)
     assert p5["zero_slack_violations"] == 0
     assert p5["undecided_checks"] == 0
@@ -291,6 +291,9 @@ def test_prop5_constrained_policies_and_high_dim_asymmetry() -> None:
         assert pv["U_struct_row"] is not None and math.isfinite(pv["U_struct_row"])
         assert pv["U_global"] <= pv["U_struct_row"] + 1e-9
         assert pv["J_true"] <= pv["U_global"] + 1e-12
+    p5_neg = certify_constrained_policies_prop5(env, pl, res_pq["Pi_ext_csr"], gm, s0, phi_goal=-10.0)
+    assert p5_neg["zero_slack_violations"] == 0
+    assert p5_neg["undecided_checks"] == 0
 
 
 def test_smoke_driver_outputs_and_zero_violations(tmp_path: Path) -> None:

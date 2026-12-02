@@ -683,10 +683,11 @@ def compute_crossover_k_star(
     comp_init_s: float,
     comp_per_query_s: float,
 ) -> Dict[str, Any]:
-    """Exact crossover regime for the represented timing inputs.
+    """Exact inclusive break-even crossover regime for the represented timing inputs.
 
-    K_star is the first strict overtake. K_max is the inclusive upper
-    endpoint of a finite window in which PQ is at least as fast.
+    `K_star` is the smallest integer `K >= 1` such that `PQ_total(K) <= Comp_total(K)`
+    when `PQ` is faster per query (or equal per query with lower setup). `K_max` is the
+    inclusive upper endpoint of a finite window in which `PQ` is at least as fast.
     """
     pq_setup, pq_query, comp_setup, comp_query = map(
         Fraction, (pq_init_s, pq_per_query_s, comp_init_s, comp_per_query_s)
@@ -696,13 +697,13 @@ def compute_crossover_k_star(
 
     exact_k = exact_k_max = None
     if per_query_saving > 0:
-        exact_k = max(1, init_excess // per_query_saving + 1)
+        exact_k = max(1, int(math.ceil(init_excess / per_query_saving)))
         regime = "always_faster" if exact_k == 1 else "overtakes_at_K_star"
     elif per_query_saving == 0 and init_excess < 0:
         exact_k = 1
         regime = "always_faster"
     elif per_query_saving < 0 and init_excess <= per_query_saving:
-        exact_k_max = init_excess // per_query_saving
+        exact_k_max = int(init_excess // per_query_saving)
         regime = "wins_up_to_K_max"
     else:
         regime = "never_faster"
@@ -714,7 +715,7 @@ def compute_crossover_k_star(
         comp_tot = comp_setup + k * comp_query
         ratio = (comp_tot / pq_tot) if pq_tot > 0 else math.inf
         speedup_by_k[str(k)] = float(ratio)
-        if grid_first_k is None and (pq_tot < comp_tot or (exact_k_max is not None and pq_tot == comp_tot)):
+        if grid_first_k is None and (pq_tot <= comp_tot) and regime != "never_faster":
             grid_first_k = int(k)
 
     return {
