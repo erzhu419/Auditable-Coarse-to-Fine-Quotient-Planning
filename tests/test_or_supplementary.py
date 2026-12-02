@@ -109,7 +109,8 @@ def test_candidate_structural_and_explicit_map_global_claims_are_checked(two_sta
     result.update(Pi_map_csr=policy, map_available=True, U_map_cand=1.0, U_map_global=0.5,
                   info_map={"U_struct_row": 1.0, "U_row": 1.0, "U_global": 1.0})
     audit = verify_planner_mode_result_zero_slack(env, env.P_true, 0, goal, result)
-    assert audit["zero_slack_violations"] == 3
+    assert audit["zero_slack_violations"] == 4
+    assert audit["integrity_checks"]["map_global_binding"] == "VIOLATION"
     assert audit["upper_checks"]["row_cand"]["U_struct_row"] == oracle.VIOLATION
     assert audit["upper_checks"]["map_cand"]["U_struct_row"] == oracle.PASS
     assert audit["upper_checks"]["map_cand"]["U_map_global"] == oracle.VIOLATION
@@ -541,3 +542,70 @@ def test_unified_cli_runner_and_sha256_manifest(tmp_path: Path):
     assert summary["all_zero_slack_verified"] is True
     assert summary["total_zero_slack_violations"] == 0
     assert math.isfinite(float(summary["wall_clock_s"]))
+
+
+def test_p1_1_strict_winner_hash_and_map_global_bindings():
+    """Verify P1-1: U_map_global binding, empty-hash rejection, best-row policy binding, and oracle-valid winner."""
+    from copy import deepcopy
+    import scipy.sparse as sp
+    from learned_portal_phase3.kriging_green_certificates.multistep_certificates_and_spql import serialize_policy_csr
+
+    passive = sp.csr_matrix([
+        [0.0, 0.5, 0.5],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0],
+    ])
+    env = UnknownDiscreteKLEnv(
+        name="p1_1_three_state",
+        n_states=3,
+        P_true=passive,
+        q_true=np.array([1.0, 1.0, 0.5], dtype=float),
+        lam=1.0,
+        q_min=0.5,
+        q_max=2.0,
+        cost_noise_std=0.0,
+        coords=np.array([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]], dtype=float),
+    )
+    goal = np.array([False, False, True], dtype=bool)
+    row_pol = sp.csr_matrix([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    map_pol = sp.csr_matrix([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]])
+    row_sha = serialize_policy_csr(row_pol)["sha256"]
+    map_sha = serialize_policy_csr(map_pol)["sha256"]
+
+    base = {
+        "Pi_ext_csr": map_pol,
+        "Pi_row_csr": map_pol,
+        "Pi_row_cand_csr": row_pol,
+        "Pi_map_csr": map_pol,
+        "policy_sha256": map_sha,
+        "row_policy_sha256": map_sha,
+        "row_cand_policy_sha256": row_sha,
+        "map_policy_sha256": map_sha,
+        "L": 0.0, "L_direct": 0.0, "L_row": 0.0,
+        "U": 2.0, "U_row": 2.0, "U_global": 2.0,
+        "U_tabular_row": 2.0, "U_struct_row": 2.0,
+        "U_row_cand": 3.0, "U_map_cand": 2.0, "U_map_global": 2.0,
+        "info_row": {"U_row": 3.0, "U_global": 3.0, "U_tabular_row": 3.0, "U_struct_row": 3.0},
+        "info_map": {"U_row": 2.0, "U_global": 2.0, "U_tabular_row": 2.0, "U_struct_row": 2.0},
+        "selected_candidate": "map",
+        "row_cand_available": True,
+        "map_available": True,
+    }
+    clean = verify_planner_mode_result_zero_slack(env, passive, 0, goal, deepcopy(base))
+    assert clean["zero_slack_violations"] == 0
+    assert clean["recomputed_winner"] == "map"
+
+    tamper_cases = [
+        {"U_map_global": 7.0},
+        {"U_map_global": math.inf},
+        {"policy_sha256": ""},
+        {"Pi_row_csr": row_pol, "row_policy_sha256": row_sha, "U_row": 3.0},
+        {"map_available": False},
+        {"U_map_cand": 0.1, "U": 0.1, "U_global": 0.1, "info_map": {"U_row": 2.0, "U_global": 0.1, "U_tabular_row": 2.0, "U_struct_row": 2.0}},
+    ]
+    for updates in tamper_cases:
+        rec = deepcopy(base)
+        rec.update(updates)
+        audit = verify_planner_mode_result_zero_slack(env, passive, 0, goal, rec)
+        assert audit["zero_slack_violations"] > 0, f"Expected violation for tamper={updates}"
+

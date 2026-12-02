@@ -338,8 +338,8 @@ def verify_planner_mode_result_zero_slack(
             continue
         sealed = serialize_policy_csr(pi_mat)
         digest = sealed["sha256"]
-        if sha:
-            integrity_checks[f"{role}_policy_digest"] = PASS if digest == sha else VIOLATION
+        if sha is not None:
+            integrity_checks[f"{role}_policy_digest"] = PASS if (isinstance(sha, str) and digest == sha) else VIOLATION
         digest_by_role[role] = digest
         sealed_by_sha[digest] = sealed
         fin_u = [value for u in uppers.values() if (value := _finite_claim(u)) is not None]
@@ -414,10 +414,13 @@ def verify_planner_mode_result_zero_slack(
     if goal_at_start:
         integrity_checks["selected_candidate"] = PASS if selected_candidate == recomputed_winner else VIOLATION
     else:
+        recomputed_avail: Dict[str, bool] = {}
         for role, _, _, available_key, _, upper_key in candidate_specs:
             info = candidate_info[role]
             upper = _finite_claim(res.get(upper_key))
-            available = role in digest_by_role and upper is not None
+            available = (role in digest_by_role and upper is not None
+                         and upper_checks_by_role.get(role, {}).get(upper_key) != VIOLATION)
+            recomputed_avail[role] = available
             integrity_checks[available_key] = PASS if res.get(available_key, False) is available else VIOLATION
             if available:
                 finite_uppers = [
@@ -428,20 +431,42 @@ def verify_planner_mode_result_zero_slack(
                               and ("U_best" not in info or _same_upper(upper, info["U_best"])))
                 integrity_checks[upper_key] = PASS if consistent else VIOLATION
 
-        map_wins = (res.get("map_available") is True and u_map_cand is not None
-                    and (u_row_cand is None or u_map_cand < u_row_cand))
+        def _ord(v: Any) -> float:
+            fin = _finite_claim(v)
+            return math.inf if fin is None else fin
+
+        map_eff = u_map_cand if recomputed_avail["map_cand"] else None
+        row_eff = u_row_cand if recomputed_avail["row_cand"] else None
+        map_wins = _ord(map_eff) < _ord(row_eff)
         recomputed_winner = "map" if map_wins else "row"
+        win_role = "map_cand" if map_wins else "row_cand"
+        win_key = "U_map_cand" if map_wins else "U_row_cand"
         winning_sha = map_sha if map_wins else row_sha
-        winning_upper = u_map_cand if map_wins else u_row_cand
-        selected_info = candidate_info["map_cand" if map_wins else "row_cand"]
+        winning_upper = map_eff if map_wins else row_eff
+        selected_info = candidate_info[win_role]
+        row_u_r = candidate_info["row_cand"].get("U_row")
+        map_u_r = candidate_info["map_cand"].get("U_row")
+        row_winner_role = "row_cand" if _ord(row_u_r) <= _ord(map_u_r) else "map_cand"
         normalized_label = "row" if selected_candidate == "row_robust" else selected_candidate
         integrity_checks.update({
             "selected_candidate": PASS if normalized_label == recomputed_winner else VIOLATION,
             "deployed_policy": PASS if winning_sha is not None and dep_sha == winning_sha else VIOLATION,
             "deployed_upper": PASS if winning_upper is not None and u_val == winning_upper else VIOLATION,
+            "winning_candidate_oracle": PASS if upper_checks_by_role.get(win_role, {}).get(win_key) in (PASS, UNDECIDED) else VIOLATION,
             "selected_upper_diagnostics": PASS if all(
                 _same_upper(res.get(key), selected_info.get(key))
                 for key in ("U_global", "U_tabular_row", "U_struct_row")
+            ) else VIOLATION,
+            "best_row_policy": PASS if (
+                digest_by_role.get(row_winner_role) is not None
+                and digest_by_role.get("row") == digest_by_role.get(row_winner_role)
+            ) else VIOLATION,
+            "best_row_upper": PASS if _same_upper(
+                res.get("U_row"), candidate_info[row_winner_role].get("U_row")
+            ) else VIOLATION,
+            "map_global_binding": PASS if (
+                "U_map_global" not in res
+                or _same_upper(res.get("U_map_global"), candidate_info["map_cand"].get("U_global"))
             ) else VIOLATION,
         })
     counts[VIOLATION] += sum(check == VIOLATION for check in integrity_checks.values())
