@@ -166,17 +166,22 @@ def test_exp7_kappa_keys_round_trip_without_collisions():
     assert tuple(float(key.removeprefix("kappa_")) for key in keys) == kappas
 
 
-def test_exp7_post_seal_status_distinguishes_fallback_and_active_premises():
+@pytest.fixture
+def verified_exp7_arm():
     counts = {"oracle_pass_count": 1, "zero_slack_violations": 0, "undecided_checks": 0}
     task = {"L": 1.0, "U": 2.0, "W": 1.0, "deployed_sha256": "a" * 64, **counts}
     mode = {"tasks": [task], "summary": {"n_tasks": 1, "mean_W": 1.0, **counts}}
-    arm = {
+    return {
         **counts, "oracle_pass_count": 2, "coarse_spql": mode, "full_res": mode,
         "arm_id": "cal_2b_kappa_1.5", "calibrated_hyperparameters": {"kappa_safe": 1.5},
         "regime": exp7.TRACK_2B, "cost_gof_passed": True, "cost_gof_fallback": False,
         "trans_gof_passed": True, "trans_gof_fallback": False,
         "post_seal_witnesses": {"cost_contract": {"passed": True}, "transition_contract": {"passed": True}},
     }
+
+
+def test_exp7_post_seal_status_distinguishes_fallback_and_active_premises(verified_exp7_arm):
+    arm = verified_exp7_arm
     assert exp7._post_seal_status(arm, 1) == "assumption_verified_structural"
     arm["post_seal_witnesses"]["cost_contract"]["passed"] = False
     assert exp7._post_seal_status(arm, 1) == "empirical_unverified_premises"
@@ -186,13 +191,49 @@ def test_exp7_post_seal_status_distinguishes_fallback_and_active_premises():
     assert exp7._post_seal_status(arm, 1) == "execution_incomplete"
     arm.update(trans_gof_passed=False, trans_gof_fallback=True)
     assert exp7._post_seal_status(arm, 1) == "verified_fallback"
-    for key in ("zero_slack_violations", "undecided_checks"):
-        assert exp7._post_seal_status({**arm, key: 1}, 1) == "invalid_bound_detected"
+    assert exp7._post_seal_status({**arm, "zero_slack_violations": 1}, 1) == "invalid_bound_detected"
     assert exp7._post_seal_status({**arm, "regime": exp7.TABULAR_RADIUS}, 1) == "execution_incomplete"
     assert exp7._post_seal_status({}, 1) == "execution_incomplete"
     assert exp7._post_seal_status(arm, 2) == "execution_incomplete"
     assert exp7._post_seal_status({**arm, "full_res": {}}, 1) == "execution_incomplete"
     assert exp7._post_seal_status({**arm, "post_seal_witnesses": {}}, 1) == "execution_incomplete"
+
+
+def test_exp7_oracle_undecided_blocks_verification(monkeypatch, verified_exp7_arm):
+    def sealed_arm(job):
+        arm_id = job["arm_id"]
+        regime = exp7.REFERENCE_REGIMES.get(arm_id)
+        if regime is None:
+            regime = exp7.TRACK_2A if arm_id.startswith("cal_2a_") else exp7.TRACK_2B
+        arm = {**verified_exp7_arm, "regime": regime, "calibrated_hyperparameters": job["scaled_hp"]}
+        if arm_id == "tabular_known_100pct_T":
+            mode = arm["full_res"]
+            counts = {"oracle_pass_count": 0, "undecided_checks": 1}
+            arm["full_res"] = {
+                "tasks": [{**mode["tasks"][0], **counts}],
+                "summary": {**mode["summary"], **counts},
+            }
+            arm.update(oracle_pass_count=1, undecided_checks=1)
+        return arm
+
+    monkeypatch.setattr(exp7, "_evaluate_arm_certification_job", sealed_arm)
+    monkeypatch.setattr(exp7, "_evaluate_prefix_calibration_job", lambda job: {
+        "n_tasks": 1, "dataset_digests": {}, "prefix_calibration_raw": {exp7.TRACK_2A: {}, exp7.TRACK_2B: {}},
+    })
+    monkeypatch.setattr(exp7, "apply_asymmetric_safety_factor", lambda raw, kappa: {"kappa_safe": kappa})
+    report = exp7.run_exp7_nonoracle_calibration(smoke=True, envs=[exp7.SMOOTH_3D_ENV], kappas=[1.5], max_workers=1)
+    reference = report["environments"][exp7.SMOOTH_3D_ENV]["references"]["tabular_known_100pct_T"]
+    assert reference["status"] == "oracle_undecided"
+    assert report["zero_slack_violations"] == 0 and report["undecided_checks"] == 1
+    assert report["status_counts"]["invalid_bound_detected"] == report["status_counts"]["execution_incomplete"] == 0
+    assert report["status_counts"]["oracle_undecided"] == 1
+    assert report["calibration_target_failures"] == []
+    assert report["all_verified"] is False
+    assert "| `oracle_undecided` | 1 |" in exp7.format_exp7_markdown(report)
+
+    # A task-level violation takes precedence over the arm's undecided count.
+    reference["full_res"]["tasks"][0]["zero_slack_violations"] = 1
+    assert exp7._post_seal_status(reference, 1) == "invalid_bound_detected"
 
 
 def test_exp7_full_roster_counts_missing_outputs(monkeypatch, tmp_path):
@@ -201,8 +242,15 @@ def test_exp7_full_roster_counts_missing_outputs(monkeypatch, tmp_path):
     assert exp7.main(["--full", "--out-dir", str(tmp_path), "--workers", "1"]) == 1
     report = json.loads((tmp_path / "exp7_nonoracle_calibration.json").read_text())
     assert report["n_logging_streams"] == 12
-    for ek, first in ((exp7.SMOOTH_3D_ENV, 5300), (exp7.FULFILLMENT_ENV, 7400), (exp7.CLIFF_ENV, 9200)):
-        assert set(report["environments"][ek]["logging_streams"]) == {str(first + i) for i in range(4)}
+    expected = {
+        exp7.SMOOTH_3D_ENV: (15301, 15302, 15303, 15304),
+        exp7.FULFILLMENT_ENV: (17401, 17402, 17403, 17404),
+        exp7.CLIFF_ENV: (19201, 19202, 19203, 19204),
+    }
+    for env, seeds in expected.items():
+        actual = tuple(map(int, report["environments"][env]["logging_streams"]))
+        assert actual == seeds
+        assert set(actual).isdisjoint({5300, 5301, 7400, 7401, 9200})
     assert report["status_counts"]["execution_incomplete"] == report["total_arm_jobs"] == 132
     assert report["all_verified"] is False
     assert report["calibrated_pass_rates_by_kappa"]["kappa_1.5"]["empirical_witness_pass_rate"] is None
@@ -215,7 +263,8 @@ def test_exp7_cli_independent_logging_streams(tmp_path):
     assert exp7.main(args) == 0
     report = json.loads((tmp_path / "exp7_nonoracle_calibration.json").read_text())
     group = report["environments"][env]
-    streams = [group["logging_streams"][str(seed)] for seed in (9200, 9201)]
+    seeds = (19201, 19202)
+    streams = [group["logging_streams"][str(seed)] for seed in seeds]
     key = exp7._kappa_key(1.5)
     checkpoints = tmp_path / "checkpoints_exp7"
     assert len(list(checkpoints.glob("*.json"))) == 16
@@ -226,7 +275,7 @@ def test_exp7_cli_independent_logging_streams(tmp_path):
 
     for first, second in zip(records(streams[0]), records(streams[1])):
         assert first["job_spec_sha256"] != second["job_spec_sha256"]
-        for rec, seed in ((first, 9200), (second, 9201)):
+        for rec, seed in zip((first, second), seeds):
             assert rec["logging_seed"] == seed
             assert f"logging_{seed}" in rec["job_id"]
             checkpoint = json.loads((checkpoints / (rec["job_id"] + ".json")).read_text())
@@ -339,6 +388,8 @@ def test_exp7_smoke_cli_witnesses_cliff_fallback_and_resume(tmp_path: Path):
     assert summary["all_zero_slack_verified"] is True
     assert summary["all_verified"] is True
     assert summary["n_logging_streams"] == 3
+    for env, seed in ((exp7.SMOOTH_3D_ENV, 15301), (exp7.FULFILLMENT_ENV, 17401), (exp7.CLIFF_ENV, 19201)):
+        assert set(summary["environments"][env]["logging_streams"]) == {str(seed)}
     assert sum(summary["status_counts"].values()) == summary["total_arm_jobs"]
     assert all(key in md_path.read_text() for key in exp7.ARM_STATUSES)
     assert tuple(summary["kappas"]) == exp7.DEFAULT_KAPPAS == (1.25, 1.50, 2.00)
@@ -387,7 +438,7 @@ def test_exp7_smoke_cli_witnesses_cliff_fallback_and_resume(tmp_path: Path):
 
     # Tamper with both checkpoint phases and each kind of arm provenance.
     checkpoint_dir = out_dir / "checkpoints_exp7"
-    prefix_file = checkpoint_dir / f"prefix__{exp7.CLIFF_ENV}__logging_9200.json"
+    prefix_file = checkpoint_dir / (cliff_ed["job_id"] + ".json")
     prefix_checkpoint = json.loads(prefix_file.read_text(encoding="utf-8"))
     changed_prefix_checkpoint = {**prefix_checkpoint, "source_sha256": "stale"}
     prefix_file.write_text(json.dumps(changed_prefix_checkpoint), encoding="utf-8")
@@ -406,7 +457,7 @@ def test_exp7_smoke_cli_witnesses_cliff_fallback_and_resume(tmp_path: Path):
 
     # Keep the same clean oracle counts. A failed positive-target witness must change the exit.
     for kap in (1.25, 1.50):
-        path = checkpoint_dir / f"arm__{exp7.SMOOTH_3D_ENV}__logging_5300__cal_2b_{exp7._kappa_key(kap)}.json"
+        path = checkpoint_dir / f"arm__{exp7.SMOOTH_3D_ENV}__logging_15301__cal_2b_{exp7._kappa_key(kap)}.json"
         cached = json.loads(path.read_text())
         cached["post_seal_witnesses"]["transition_contract"]["passed"] = False
         path.write_text(json.dumps(cached))
@@ -415,7 +466,7 @@ def test_exp7_smoke_cli_witnesses_cliff_fallback_and_resume(tmp_path: Path):
     summary2 = json.loads(json_path.read_text(encoding="utf-8"))
     assert summary2["all_zero_slack_verified"] and not summary2["all_verified"]
     assert summary2["status_counts"]["empirical_unverified_premises"] >= 2
-    assert summary2["calibration_target_failures"] == [f"arm__{exp7.SMOOTH_3D_ENV}__logging_5300__cal_2b_kappa_1.5"]
+    assert summary2["calibration_target_failures"] == [f"arm__{exp7.SMOOTH_3D_ENV}__logging_15301__cal_2b_kappa_1.5"]
     assert summary2["total_arm_jobs"] == 33
     assert summary2["resumed_arm_jobs_from_checkpoint"] == summary2["total_arm_jobs"] - len(digest_paths)
     assert summary2["environments"][exp7.CLIFF_ENV]["loaded_from_checkpoint"] is False

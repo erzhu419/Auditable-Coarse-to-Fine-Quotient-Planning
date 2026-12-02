@@ -935,15 +935,17 @@ def _project_row_onto_cap_simplex(pi_row: np.ndarray, ub: np.ndarray) -> np.ndar
         raise ValueError("The coordinate caps do not admit a probability row.")
     if np.all(pi_row >= 0.0) and np.all(pi_row <= ub) and math.fsum(pi_row) == 1.0:
         return pi_row.copy()
+    # Keep even the smallest positive exit when the row must shed rounding excess.
+    lb = np.where((pi_row > 0.0) & (ub > 0.0), np.minimum(ub, np.nextafter(0.0, 1.0)), 0.0)
     lo_m = float(np.min(pi_row - ub)) - 1.0
     hi_m = float(np.max(pi_row)) + 1.0
     for _ in range(70):
         mid = 0.5 * (lo_m + hi_m)
-        if math.fsum(np.clip(pi_row - mid, 0.0, ub)) > 1.0:
+        if math.fsum(np.clip(pi_row - mid, lb, ub)) > 1.0:
             lo_m = mid
         else:
             hi_m = mid
-    p = np.minimum(np.maximum(pi_row - hi_m, 0.0), ub)
+    p = np.minimum(np.maximum(pi_row - hi_m, lb), ub)
     for j in np.argsort(ub - p)[::-1]:
         residual = 1.0 - math.fsum(p)
         if residual <= 0.0:

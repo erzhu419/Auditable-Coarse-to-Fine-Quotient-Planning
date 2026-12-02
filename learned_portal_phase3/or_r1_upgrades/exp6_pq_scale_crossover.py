@@ -1222,7 +1222,7 @@ def format_exp6_markdown(summary: Dict[str, Any]) -> str:
             "",
             "### Crossover Query Count `K*(N)` & Multi-Query Speedup Ratios",
             "",
-            "`K*` marks the smallest inclusive break-even query count (`PQ_total(K) <= Comp_total(K)`). `K_max` includes a tie at the upper endpoint of a finite winning window.",
+            "`K*` marks the smallest inclusive break-even count for persistent overtake (`PQ` at least as fast per query); `K_max` marks the inclusive upper endpoint of a finite winning window (`K = 1 .. K_max`).",
             "",
             "| Pairing | Regime | Exact `K*` | Exact `K_max` | Speedup `K=24` | Speedup `K=100` | Speedup `K=500` | Asymptotic |",
             "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |",

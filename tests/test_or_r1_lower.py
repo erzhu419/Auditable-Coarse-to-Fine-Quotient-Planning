@@ -183,6 +183,38 @@ def test_expedite_projection_preserves_subnormal_goal_exit(key: str, kappa: floa
     assert exact_cost == 2 + Fraction(tiny)
 
 
+@pytest.mark.parametrize("key,kappa", [("expedite_cap_1p5", 1.5), ("expedite_cap_2p0", 2.0)])
+def test_expedite_projection_preserves_exit_after_upward_rounding(key: str, kappa: float) -> None:
+    tiny = 5e-324
+    passive = np.zeros((7, 7))
+    passive[0] = [1 / 6] * 6 + [tiny]
+    passive[1:6, 0] = 1.0
+    passive[6, 6] = 1.0
+    normalized = passive[0] / np.sum(passive[0])
+    assert math.fsum(normalized) > 1.0
+    assert normalized[6] == tiny
+
+    nominal = sp.csr_matrix(passive)
+    gm = np.arange(7) == 6
+    costs = np.where(gm, 0.0, tiny)
+    planner = SimpleNamespace(
+        N=7, cost_cert=None, q_lo=costs, trans_cert=SimpleNamespace(P_hat_kg_full_csr=nominal),
+    )
+    result = build_constrained_operational_policies(planner, nominal[~gm], gm, 0)[key]
+    policy = result["Pi_ext_csr"].toarray()
+    assert policy[0, 6] == tiny
+    assert math.fsum(policy[0]) == 1.0
+    assert all(Fraction(w) <= Fraction(kappa) * Fraction(p) for w, p in zip(policy[0], normalized))
+    np.testing.assert_array_equal(policy, passive[~gm])  # The deployed policy has zero KL cost.
+
+    # Each attempt at state 0 costs tiny. A visit to states 1..5 costs one extra step.
+    weights = list(map(Fraction, policy[0]))
+    exit_probability = weights[6] / sum(weights)
+    detour_probability = sum(weights[1:6]) / sum(weights)
+    exact_cost = Fraction(tiny) * (1 + detour_probability) / exit_probability
+    assert exact_cost == 11 * Fraction(1 / 6) + Fraction(tiny)
+
+
 def test_curfew_protects_only_positive_policy_route_to_goal() -> None:
     nominal = sp.csr_matrix([
         [0.25, 0.25, 0.25, 0.25, 0.0],

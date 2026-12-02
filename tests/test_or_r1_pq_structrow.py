@@ -317,6 +317,21 @@ def test_exp8_arms_start_with_independent_cold_caches():
     assert not kg._lower_cache and not bellman_opt._base._lower_cache and not tabular._lower_cache
 
 
+def _exp8_network_result(job, n_tasks):
+    methods = (exp8.TABULAR_RDP, exp8.STRUCT_ROW_RDP, exp8.STRUCT_ROW_RDP_POLISHED, exp8.KG_GLOBAL)
+    task = {"W": 1.0, "oracle_pass_count": 1}
+    return {
+        **job,
+        "n_states": 3,
+        "n_tasks": n_tasks,
+        "post_seal_witnesses": {"cost_contract": {"passed": True}, "transition_contract": {"passed": True}},
+        "methods": {
+            arm: {"offline_init_ms": 0.0, "pq": {"tasks": [task] * n_tasks}, "fs": {"tasks": [task] * n_tasks}}
+            for arm in methods
+        },
+    }
+
+
 @pytest.mark.parametrize("cave_result", [
     {"post_seal_witnesses": {"cost_contract": {"passed": False}, "transition_contract": {"passed": True}}},
     {"post_seal_witnesses": {"cost_contract": {"passed": True}, "transition_contract": None}},
@@ -325,18 +340,7 @@ def test_exp8_arms_start_with_independent_cold_caches():
 ], ids=["failed-cost", "unavailable-transition", "missing-contracts", "missing-expected-seed"])
 def test_exp8_requires_both_witnesses_for_every_expected_network(tmp_path, monkeypatch, cave_result):
     def evaluate(job):
-        methods = (exp8.TABULAR_RDP, exp8.STRUCT_ROW_RDP, exp8.STRUCT_ROW_RDP_POLISHED, exp8.KG_GLOBAL)
-        task = {"W": 1.0, "oracle_pass_count": 1}
-        result = {
-            **job,
-            "n_states": 3,
-            "n_tasks": 1,
-            "post_seal_witnesses": {"cost_contract": {"passed": True}, "transition_contract": {"passed": True}},
-            "methods": {
-                arm: {"offline_init_ms": 0.0, "pq": {"tasks": [task]}, "fs": {"tasks": [task]}}
-                for arm in methods
-            },
-        }
+        result = _exp8_network_result(job, job["n_tasks"])
         if job["cohort"] == "cave3d_dev":
             result.update(cave_result)
         return result
@@ -350,6 +354,24 @@ def test_exp8_requires_both_witnesses_for_every_expected_network(tmp_path, monke
     assert summary["all_verified"] is False
     manifest = json.loads((tmp_path / "exp8_sha256_manifest.json").read_text())
     assert manifest["status"] == "FAIL_OR_UNDECIDED"
+
+
+@pytest.mark.parametrize("total_tasks", [8, 160], ids=["one-query-per-network", "offsetting-seed-counts"])
+def test_exp8_requires_exact_query_count_for_every_network(tmp_path, monkeypatch, total_tasks):
+    def evaluate(job):
+        # In the second case, two Fulfillment seeds report 15 and 17 queries.
+        count = 1 if total_tasks == 8 else {7000: 15, 7001: 17}.get(job["seed"], job["n_tasks"])
+        return _exp8_network_result(job, count)
+
+    monkeypatch.setattr(exp8, "_evaluate_exp8_instance", evaluate)
+    assert exp8.main(["--full", "--workers", "1", "--out-dir", str(tmp_path)]) == 1
+    summary = json.loads((tmp_path / "exp8_struct_row_planner.json").read_text())
+    assert summary["total_tasks"] == total_tasks
+    assert summary["expected_total_tasks"] == 160
+    assert summary["all_witnesses_passed"] is True
+    assert summary["zero_slack_violations"] == summary["undecided_checks"] == 0
+    assert summary["all_queries_completed"] is False
+    assert summary["all_verified"] is False
 
 
 def test_exp6_and_exp8_cli_smoke_end_to_end_zero_slack(tmp_path: Path, monkeypatch):
@@ -429,6 +451,9 @@ def test_exp6_and_exp8_cli_smoke_end_to_end_zero_slack(tmp_path: Path, monkeypat
     assert led8["zero_slack_violations"] == 0
     assert led8["undecided_checks"] == 0
     assert led8["all_witnesses_passed"] is True
+    assert led8["all_queries_completed"] is True
+    assert led8["cohorts"]["fulfillment_6hub"]["total_tasks"] == 4
+    assert led8["cohorts"]["cave3d_dev"]["total_tasks"] == 2
     assert led8["all_verified"] is True
 
     for c_key in ("fulfillment_6hub", "cave3d_dev"):

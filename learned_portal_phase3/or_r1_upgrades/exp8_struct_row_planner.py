@@ -905,7 +905,7 @@ def run_exp8_struct_row_planner(
             "seed": int(sd),
             "smoke": bool(smoke),
             "steps": 30000 if smoke else 240000,
-            "n_tasks": 2 if smoke else 16,
+            "n_tasks": 4 if smoke else 16,
             "goal_radius_nodes": 4 if smoke else 8,
             "delta": 0.05,
             "eps_tol": 0.15,
@@ -944,12 +944,17 @@ def run_exp8_struct_row_planner(
     tot_undec = sum(int(c["undecided_checks"]) for c in cohorts.values())
     expected_networks = Counter((j["cohort"], j["seed"]) for j in jobs)
     reported_networks = Counter((r["cohort"], r["seed"]) for r in raw_results)
-    all_witnesses_passed = bool(expected_networks) and reported_networks == expected_networks and all(
+    all_networks_reported = bool(jobs) and reported_networks == expected_networks
+    expected_tasks = {(j["cohort"], j["seed"]): j["n_tasks"] for j in jobs}
+    all_queries_completed = all_networks_reported and all(
+        r["n_tasks"] == expected_tasks[r["cohort"], r["seed"]] for r in raw_results
+    )
+    all_witnesses_passed = all_networks_reported and all(
         c["cost_witness_passed_networks"] == c["trans_witness_passed_networks"] == c["n_networks"]
         for c in cohorts.values()
     )
     all_zero_slack_verified = tot_viols == 0 and tot_undec == 0
-    all_verified = bool(all_zero_slack_verified and all_witnesses_passed)
+    all_verified = all_zero_slack_verified and all_witnesses_passed and all_queries_completed
 
     post_manifest = verify_frozen_packages_untouched()
     if pre_manifest["option_b_source_sha256"] != post_manifest["option_b_source_sha256"]:
@@ -958,6 +963,9 @@ def run_exp8_struct_row_planner(
     summary = sanitize_for_json({
         "experiment": "exp8_struct_row_planner",
         "smoke": bool(smoke),
+        "total_tasks": sum(r["n_tasks"] for r in raw_results),
+        "expected_total_tasks": sum(j["n_tasks"] for j in jobs),
+        "all_queries_completed": all_queries_completed,
         "oracle_pass_count": tot_passes,
         "zero_slack_violations": tot_viols,
         "undecided_checks": tot_undec,

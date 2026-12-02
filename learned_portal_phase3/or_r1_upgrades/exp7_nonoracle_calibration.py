@@ -113,10 +113,11 @@ FULFILLMENT_ENV = "fulfillment_seed_7000"
 CLIFF_ENV = "adversarial_cliff_seed_9100"
 VALID_ENVS: Tuple[str, ...] = (SMOOTH_3D_ENV, FULFILLMENT_ENV, CLIFF_ENV)
 
-FIRST_LOGGING_SEED = {SMOOTH_3D_ENV: 5300, FULFILLMENT_ENV: 7400, CLIFF_ENV: 9200}
+FIRST_LOGGING_SEED = {SMOOTH_3D_ENV: 15301, FULFILLMENT_ENV: 17401, CLIFF_ENV: 19201}
+UNVERIFIED_ORACLE_STATUSES = ("invalid_bound_detected", "oracle_undecided", "execution_incomplete")
 ARM_STATUSES = (
     "assumption_verified_structural", "verified_fallback", "empirical_unverified_premises",
-    "invalid_bound_detected", "execution_incomplete",
+    *UNVERIFIED_ORACLE_STATUSES,
 )
 ORACLE_COUNTS = ("oracle_pass_count", "zero_slack_violations", "undecided_checks")
 MODES = ("coarse_spql", "full_res")
@@ -833,7 +834,7 @@ def _evaluate_arm_certification_job(job: Dict[str, Any]) -> Dict[str, Any]:
     cached = _load_matching_checkpoint(ckpt_path, binding) if resume else None
     if cached is not None:
         cached["status"] = _post_seal_status(cached, len(tasks))
-        if cached["status"] not in ("invalid_bound_detected", "execution_incomplete"):
+        if cached["status"] not in UNVERIFIED_ORACLE_STATUSES:
             return cached
 
     if arm_id == "tabular_known_100pct_T":
@@ -914,8 +915,15 @@ def _kappa_key(kappa: float) -> str:
 
 def _post_seal_status(arm: Dict[str, Any], n_tasks: int) -> str:
     """Classify the sealed outputs. Each active structural component needs its own witness."""
-    if any((arm.get(key) or 0) > 0 for key in ORACLE_COUNTS[1:]):
+    oracle_records = [arm]
+    for mode in MODES:
+        result = arm.get(mode) or {}
+        oracle_records.append(result.get("summary") or {})
+        oracle_records.extend(result.get("tasks") or [])
+    if any((record.get("zero_slack_violations") or 0) > 0 for record in oracle_records):
         return "invalid_bound_detected"
+    if any((record.get("undecided_checks") or 0) > 0 for record in oracle_records):
+        return "oracle_undecided"
     if n_tasks < 1 or any(type(arm.get(key)) is not int or arm[key] < 0 for key in ORACLE_COUNTS):
         return "execution_incomplete"
     passes = 0
@@ -925,14 +933,10 @@ def _post_seal_status(arm: Dict[str, Any], n_tasks: int) -> str:
         summary = result.get("summary") or {}
         if len(tasks) != n_tasks or summary.get("n_tasks") != n_tasks or "mean_W" not in summary:
             return "execution_incomplete"
-        if any((summary.get(key) or 0) > 0 for key in ORACLE_COUNTS[1:]):
-            return "invalid_bound_detected"
         if any(type(summary.get(key)) is not int or summary[key] < 0 for key in ORACLE_COUNTS):
             return "execution_incomplete"
         mode_passes = 0
         for task in tasks:
-            if any((task.get(key) or 0) > 0 for key in ORACLE_COUNTS[1:]):
-                return "invalid_bound_detected"
             if (not all(key in task for key in ("L", "U", "W", "deployed_sha256"))
                     or any(type(task.get(key)) is not int or task[key] < 0 for key in ORACLE_COUNTS)
                     or task["oracle_pass_count"] == 0):
@@ -1185,7 +1189,7 @@ def run_exp7_nonoracle_calibration(
             env.update(rows[0])  # Preserve the single-stream report layout.
     all_streams = [row for env in ordered_envs.values() for row in env["logging_streams"].values()]
     oracle_ok = (totals["zero_slack_violations"] == totals["undecided_checks"] == 0
-                 and status_counts["execution_incomplete"] == status_counts["invalid_bound_detected"] == 0)
+                 and all(status_counts[status] == 0 for status in UNVERIFIED_ORACLE_STATUSES))
     post_manifest = verify_frozen_packages_untouched()
     if pre_manifest["option_b_source_sha256"] != post_manifest["option_b_source_sha256"]:
         raise RuntimeError("Frozen Option B source digests changed during Experiment 7!")
