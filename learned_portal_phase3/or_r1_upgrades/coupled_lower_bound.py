@@ -1387,9 +1387,7 @@ def _eval_ucorridor_seed(args: Tuple[int, int, int]) -> Dict[str, Any]:
     for q_idx, (s0, gm) in enumerate(tasks):
         v_lo, v_hi = certify_true_optimal_value_interval(env, gm, 0.0, s0)
         v_mid = 0.5 * (v_lo + v_hi)
-        res = coupled_lower_result_to_json_record(
-            certify_subspace_polytope_lower_bound(pl, s0, gm, k_subspace=3, cached_diag=diag)
-        )
+        res = certify_subspace_polytope_lower_bound(pl, s0, gm, k_subspace=3, cached_diag=diag)
         # Oracle ceiling with true P and certified q_lo (measures exact transition lower-bound gap!)
         L_trueP_qlo, _ = solve_multistep_optimistic_lower_bound(sup, env.P_true, env.P_true, pl.q_lo, pl.q_min, pl.lam, gm, s0)
         # Zero-slack oracle verification for L_base, L_intersect, L_poly, L_coupled
@@ -1404,6 +1402,7 @@ def _eval_ucorridor_seed(args: Tuple[int, int, int]) -> Dict[str, Any]:
                 viols += 1
             else:
                 undec += 1
+        res_json = coupled_lower_result_to_json_record(res)
         trans_gap_base = max(1e-12, L_trueP_qlo - res["L_base"])
         trans_gap_closed_pct = 100.0 * (res["L_coupled"] - res["L_base"]) / trans_gap_base if L_trueP_qlo > res["L_base"] + 1e-9 else 0.0
         records.append({
@@ -1415,7 +1414,7 @@ def _eval_ucorridor_seed(args: Tuple[int, int, int]) -> Dict[str, Any]:
             "V_star": float(v_mid),
             "L_base": float(res["L_base"]),
             "L_intersect": float(res["L_intersect"]),
-            "L_poly": res["L_poly"],
+            "L_poly": res_json["L_poly"],
             "L_coupled": float(res["L_coupled"]),
             "L_trueP_qlo_ceiling": float(L_trueP_qlo),
             "gain_coupled_vs_base": float(res["gain_coupled_vs_base"]),
@@ -1475,9 +1474,7 @@ def _eval_rkhs_domain_seed(args: Tuple[str, int, int, int, bool]) -> Dict[str, A
         v_mid = 0.5 * (v_lo + v_hi)
 
         # Frontier 1A: Pairwise row bounds, k=2 polytope and cost/transition gap attribution.
-        res_lo = coupled_lower_result_to_json_record(
-            certify_subspace_polytope_lower_bound(pl, s0, gm, k_subspace=2, cached_diag=diag)
-        )
+        res_lo = certify_subspace_polytope_lower_bound(pl, s0, gm, k_subspace=2, cached_diag=diag)
         L_trueP_qlo, _ = solve_multistep_optimistic_lower_bound(sup_true, env.P_true, env.P_true, pl.q_lo, pl.q_min, pl.lam, gm, s0)
         L_qtrue_uncP, _ = solve_multistep_optimistic_lower_bound(
             pl.lower_support_csr, pl.lower_P_lo_csr, pl.lower_P_hi_csr, env.q_true, pl.q_min, pl.lam, gm, s0,
@@ -1495,6 +1492,7 @@ def _eval_rkhs_domain_seed(args: Tuple[str, int, int, int, bool]) -> Dict[str, A
             else:
                 undec += 1
 
+        res_lo_json = coupled_lower_result_to_json_record(res_lo)
         lower_records.append({
             "domain": domain,
             "seed": seed,
@@ -1507,7 +1505,7 @@ def _eval_rkhs_domain_seed(args: Tuple[str, int, int, int, bool]) -> Dict[str, A
             "L_row": float(res_lo["L_row"]),
             "L_base": float(res_lo["L_base"]),
             "L_intersect": float(res_lo["L_intersect"]),
-            "L_poly": res_lo["L_poly"],
+            "L_poly": res_lo_json["L_poly"],
             "L_coupled": float(res_lo["L_coupled"]),
             "gain_intersect_vs_base": float(res_lo["gain_intersect_vs_base"]),
             "gain_coupled_vs_base": float(res_lo["gain_coupled_vs_base"]),
