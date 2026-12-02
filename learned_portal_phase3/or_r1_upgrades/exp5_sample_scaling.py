@@ -4,7 +4,7 @@ Sample-Size Convergence and Certified Upper-Bound Terms.
 Charts finite-sample certificate convergence across trajectory budgets `T` on:
   1. `fulfillment_seed_7000`: Multi-Hub Stochastic Fulfillment & Consolidation SSP (`seed = 7000`, `N = 2,593`)
        - `--full`: `T in {100k, 240k, 500k, 1M, 2.5M, 5M}` across `16` cross-hub OD queries and a 4-rung
-         structural prior / landmark ladder (`p_dr=16 eps=0.028`, `p_dr=16 eps=0.012`, `p_dr=24 eps=0.0055`,
+         structural prior / landmark ladder (`p_dr=16 eps=0.028`, `p_dr=16 eps=0.012`, `p_dr=24 eps=0.0080`,
          `p_dr=32 eps=0.0035`) plus matched `Tabular_Multistep_Known`.
   2. `bottleneck_3d_seed_5000`: Curved 3D Bottleneck Network SSP (`seed = 5000`, `N = 15,604` in `--full`)
        - `--full`: `T in {230k, 460k, 1M, 2.5M}` across `24` unseen goal queries for default (`p_dr=16 eps=0.028`),
@@ -116,15 +116,15 @@ FULFILLMENT_CONFIGS: Tuple[Dict[str, Any], ...] = (
         },
     },
     {
-        "config_key": "kg2a_p24_eps0055",
-        "label": "KG-Known (24 lm, eps_logit=0.0055 refined)",
+        "config_key": "kg2a_p24_eps0080",
+        "label": "KG-Known (24 lm, eps_logit=0.0080 refined)",
         "regime": "regime_b2_track2a",
         "planner_kwargs": {
             "n_cost_basis": 120,
             "B_q": 0.50,
             "n_drift_landmarks": 24,
             "B_theta": 1.30,
-            "eps_logit_inf": 0.0055,
+            "eps_logit_inf": 0.0080,
         },
     },
     {
