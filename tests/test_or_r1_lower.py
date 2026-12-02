@@ -1,6 +1,7 @@
 """Unit and verification tests for Frontiers 1A & 2 (`coupled_lower_bound.py`)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from fractions import Fraction
@@ -375,3 +376,32 @@ def test_smoke_driver_outputs_and_zero_violations(tmp_path: Path) -> None:
     loaded = json.loads((tmp_path / "coupled_lower_and_prop5_summary.json").read_text(encoding="utf-8"))
     assert loaded["frontier_1a"]["ucorridor_lowdim"]["mean_gain_coupled_vs_base"] > 0.5
     assert loaded["frontier_2_prop5"]["fulfillment"]["expedite_cap_1p5"]["zero_slack_violations"] == 0
+    assert loaded["source_sha256"] == hashlib.sha256(Path(coupled_lower_bound.__file__).read_bytes()).hexdigest()
+    assert all(loaded["software_versions"][name] for name in ("python", "numpy", "scipy", "mpmath"))
+
+    lower = loaded["frontier_1a"]
+    records = [r for domain in lower.values() for r in domain["records"]]
+    assert len(records) == 8
+    for domain in lower.values():
+        seeds = domain["per_seed_records"]
+        assert [r["seed"] for r in seeds] == domain["seeds"]
+        assert np.mean([r["effective_rank_d_eff"] for r in seeds]) == domain["mean_eff_rank_P"]
+        assert np.mean([r["top3_energy_fraction"] for r in seeds]) == pytest.approx(domain.get("mean_top3_energy_P", 1.0))
+
+    for domain, classes in loaded["frontier_2_prop5"].items():
+        queries = {(r["seed"], r["query_idx"]) for r in lower[domain]["records"]}
+        for policy, group in classes.items():
+            rows = group["records"]
+            assert len(rows) == group["n_queries"] == len(queries)
+            assert {(r["seed"], r["query_idx"]) for r in rows} == queries
+            for r in rows:
+                assert (r["domain"], r["policy_class"]) == (domain, policy)
+                assert {"s0", "binding_row_fraction", "U_global", "U_struct_row",
+                        "U_gain_vs_struct_row", "overestimation_reduction"} <= r.keys()
+                assert r["J_interval"][0] <= r["J_true"] <= r["J_interval"][1]
+                assert r["tabular_is_inf"] == (r["U_tabular_row"] == "+inf")
+                assert len(bytes.fromhex(r["policy_sha256"])) == 32
+            records.extend(rows)
+    assert len(records) == 8 + 24
+    for key in ("oracle_pass_count", "zero_slack_violations", "undecided_checks"):
+        assert sum(r[key] for r in records) == loaded[key]

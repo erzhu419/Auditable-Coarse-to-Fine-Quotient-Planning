@@ -69,10 +69,13 @@ from concurrent.futures import ProcessPoolExecutor
 from itertools import combinations, product
 import math
 from pathlib import Path
+import platform
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import mpmath
 import numpy as np
+import scipy
 import scipy.linalg as la
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
@@ -98,6 +101,7 @@ from learned_portal_phase3.kriging_green_certificates.kriging_transition_certifi
     solve_whitened_with_residual_bound,
 )
 from learned_portal_phase3.kriging_green_certificates.multistep_certificates_and_spql import (
+    _canonical_policy_sha256,
     _exp_nonpositive_enclosure,
     _greedy_box_row_max_weights,
     _weak_dual_row_kl_max_weights,
@@ -774,6 +778,10 @@ def certify_subspace_polytope_lower_bound(
         # Empirical top-k right singular vectors of D_phi_w on transient states (zero oracle info!)
         ext_mask_e = ~gm[r_ids]
         D_ext = D_phi_w[ext_mask_e]
+        if D_ext.shape[0] == 0:
+            base_res["status"] = "no_exterior_edges_fallback"
+            return base_res
+        k = min(k, int(D_ext.shape[0]))
         _, _, Vt = la.svd(D_ext, full_matrices=False)
         U = Vt[:k].T.copy()  # (p_tot, k)
         # Outward-certified upper bound on ||U||_2 via exact Frobenius bound on U^T U - I_k
@@ -873,7 +881,8 @@ def certify_subspace_polytope_lower_bound(
                 L_verts.append(float(lv))
         else:
             if float(np.max(alpha[~gm])) <= 0.0:
-                L_verts.append(L_intersect)
+                # Subspace branch inactive when alpha == 0 on all exterior states; fall back cleanly to L_intersect.
+                L_verts.append(-float("inf"))
             else:
                 lv, _ = _certify_holder_blended_vertex_v_space(
                     M_csr,
@@ -1110,6 +1119,10 @@ def build_constrained_operational_policies(
     return policies
 
 
+def _oracle_json_value(value: float) -> Any:
+    return None if math.isnan(value) else sanitize_for_json(float(value))
+
+
 def certify_constrained_policies_prop5(
     env: UnknownDiscreteKLEnv,
     planner: KrigingGreenSPQLPlanner,
@@ -1129,6 +1142,7 @@ def certify_constrained_policies_prop5(
     undecided = 0
 
     for p_key, p_spec in policies.items():
+        passes_before = pass_count
         Pi_c = p_spec["Pi_ext_csr"]
         t0 = time.perf_counter()
         u_best, info = evaluate_global_coupled_policy_upper_bound(
@@ -1202,6 +1216,24 @@ def certify_constrained_policies_prop5(
             "eval_ms": float(eval_ms),
             "zero_slack_violations": int(pol_viols),
             "undecided_checks": int(pol_undec),
+            "record": {
+                "s0": int(s0),
+                "policy_class": p_key,
+                "policy_sha256": _canonical_policy_sha256(Pi_c),
+                "binding_row_fraction": p_spec["binding_frac"],
+                "V_interval": [_oracle_json_value(v_lo), _oracle_json_value(v_hi)],
+                "J_true": j_mid,
+                "J_interval": [_oracle_json_value(j_lo), _oracle_json_value(j_hi)],
+                "tabular_is_inf": u_tab == math.inf,
+                "U_tabular_row": _oracle_json_value(u_tab),
+                "U_struct_row": _oracle_json_value(u_srow),
+                "U_global": _oracle_json_value(u_glob),
+                "U_gain_vs_struct_row": red_pct,
+                "overestimation_reduction": excess_red_pct,
+                "oracle_pass_count": pass_count - passes_before,
+                "zero_slack_violations": pol_viols,
+                "undecided_checks": pol_undec,
+            },
         }
 
     return {
@@ -1341,6 +1373,7 @@ def _eval_ucorridor_seed(args: Tuple[int, int, int]) -> Dict[str, Any]:
         # Oracle ceiling with true P and certified q_lo (measures exact transition lower-bound gap!)
         L_trueP_qlo, _ = solve_multistep_optimistic_lower_bound(sup, env.P_true, env.P_true, pl.q_lo, pl.q_min, pl.lam, gm, s0)
         # Zero-slack oracle verification for L_base, L_intersect, L_poly, L_coupled
+        prev_passes, prev_viols, prev_undec = passes, viols, undec
         for lbl in ("L_base", "L_intersect", "L_poly", "L_coupled"):
             val = res.get(lbl)
             if val is None:
@@ -1356,6 +1389,9 @@ def _eval_ucorridor_seed(args: Tuple[int, int, int]) -> Dict[str, Any]:
         records.append({
             "seed": seed,
             "query_idx": q_idx,
+            "oracle_pass_count": passes - prev_passes,
+            "zero_slack_violations": viols - prev_viols,
+            "undecided_checks": undec - prev_undec,
             "V_star": float(v_mid),
             "L_base": float(res["L_base"]),
             "L_intersect": float(res["L_intersect"]),
@@ -1374,6 +1410,7 @@ def _eval_ucorridor_seed(args: Tuple[int, int, int]) -> Dict[str, Any]:
         "n_states": int(env.n_states),
         "p_theta": int(pl.trans_cert.p_total),
         "eff_rank_P": diag["eff_rank_P"],
+        "top_k_energy_P": diag["top_k_energy_P"],
         "R_ell": float(pl.trans_cert.ellipsoid_radius_R),
         "records": records,
         "post_seal_structural_witnesses": post_seal_structural_witnesses(env, pl),
@@ -1423,6 +1460,7 @@ def _eval_rkhs_domain_seed(args: Tuple[str, int, int, int, bool]) -> Dict[str, A
             pl.lower_support_csr, pl.lower_P_lo_csr, pl.lower_P_hi_csr, env.q_true, pl.q_min, pl.lam, gm, s0,
             obs_row_kl_table=pl.kg_row_table, obs_support_csr=pl.kg_row_table.P_hat_csr, rho_unobs_hi=np.zeros(pl.N),
         )
+        prev_passes, prev_viols, prev_undec = passes, viols, undec
         for lbl in ("L_base", "L_intersect", "L_poly", "L_coupled"):
             val = res_lo.get(lbl)
             if val is None:
@@ -1438,6 +1476,9 @@ def _eval_rkhs_domain_seed(args: Tuple[str, int, int, int, bool]) -> Dict[str, A
             "domain": domain,
             "seed": seed,
             "query_idx": q_idx,
+            "oracle_pass_count": passes - prev_passes,
+            "zero_slack_violations": viols - prev_viols,
+            "undecided_checks": undec - prev_undec,
             "V_star": float(v_mid),
             "L_direct": float(res_lo["L_direct"]),
             "L_row": float(res_lo["L_row"]),
@@ -1507,6 +1548,10 @@ def _aggregate_prop5(records: List[Dict[str, Any]]) -> Dict[str, Any]:
         out[pk] = {
             "label": rows[0]["label"],
             "n_queries": len(rows),
+            "records": [
+                {"domain": r["domain"], "seed": r["seed"], "query_idx": r["query_idx"], **r["policies"][pk]["record"]}
+                for r in records
+            ],
             "mean_binding_frac": float(np.mean([r["binding_frac"] for r in rows])),
             "mean_V_star": float(np.mean(v_stars)) if v_stars else None,
             "mean_J_true": float(np.mean(js)) if js else None,
@@ -1613,6 +1658,17 @@ def _render_report_markdown(summary: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _spectral_seed_records(runs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return [
+        {
+            "seed": run["seed"],
+            "effective_rank_d_eff": run["eff_rank_P"],
+            "top3_energy_fraction": run["top_k_energy_P"]["3"],
+        }
+        for run in runs
+    ]
+
+
 def run_exp_coupled_lower_and_prop5(
     smoke: bool = True,
     max_workers: int = 4,
@@ -1647,6 +1703,7 @@ def run_exp_coupled_lower_and_prop5(
     uc_recs = [r for s in uc_res for r in s["records"]]
     uc_agg = {
         "seeds": [s["seed"] for s in uc_res],
+        "per_seed_records": _spectral_seed_records(uc_res),
         "p_theta": int(uc_res[0]["p_theta"]),
         "mean_eff_rank_P": float(np.mean([s["eff_rank_P"] for s in uc_res])),
         "mean_R_ell": float(np.mean([s["R_ell"] for s in uc_res])),
@@ -1674,6 +1731,7 @@ def run_exp_coupled_lower_and_prop5(
         p_recs = [r for s in sub for r in s["prop5_records"]]
         rkhs_f1a[dom] = {
             "seeds": [s["seed"] for s in sub],
+            "per_seed_records": _spectral_seed_records(sub),
             "p_theta": int(sub[0]["p_theta"]),
             "mean_eff_rank_P": float(np.mean([s["eff_rank_P"] for s in sub])),
             "mean_eff_rank_Q": float(np.mean([s["eff_rank_Q"] for s in sub if s["eff_rank_Q"] is not None])),
@@ -1715,6 +1773,13 @@ def run_exp_coupled_lower_and_prop5(
 
     summary = {
         "experiment": "or_r1_coupled_lower_and_prop5",
+        "source_sha256": sha256_file(Path(__file__).resolve()),
+        "software_versions": {
+            "python": platform.python_version(),
+            "numpy": np.__version__,
+            "scipy": scipy.__version__,
+            "mpmath": mpmath.__version__,
+        },
         "mode": "smoke" if smoke else "full",
         "wall_clock_s": float(time.perf_counter() - t_all),
         "oracle_pass_count": total_passes,
