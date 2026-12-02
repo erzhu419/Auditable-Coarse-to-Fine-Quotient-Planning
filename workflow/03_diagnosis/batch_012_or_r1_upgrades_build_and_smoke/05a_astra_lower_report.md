@@ -1,0 +1,5 @@
+**31 tests passed (100%), with 0 warnings.** Edits were confined to the two whitelisted files.
+
+The docstrings and generated Markdown report now describe `L_intersect` as the maximum of the baseline and two separately certified pairwise bounds on the existing confidence event. They explain the mixed-`alpha` Hölder subsolution, replace the hardness claim with the observed RKHS projection limitation, and clarify the Proposition 5 caps, mixing rule, and empirical Tabular `+inf` rates.
+
+The new three-state regression confirms that both the 1.5× and 2× projections preserve the sole `5e-324` goal exit, keep the policy proper, and produce **exactly zero cap overshoot**. Its exact expected cost is `2 + 2^-1074`, verified with rational arithmetic because the separate binary64 cost evaluator returns `+inf` on this fixture. The previous cap calculation fails the new 1.5× test.
