@@ -1,0 +1,13 @@
+# Zero-Context Read-Only Truth Audit — Round 5 Final Pass Check (`279be0b`)
+
+You are performing a **STRICTLY READ-ONLY, ZERO-CONTEXT** final verification of the tiny surgical diff `git diff db7f1c1..279be0b -- paper_or/` to confirm closure of the **4 remaining items** from your Round 4 audit (`workflow/04_revise/batch_004_or_r4_final_signoff/02_codex_verify.md`):
+
+1. **`T07` (P0)**: Verify `EC.2.2` (`paper_or/ecompanion_or.tex:278–294`) uses ONE consistent $L_{\mathrm{cand}}^\top L_{\mathrm{cand}}$ convention (with parenthetical $L_{\mathrm{code}} = L_{\mathrm{cand}}^\top \implies L_{\mathrm{cand}}^{-\top} = L_{\mathrm{code}}^{-1}$), defines $\delta_{\mathrm{ell}, i} = R_{\mathrm{cand}}\max_{j,u}\norm{L_{\mathrm{cand}}^{-\top}(\phi(i,j)-\phi(i,u))}_2$, and applies the **integrated** generalized self-concordance remainder bound directly to the boundary-crossing displacement $d_* = t_*(\theta - \tilde{\theta})$ (zero false pointwise Hessian bound!). Verify both mathematical validity and exact match to frozen `kriging_transition_certificate.py:1234–1338`.
+2. **`T13` (P1)**: Verify `sec5_occupancy_duality_and_synthesis.tex:90–98` and `EC.3.2` (`ecompanion_or.tex:371–378`) match `multistep_certificates_and_spql.py:2045–2087, 2820–2895` and `run_fixed_data_row_confidence_study.py:118` (rejecting nonpositive OR nonfinite optimistic weights/margins with $-\infty$; `include_row_kl_bound` flag enabled in confirmation/supplementary studies and auto-enabled when no structural row table is active; separate same-event one-step fallback returning at least $q_{\mathrm{lo}}(s_0)$ plus certified non-goal successor-cost lower term when `lower_support_csr is None`).
+3. **`X02` (P1)**: Verify Table `EC.5` (`ecompanion_or.tex:507–516`) distinguishes fulfillment (`240,000` passive transitions) from 2D (`240,000` environment steps per arm; `213,244–225,889` logged passive transitions in active arm) and distinguishes exact dyadic cost sampling (confirmation/supplementary runs) from standard binary64 sampling (historical 2D suite).
+4. **`X06` (P2)**: Verify Table `EC.2` caption (`ecompanion_or.tex:428–432`) labels the three maxima accurately as `"Six-Decimal Recorded Maxima"` (`0.438516 < 0.50`, `0.610991 < 1.30`, `0.025539 < 0.028`).
+5. **Diff & PDF Hygiene**: Confirm `git diff --check db7f1c1..279be0b -- paper_or/` passes with zero regressions across `main_or.pdf` and `ecompanion_or.pdf`, zero broken links/citations, and zero new defects.
+
+## Hard Constraints
+- Strictly READ-ONLY; zero prose/style/editorial commentary.
+- Start with `# Round 5 verdict on 279be0b — PASS` (if `P0 = 0` and `P1 = 0`) or `FAIL`, followed by `P0: X · P1: Y · P2: Z`, a 4-row closure table, and hygiene confirmation.
