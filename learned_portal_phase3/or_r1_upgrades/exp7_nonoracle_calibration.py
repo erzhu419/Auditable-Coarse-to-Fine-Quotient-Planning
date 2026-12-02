@@ -1,35 +1,40 @@
 """Experiment 7 (`exp7_nonoracle_calibration`, Frontier 4A):
 Practical Non-Oracle Prefix-Holdout + Asymmetric Safety-Factor Calibration Protocol.
 
-Operationalizes the asymmetric sensitivity property of Kriging-Green certificates
-(where `2x` prior over-specification incurs only ~`+4.5%` certificate width, whereas severe
-under-specification is caught by Goodness-of-Fit fallback) into a 100% data-driven,
-zero-oracle, zero-leakage protocol:
+The prefix supplies a zero-oracle empirical tuning prescription. The formal finite-sample
+guarantee holds conditional on the calibrated prior containing the true field and the frozen
+certificate's other assumptions. Distribution-free all-state coverage, including unvisited
+states, cannot be established from the prefix tuning rule. The goodness-of-fit (GoF) fallback
+provides an empirical safeguard when it detects misspecification. A GoF pass leaves prior
+containment unverified.
 
   1. **Strict Chronological Prefix-Holdout Partition (`ZERO` Post-Selection Leakage)**:
      Partition a single `T`-step trajectory stream into:
        - **Calibration Prefix (`[0, T_cal)`, default `20%` of `T`, internally split `70% / 30%` into
-         `cal_fit` and `cal_val`)**: Used EXCLUSIVELY to select `(n_cost_basis, B_q_hat, B_theta_hat, eps_logit_hat)`.
+         `cal_fit` and `cal_val`)**: Selects `(n_cost_basis, B_q_hat, eps_trunc_q_hat, B_theta_hat, eps_logit_hat)`.
        - **Disjoint Certification Suffix (`[T_cal, T)`, remaining `80%` of `T`)**: Passed to
          `KrigingGreenSPQLPlanner` (never overlapping `cal_prefix` in `cost_cert`, `trans_cert`, or `tabular_table`!).
          For Track 2B (`unknown_support_local_radius`), the `80%` suffix is itself chronologically split into
          `suffix_warmup` (`45%` of suffix = `36%` of `T`) + `suffix_inference` (`55%` of suffix = `44%` of `T`)
-         inside a verified `ChronologicalSplitDataset`, preserving 100% predictable `F_{T_cal}` measurability.
+         inside a verified `ChronologicalSplitDataset`. The calibrated hyperparameters are measurable at
+         `T_cal`, and the warmup support is measurable before suffix transition inference starts.
 
   2. **Zero-Oracle Sieve & Cross-Validated Ridge/MAP Estimation (`NEVER` touches `env.q_true` or `env.P_true`)**:
      - Select `F_0`-measurable `n_cost_basis` from `coords` alone via certified Nystrom Gram conditioning
        (`gram_cert_scale <= 1.001`).
      - Fit cross-validated ridge cost estimator on `(cal_fit, cal_val)` with 1-step iterated Tikhonov
-       de-attenuation to obtain `B_q_raw`.
+       de-attenuation to obtain `B_q_raw`. Estimate `eps_trunc_q_raw` from the median absolute
+       held-out state-mean residual of the fit-only cost model.
      - Fit cross-validated 16-landmark softmax MAP estimator (`B_theta_raw`) and higher-resolution Matern-5/2
        smooth sieve (`p_sieve in {28, 36}`) on `(cal_fit, cal_val)` to estimate the held-out smooth-sieve
        logit-residual 95th-percentile `eps_logit_raw` (using `known_support_csr` in Track 2A and prefix-observed
        Conditional-IIA support `O_fit(i)` in Track 2B).
-     - Apply asymmetric safety factor `kappa_safe in {1.5, 2.0}`, capped at physical bounded-range smooth-regime
-       ceilings `(6 * sigma_q, 3.5, 0.08)` so discontinuous regimes cannot masquerade behind vacuous smooth balls.
+     - Apply asymmetric safety factor `kappa_safe in {1.25, 1.50, 2.00}` with smooth-regime
+       ceilings `(6 * sigma_q, 0.10 * sigma_q, 3.5, 0.08)`. The residual ceilings preserve
+       the GoF guard's ability to reject a rough field.
 
   3. **Fine-Grained Multi-Core Parallelism & Resumable Checkpoints**:
-     Parallelizes across all `(env_key, arm_key)` evaluations (`27` independent jobs across 3 environments) with
+     Parallelizes across all `(env_key, arm_key)` evaluations (`33` independent jobs across 3 environments) with
      atomic per-job JSON checkpoints under `<out_dir>/checkpoints_exp7/` for fast local `--smoke` (`< 20s`) and
      128-core cluster `--full` execution.
 """
@@ -108,7 +113,8 @@ FULFILLMENT_ENV = "fulfillment_seed_7000"
 CLIFF_ENV = "adversarial_cliff_seed_9100"
 VALID_ENVS: Tuple[str, ...] = (SMOOTH_3D_ENV, FULFILLMENT_ENV, CLIFF_ENV)
 
-DEFAULT_KAPPA_SAFE_GRID: Tuple[float, ...] = (1.5, 2.0)
+DEFAULT_KAPPAS: Tuple[float, ...] = (1.25, 1.50, 2.00)
+CALIBRATION_GUARANTEE_SCOPE = "empirical_prefix_heuristic_conditional_on_calibrated_prior_plus_gof_guard"
 
 TRACK_2A = "regime_b2_track2a"
 TRACK_2B = "regime_b2_track2b"
@@ -284,7 +290,7 @@ def calibrate_structural_hyperparameters_from_prefix(
     and public state features `coords` (plus `known_support_csr` in Track 2A). NEVER accepts `env`,
     `q_true`, or `P_true`!
 
-    Returns raw prefix estimates `(n_cost_basis, B_q_raw, B_theta_raw, eps_logit_raw)` and smooth-regime
+    Returns raw prefix estimates `(n_cost_basis, B_q_raw, eps_trunc_q_raw, B_theta_raw, eps_logit_raw)` and smooth-regime
     admissibility diagnostics, ready for scaling by any safety multiplier `kappa_safe >= 1.0`.
     """
     t0 = time.perf_counter()
@@ -330,6 +336,7 @@ def calibrate_structural_hyperparameters_from_prefix(
     lam_grid_q = (10.0, 5.0, 2.5, 1.0, 0.50, 0.25, 0.10, 0.05)
     best_lam_q = 1.0
     best_val_mse = float("inf")
+    eps_trunc_q_raw = 0.0
     if np.any(vis_f) and np.any(vis_v):
         w_Psi_f = Psi_cost[vis_f] * np.sqrt(v_fit[vis_f])[:, None]
         G_f = w_Psi_f.T @ w_Psi_f
@@ -342,6 +349,11 @@ def calibrate_structural_hyperparameters_from_prefix(
             if mse < best_val_mse - 1e-12:
                 best_val_mse = mse
                 best_lam_q = float(lam_try)
+        V_fit = G_f + best_lam_q * np.eye(p_eff_cost)
+        w_fit = la.solve(V_fit, b_f, assume_a="pos")
+        w_fit += la.solve(V_fit, b_f - G_f @ w_fit, assume_a="pos")
+        # A median across visited validation states limits the effect of noisy single visits.
+        eps_trunc_q_raw = float(np.median(np.abs(y_val_mean - Psi_cost[vis_v] @ w_fit)))
 
     if np.any(vis_c):
         w_Psi_c = Psi_cost[vis_c] * np.sqrt(v_cal[vis_c])[:, None]
@@ -359,6 +371,7 @@ def calibrate_structural_hyperparameters_from_prefix(
     b_q_floor = 0.50 * sigma_q
     b_q_ceiling = 6.0 * sigma_q
     b_q_raw = max(w_debias_norm, b_q_floor)
+    eps_trunc_q_ceiling = 0.10 * sigma_q
 
     # 3. Prefix Transition Support Construction (`known_support_csr` in 2A, Conditional-IIA `O_fit(i)` in 2B)
     if support_track == "known_local_support":
@@ -520,6 +533,8 @@ def calibrate_structural_hyperparameters_from_prefix(
         "w_debias_norm": w_debias_norm,
         "B_q_raw": b_q_raw,
         "B_q_smooth_ceiling": b_q_ceiling,
+        "eps_trunc_q_raw": eps_trunc_q_raw,
+        "eps_trunc_q_smooth_ceiling": eps_trunc_q_ceiling,
         "best_alpha_theta16_cv": float(best_alpha_16),
         "best_alpha_sieve_cv": float(best_alpha_sv),
         "p_sieve_landmarks": int(p_sieve),
@@ -539,24 +554,25 @@ def calibrate_structural_hyperparameters_from_prefix(
 def apply_asymmetric_safety_factor(
     cal_info: Dict[str, Any],
     kappa_safe: float,
-) -> Dict[str, float]:
-    """Scale prefix estimates `(B_q_raw, B_theta_raw, eps_logit_raw)` by `kappa_safe >= 1.0`,
-    capped at physical smooth-regime admissibility ceilings so non-smooth cliffs trigger GoF fallback.
-    """
+) -> Dict[str, Any]:
+    """Inflate prefix estimates by `kappa_safe >= 1.0` and apply the smooth-regime ceilings."""
     kap = float(kappa_safe)
     if not math.isfinite(kap) or kap < 1.0:
         raise ValueError(f"kappa_safe must be >= 1.0, got {kappa_safe}")
     b_q_hat = min(kap * float(cal_info["B_q_raw"]), float(cal_info["B_q_smooth_ceiling"]))
+    eps_trunc_q_hat = min(kap * float(cal_info["eps_trunc_q_raw"]), float(cal_info["eps_trunc_q_smooth_ceiling"]))
     b_theta_hat = min(kap * float(cal_info["B_theta_raw"]), float(cal_info["B_theta_smooth_ceiling"]))
     eps_logit_hat = min(kap * float(cal_info["eps_logit_raw"]), float(cal_info["eps_logit_smooth_ceiling"]))
     return {
         "kappa_safe": kap,
         "n_cost_basis": int(cal_info["n_cost_basis_selected"]),
         "B_q_hat": b_q_hat,
+        "eps_trunc_q_hat": eps_trunc_q_hat,
         "B_theta_hat": b_theta_hat,
         "eps_logit_hat": eps_logit_hat,
         "capped_by_smooth_ceiling": bool(
             kap * float(cal_info["B_q_raw"]) > float(cal_info["B_q_smooth_ceiling"])
+            or kap * float(cal_info["eps_trunc_q_raw"]) > float(cal_info["eps_trunc_q_smooth_ceiling"])
             or kap * float(cal_info["B_theta_raw"]) > float(cal_info["B_theta_smooth_ceiling"])
             or kap * float(cal_info["eps_logit_raw"]) > float(cal_info["eps_logit_smooth_ceiling"])
         ),
@@ -671,32 +687,58 @@ def _evaluate_planner_on_tasks(
     }
 
 
+def _checkpoint_binding(bundle: CalibrationTrajectoryBundle, arm_config: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "source_sha256": sha256_file(Path(__file__).resolve()),
+        "job_spec_sha256": hashlib.sha256(
+            json.dumps(arm_config, sort_keys=True, allow_nan=False).encode("utf-8")
+        ).hexdigest(),
+        "dataset_digests": {
+            "prefix_dataset_sha256": _dataset_sha256(bundle.cal_full_dataset),
+            "prefix_fit_dataset_sha256": _dataset_sha256(bundle.cal_fit_dataset),
+            "prefix_val_dataset_sha256": _dataset_sha256(bundle.cal_val_dataset),
+            "suffix_dataset_sha256": _dataset_sha256(bundle.suffix_full_dataset),
+            "suffix_warmup_dataset_sha256": _dataset_sha256(bundle.suffix_split_2b.warmup_dataset),
+            "suffix_inference_dataset_sha256": _dataset_sha256(bundle.suffix_split_2b.inference_dataset),
+            "total_dataset_sha256": _dataset_sha256(bundle.total_full_dataset),
+        },
+    }
+
+
+def _load_matching_checkpoint(path: Optional[Path], binding: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    if path is None:
+        return None
+    try:
+        cached = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(cached, dict) and all(cached.get(key) == value for key, value in binding.items()):
+        cached["loaded_from_checkpoint"] = True
+        return cached
+    return None
+
+
 def _evaluate_prefix_calibration_job(job: Dict[str, Any]) -> Dict[str, Any]:
     """Phase 1 worker: run zero-oracle prefix calibration `(cal_2a, cal_2b)` for one environment."""
     enforce_single_thread_env(force=True)
     env_key = str(job["env_key"])
     smoke = bool(job["smoke"])
     cal_frac = float(job["cal_frac"])
-    spec_sha = hashlib.sha256(
-        json.dumps({"phase": "prefix_cal", "env_key": env_key, "smoke": smoke, "cal_frac": cal_frac}, sort_keys=True).encode("utf-8")
-    ).hexdigest()
-
     ckpt_dir_str = job.get("checkpoint_dir")
     resume = bool(job.get("resume", True))
     ckpt_path = Path(ckpt_dir_str) / f"prefix__{env_key}.json" if ckpt_dir_str else None
-    if resume and ckpt_path is not None and ckpt_path.is_file():
-        try:
-            cached = json.loads(ckpt_path.read_text(encoding="utf-8"))
-            if cached.get("job_spec_sha256") == spec_sha:
-                cached["loaded_from_checkpoint"] = True
-                return cached
-        except (OSError, ValueError, KeyError):
-            pass
 
     env, sup_true, tasks, _, total_steps, ep_len, traj_seed, amb_reset = _build_env_instance(env_key, smoke)
     bundle = collect_calibration_trajectory_bundle(
         env, total_steps=total_steps, cal_frac=cal_frac, episode_len=ep_len, seed=traj_seed, ambient_reset_prob=amb_reset
     )
+    binding = _checkpoint_binding(bundle, {
+        "phase": "prefix_cal", "env_key": env_key, "smoke": smoke, "cal_frac": cal_frac,
+    })
+    cached = _load_matching_checkpoint(ckpt_path, binding) if resume else None
+    if cached is not None:
+        return cached
+
     cal_2a = calibrate_structural_hyperparameters_from_prefix(
         bundle.cal_fit_dataset, bundle.cal_val_dataset, bundle.cal_full_dataset,
         env.coords, support_track="known_local_support", known_support_csr=sup_true,
@@ -707,7 +749,7 @@ def _evaluate_prefix_calibration_job(job: Dict[str, Any]) -> Dict[str, Any]:
     )
     out = sanitize_for_json({
         "env_key": env_key,
-        "job_spec_sha256": spec_sha,
+        **binding,
         "loaded_from_checkpoint": False,
         "n_states": int(env.n_states),
         "n_tasks": len(tasks),
@@ -718,11 +760,6 @@ def _evaluate_prefix_calibration_job(job: Dict[str, Any]) -> Dict[str, Any]:
         "suffix_total_steps": int(bundle.suffix_full_dataset.total_steps),
         "suffix_2b_warmup_steps": int(bundle.suffix_split_2b.warmup_budget_steps),
         "suffix_2b_inference_steps": int(bundle.suffix_split_2b.inference_budget_steps),
-        "dataset_digests": {
-            "cal_full_sha256": _dataset_sha256(bundle.cal_full_dataset),
-            "suffix_full_sha256": _dataset_sha256(bundle.suffix_full_dataset),
-            "total_full_sha256": _dataset_sha256(bundle.total_full_dataset),
-        },
         "prefix_calibration_raw": {
             TRACK_2A: cal_2a,
             TRACK_2B: cal_2b,
@@ -744,43 +781,31 @@ def _evaluate_arm_certification_job(job: Dict[str, Any]) -> Dict[str, Any]:
     eps_tol = float(job["eps_tol"])
     scaled_hp = job.get("scaled_hp")
 
-    spec_sha = hashlib.sha256(
-        json.dumps(
-            {
-                "phase": "arm_cert",
-                "env_key": env_key,
-                "arm_id": arm_id,
-                "smoke": smoke,
-                "cal_frac": cal_frac,
-                "delta": delta,
-                "eps_tol": eps_tol,
-                "scaled_hp": scaled_hp,
-            },
-            sort_keys=True,
-        ).encode("utf-8")
-    ).hexdigest()
-
     ckpt_dir_str = job.get("checkpoint_dir")
     resume = bool(job.get("resume", True))
     ckpt_path = Path(ckpt_dir_str) / f"arm__{env_key}__{arm_id}.json" if ckpt_dir_str else None
-    if resume and ckpt_path is not None and ckpt_path.is_file():
-        try:
-            cached = json.loads(ckpt_path.read_text(encoding="utf-8"))
-            if (
-                cached.get("job_spec_sha256") == spec_sha
-                and cached.get("zero_slack_violations") == 0
-                and cached.get("undecided_checks") == 0
-            ):
-                cached["loaded_from_checkpoint"] = True
-                return cached
-        except (OSError, ValueError, KeyError):
-            pass
 
     t_arm = time.perf_counter()
     env, sup_true, tasks, r_max, total_steps, ep_len, traj_seed, amb_reset = _build_env_instance(env_key, smoke)
     bundle = collect_calibration_trajectory_bundle(
         env, total_steps=total_steps, cal_frac=cal_frac, episode_len=ep_len, seed=traj_seed, ambient_reset_prob=amb_reset
     )
+    binding = _checkpoint_binding(bundle, {
+        "phase": "arm_cert",
+        "env_key": env_key,
+        "arm_id": arm_id,
+        "smoke": smoke,
+        "cal_frac": cal_frac,
+        "delta": delta,
+        "eps_tol": eps_tol,
+        "scaled_hp": scaled_hp,
+    })
+    expected_digests = job.get("prefix_phase_dataset_digests")
+    if expected_digests is not None and binding["dataset_digests"] != expected_digests:
+        raise RuntimeError(f"Experiment 7 trajectory changed between phases for {env_key}.")
+    cached = _load_matching_checkpoint(ckpt_path, binding) if resume else None
+    if cached is not None and cached.get("zero_slack_violations") == 0 and cached.get("undecided_checks") == 0:
+        return cached
 
     if arm_id == "tabular_known_100pct_T":
         pl = KrigingGreenSPQLPlanner(
@@ -811,6 +836,7 @@ def _evaluate_arm_certification_job(job: Dict[str, Any]) -> Dict[str, Any]:
             known_support_csr=sup_true,
             n_cost_basis=int(scaled_hp["n_cost_basis"]),
             B_q=float(scaled_hp["B_q_hat"]),
+            eps_trunc_q=float(scaled_hp["eps_trunc_q_hat"]),
             B_theta=float(scaled_hp["B_theta_hat"]),
             eps_logit_inf=float(scaled_hp["eps_logit_hat"]),
             delta=delta,
@@ -827,6 +853,7 @@ def _evaluate_arm_certification_job(job: Dict[str, Any]) -> Dict[str, Any]:
             split_dataset=bundle.suffix_split_2b,
             n_cost_basis=int(scaled_hp["n_cost_basis"]),
             B_q=float(scaled_hp["B_q_hat"]),
+            eps_trunc_q=float(scaled_hp["eps_trunc_q_hat"]),
             B_theta=float(scaled_hp["B_theta_hat"]),
             eps_logit_inf=float(scaled_hp["eps_logit_hat"]),
             delta=delta,
@@ -839,7 +866,7 @@ def _evaluate_arm_certification_job(job: Dict[str, Any]) -> Dict[str, Any]:
     out = sanitize_for_json({
         "env_key": env_key,
         "arm_id": arm_id,
-        "job_spec_sha256": spec_sha,
+        **binding,
         "loaded_from_checkpoint": False,
         "calibrated_hyperparameters": scaled_hp,
         **eval_res,
@@ -848,6 +875,38 @@ def _evaluate_arm_certification_job(job: Dict[str, Any]) -> Dict[str, Any]:
     if ckpt_path is not None:
         write_strict_json(ckpt_path, out)
     return out
+
+
+def _kappa_key(kappa: float) -> str:
+    return f"kappa_{kappa!r}"
+
+
+def _calibrated_pass_rates(arms: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Track witness and GoF passes per arm, and oracle passes per conclusive or undecided check."""
+    witness_passes = 0
+    gof_passes = 0
+    oracle_passes = 0
+    oracle_checks = 0
+    for arm in arms:
+        witnesses = arm.get("post_seal_witnesses") or {}
+        witness_passes += all(
+            (witnesses.get(contract) or {}).get("passed") is True
+            for contract in ("cost_contract", "transition_contract")
+        )
+        gof_passes += arm["cost_gof_passed"] is True and arm["trans_gof_passed"] is True
+        oracle_passes += arm["oracle_pass_count"]
+        oracle_checks += arm["oracle_pass_count"] + arm["zero_slack_violations"] + arm["undecided_checks"]
+    n_arms = len(arms)
+    return {
+        "empirical_witness_pass_count": witness_passes,
+        "empirical_witness_pass_rate": witness_passes / n_arms if n_arms else None,
+        "gof_pass_count": gof_passes,
+        "gof_pass_rate": gof_passes / n_arms if n_arms else None,
+        "calibrated_arm_count": n_arms,
+        "zero_slack_oracle_pass_count": oracle_passes,
+        "zero_slack_oracle_check_count": oracle_checks,
+        "zero_slack_oracle_pass_rate": oracle_passes / oracle_checks if oracle_checks else None,
+    }
 
 
 def run_exp7_nonoracle_calibration(
@@ -864,12 +923,15 @@ def run_exp7_nonoracle_calibration(
     enforce_single_thread_env(force=True)
     t0 = time.perf_counter()
     pre_manifest = verify_frozen_packages_untouched()
+    source_sha256 = sha256_file(Path(__file__).resolve())
 
     sel_envs = tuple(envs) if envs is not None else VALID_ENVS
     for ek in sel_envs:
         if ek not in VALID_ENVS:
             raise ValueError(f"Unknown environment `{ek}`; expected subset of {VALID_ENVS}.")
-    eff_kappas = tuple(float(k) for k in (kappas if kappas is not None else DEFAULT_KAPPA_SAFE_GRID))
+    eff_kappas = tuple(dict.fromkeys(float(k) for k in (kappas if kappas is not None else DEFAULT_KAPPAS)))
+    if any(not math.isfinite(k) or k < 1.0 for k in eff_kappas):
+        raise ValueError("Safety multipliers must be finite and at least 1.0.")
 
     ckpt_dir = (Path(output_dir).resolve() / "checkpoints_exp7") if output_dir is not None else None
     if ckpt_dir is not None:
@@ -907,32 +969,35 @@ def run_exp7_nonoracle_calibration(
                 "delta": 0.05,
                 "eps_tol": 0.15,
                 "scaled_hp": None,
+                "prefix_phase_dataset_digests": p_info["dataset_digests"],
                 "checkpoint_dir": str(ckpt_dir) if ckpt_dir is not None else None,
                 "resume": bool(resume),
             })
         for kap in eff_kappas:
-            k_tag = f"{kap:.2f}".replace(".", "p")
+            k_tag = _kappa_key(kap)
             hp_2a = apply_asymmetric_safety_factor(p_info["prefix_calibration_raw"][TRACK_2A], kap)
             hp_2b = apply_asymmetric_safety_factor(p_info["prefix_calibration_raw"][TRACK_2B], kap)
             arm_jobs.append({
                 "env_key": ek,
-                "arm_id": f"cal_2a_k{k_tag}",
+                "arm_id": f"cal_2a_{k_tag}",
                 "smoke": bool(smoke),
                 "cal_frac": float(cal_frac),
                 "delta": 0.05,
                 "eps_tol": 0.15,
                 "scaled_hp": hp_2a,
+                "prefix_phase_dataset_digests": p_info["dataset_digests"],
                 "checkpoint_dir": str(ckpt_dir) if ckpt_dir is not None else None,
                 "resume": bool(resume),
             })
             arm_jobs.append({
                 "env_key": ek,
-                "arm_id": f"cal_2b_k{k_tag}",
+                "arm_id": f"cal_2b_{k_tag}",
                 "smoke": bool(smoke),
                 "cal_frac": float(cal_frac),
                 "delta": 0.05,
                 "eps_tol": 0.15,
                 "scaled_hp": hp_2b,
+                "prefix_phase_dataset_digests": p_info["dataset_digests"],
                 "checkpoint_dir": str(ckpt_dir) if ckpt_dir is not None else None,
                 "resume": bool(resume),
             })
@@ -947,6 +1012,9 @@ def run_exp7_nonoracle_calibration(
             futs = [ex.submit(_evaluate_arm_certification_job, jb) for jb in arm_jobs]
             for fut in as_completed(futs):
                 arm_results.append(fut.result())
+
+    if any(r["source_sha256"] != source_sha256 for r in (*prefix_results, *arm_results)):
+        raise RuntimeError("Experiment 7 source digest changed during execution.")
 
     arms_by_env: Dict[Tuple[str, str], Dict[str, Any]] = {
         (r["env_key"], r["arm_id"]): r for r in arm_results
@@ -975,10 +1043,9 @@ def run_exp7_nonoracle_calibration(
         env_undec = sum(int(r["undecided_checks"]) for r in refs.values())
 
         for kap in eff_kappas:
-            k_str = f"{kap:.2f}"
-            k_tag = k_str.replace(".", "p")
-            r2a = dict(arms_by_env[(ek, f"cal_2a_k{k_tag}")])
-            r2b = dict(arms_by_env[(ek, f"cal_2b_k{k_tag}")])
+            k_tag = _kappa_key(kap)
+            r2a = dict(arms_by_env[(ek, f"cal_2a_{k_tag}")])
+            r2b = dict(arms_by_env[(ek, f"cal_2b_{k_tag}")])
 
             r2a["W_ratio_coarse_vs_tabular_100pct_T"] = exact_width_ratio(
                 [t["W"] for t in r2a["coarse_spql"]["tasks"]], w_tk_full_c
@@ -1003,8 +1070,9 @@ def run_exp7_nonoracle_calibration(
             env_viols += int(r2a["zero_slack_violations"] + r2b["zero_slack_violations"])
             env_undec += int(r2a["undecided_checks"] + r2b["undecided_checks"])
 
-            calibrated_by_kappa[k_str] = {
+            calibrated_by_kappa[k_tag] = {
                 "kappa_safe": kap,
+                "pass_rates": _calibrated_pass_rates([r2a, r2b]),
                 TRACK_2A: r2a,
                 TRACK_2B: r2b,
             }
@@ -1031,6 +1099,15 @@ def run_exp7_nonoracle_calibration(
         "smoke": bool(smoke),
         "cal_frac": float(cal_frac),
         "kappas": list(eff_kappas),
+        "calibration_guarantee_scope": CALIBRATION_GUARANTEE_SCOPE,
+        "calibrated_pass_rates_by_kappa": {
+            key: _calibrated_pass_rates([
+                env_row["calibrated_by_kappa"][key][track]
+                for env_row in ordered_envs.values()
+                for track in (TRACK_2A, TRACK_2B)
+            ])
+            for key in map(_kappa_key, eff_kappas)
+        },
         "environments_executed": list(sel_envs),
         "total_arm_jobs": len(arm_jobs),
         "resumed_arm_jobs_from_checkpoint": resumed_jobs,
@@ -1039,7 +1116,7 @@ def run_exp7_nonoracle_calibration(
         "undecided_checks": total_undec,
         "all_zero_slack_verified": (total_viols == 0 and total_undec == 0),
         "environments": ordered_envs,
-        "source_sha256": sha256_file(Path(__file__).resolve()),
+        "source_sha256": source_sha256,
         "frozen_immutability_check": post_manifest,
         "wall_clock_s": float(time.perf_counter() - t0),
     })
@@ -1059,7 +1136,22 @@ def format_exp7_markdown(summary: Dict[str, Any]) -> str:
         f"- **Mode**: `{'smoke' if summary['smoke'] else 'full'}` | **Split**: `{_fmt(summary['cal_frac'], 0, scale=100, suffix='%')}` Prefix Calibration / `{_fmt(1.0 - summary['cal_frac'], 0, scale=100, suffix='%')}` Disjoint Suffix Certification | **`kappa_safe`**: `{summary['kappas']}`",
         f"- **Zero-Slack Oracle**: **`{summary['zero_slack_violations']}`** violations, **`{summary['undecided_checks']}`** undecided (`{summary['oracle_pass_count']}` checks passed) in `{_fmt(summary['wall_clock_s'], 2, suffix='s')}`",
         "",
+        "Prefix calibration is a zero-oracle empirical tuning prescription. The formal finite-sample guarantee is conditional on the calibrated prior containing the true field and the frozen certificate's other assumptions. Prefix tuning cannot establish distribution-free all-state coverage on unvisited states. The GoF fallback provides an empirical safeguard when it detects misspecification. A GoF pass leaves prior containment unverified.",
+        "",
+        "The cost truncation allowance uses the median absolute held-out state-mean residual, inflated by `kappa_safe` up to 5% of the bounded cost range.",
+        "",
+        "Witness and GoF rates count calibrated arms with both cost and transition passes. The zero-slack oracle rate counts individual interval checks on the evaluated tasks.",
+        "",
+        "| `kappa_safe` | Empirical witness pass rate | GoF pass rate | Zero-slack oracle pass rate |",
+        "| ---: | ---: | ---: | ---: |",
     ]
+    for kap in summary["kappas"]:
+        rates = summary["calibrated_pass_rates_by_kappa"][_kappa_key(kap)]
+        witness = _fmt(rates["empirical_witness_pass_rate"], 1, scale=100, suffix="%")
+        gof = _fmt(rates["gof_pass_rate"], 1, scale=100, suffix="%")
+        oracle = _fmt(rates["zero_slack_oracle_pass_rate"], 1, scale=100, suffix="%")
+        lines.append(f"| `{kap}` | {witness} | {gof} | {oracle} |")
+    lines.append("")
     titles = {
         SMOOTH_3D_ENV: "1. Smooth 3D Bottleneck Network (`seed = 5000`)",
         FULFILLMENT_ENV: "2. Multi-Hub Stochastic Fulfillment Network (`seed = 7000`)",
@@ -1070,8 +1162,8 @@ def format_exp7_markdown(summary: Dict[str, Any]) -> str:
         lines.extend([
             f"## {titles.get(ek, ek)} (`N = {ed['n_states']}`, `T_total = {ed['total_steps']:,}`, `T_cal = {ed['cal_prefix_steps']:,}`, `T_suf = {ed['suffix_total_steps']:,}`, `tasks = {ed['n_tasks']}`)",
             "",
-            "| Arm / `kappa_safe` | Track | `(B_q_hat, B_theta_hat, eps_logit_hat)` | Roughness Warn | GoF Fallback (Cost/Trans) | True Witness (Cost/Trans) | PQ `L` | PQ `J` (`Reg`) | PQ `U` | PQ `W` (`vs Tab100%`) | FS `W` (`vs Tab100%`) | Viols |",
-            "| :--- | :--- | :---: | :---: | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| Arm / `kappa_safe` | Track | `(B_q_hat, eps_trunc_q_hat, B_theta_hat, eps_logit_hat)` | Roughness Warn | GoF Fallback (Cost/Trans) | True Witness (Cost/Trans) | Logit Witness Residual / Budget | PQ `L` | PQ `J` (`Reg`) | PQ `U` | PQ `W` (`vs Tab100%`) | FS `W` (`vs Tab100%`) | Viols |",
+            "| :--- | :--- | :---: | :---: | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ])
 
         for ref_lbl, ref_key in (
@@ -1080,31 +1172,34 @@ def format_exp7_markdown(summary: Dict[str, Any]) -> str:
         ):
             rb = ed["references"][ref_key]
             ec = rb["effective_config"]
-            hp = "—" if ec.get("B_q") is None else f"({_fmt(ec['B_q'], 3)}, {_fmt(ec['B_theta'], 3)}, {_fmt(ec['eps_logit_inf'], 4)})"
+            hp = "—" if ec.get("B_q") is None else f"({_fmt(ec['B_q'], 3)}, {_fmt(ec['eps_trunc_q'], 4)}, {_fmt(ec['B_theta'], 3)}, {_fmt(ec['eps_logit_inf'], 4)})"
             pw = rb.get("post_seal_witnesses") or {}
             cw = (pw.get("cost_contract") or {}).get("passed")
-            tw = (pw.get("transition_contract") or {}).get("passed")
-            wit = "—" if pw == {} else f"{'PASS' if cw else 'FAIL'}/{'PASS' if tw else 'FAIL'}"
+            tw = pw.get("transition_contract") or {}
+            wit = "—" if pw == {} else f"{'PASS' if cw else 'FAIL'}/{'PASS' if tw.get('passed') else 'FAIL'}"
+            logit_residual = "—" if not tw else f"{_fmt(tw.get('max_abs_logit_residual_hi'), 5)} / {_fmt(tw.get('eps_logit_inf'), 5)}"
             gof_fb = "—" if rb["cost_gof_passed"] is None else f"{rb['cost_gof_fallback']}/{rb['trans_gof_fallback']}"
             cs = rb["coarse_spql"]["summary"]
             fs = rb["full_res"]["summary"]
             viols = cs["zero_slack_violations"] + fs["zero_slack_violations"]
             lines.append(
-                f"| `{ref_lbl}` | `{rb['regime']}` | `{hp}` | — | `{gof_fb}` | `{wit}` | "
+                f"| `{ref_lbl}` | `{rb['regime']}` | `{hp}` | — | `{gof_fb}` | `{wit}` | {logit_residual} | "
                 f"{_fmt(cs['mean_L'], 3)} | {_fmt(cs['mean_J'], 3)} ({_fmt(cs['mean_regret'], 3)}) | {_fmt(cs['mean_U'], 3)} | "
                 f"{_fmt(cs['mean_W'], 3)} (—) | {_fmt(fs['mean_W'], 3)} (—) | `{viols}` |"
             )
 
-        for k_str, kd in ed["calibrated_by_kappa"].items():
+        for kd in ed["calibrated_by_kappa"].values():
+            k_str = str(kd["kappa_safe"])
             for tr_key in (TRACK_2A, TRACK_2B):
                 td = kd[tr_key]
                 hp_d = td["calibrated_hyperparameters"]
                 raw_d = ed["prefix_calibration_raw"][tr_key]
-                hp_s = f"({_fmt(hp_d['B_q_hat'], 3)}, {_fmt(hp_d['B_theta_hat'], 3)}, {_fmt(hp_d['eps_logit_hat'], 4)})"
+                hp_s = f"({_fmt(hp_d['B_q_hat'], 3)}, {_fmt(hp_d['eps_trunc_q_hat'], 4)}, {_fmt(hp_d['B_theta_hat'], 3)}, {_fmt(hp_d['eps_logit_hat'], 4)})"
                 pw = td.get("post_seal_witnesses") or {}
                 cw = (pw.get("cost_contract") or {}).get("passed")
-                tw = (pw.get("transition_contract") or {}).get("passed")
-                wit = f"{'PASS' if cw else 'FAIL'}/{'PASS' if tw else 'FAIL'}"
+                tw = pw.get("transition_contract") or {}
+                wit = f"{'PASS' if cw else 'FAIL'}/{'PASS' if tw.get('passed') else 'FAIL'}"
+                logit_residual = f"{_fmt(tw.get('max_abs_logit_residual_hi'), 5)} / {_fmt(tw.get('eps_logit_inf'), 5)}"
                 gof_fb = f"{td['cost_gof_fallback']}/{td['trans_gof_fallback']}"
                 cs = td["coarse_spql"]["summary"]
                 fs = td["full_res"]["summary"]
@@ -1113,7 +1208,7 @@ def format_exp7_markdown(summary: Dict[str, Any]) -> str:
                 viols = cs["zero_slack_violations"] + fs["zero_slack_violations"]
                 lines.append(
                     f"| **`Calibrated (kappa={k_str})`** | `{tr_key}` | `{hp_s}` | `{raw_d['prefix_roughness_warning']}` | "
-                    f"`{gof_fb}` | **`{wit}`** | {_fmt(cs['mean_L'], 3)} | {_fmt(cs['mean_J'], 3)} ({_fmt(cs['mean_regret'], 3)}) | "
+                    f"`{gof_fb}` | **`{wit}`** | {logit_residual} | {_fmt(cs['mean_L'], 3)} | {_fmt(cs['mean_J'], 3)} ({_fmt(cs['mean_regret'], 3)}) | "
                     f"{_fmt(cs['mean_U'], 3)} | **{_fmt(cs['mean_W'], 3)}** (`{_fmt(wrc)}`) | **{_fmt(fs['mean_W'], 3)}** (`{_fmt(wrf)}`) | `{viols}` |"
                 )
         lines.append("")
@@ -1141,7 +1236,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--kappas",
         type=str,
-        default="1.5,2.0",
+        default=",".join(map(str, DEFAULT_KAPPAS)),
         help="Comma-separated safety multipliers >= 1.0.",
     )
     parser.add_argument("--cal-frac", type=float, default=0.20, help="Prefix calibration fraction in [0.05, 0.50].")

@@ -62,6 +62,7 @@ for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB
     os.environ[_k] = "1"
 
 from concurrent.futures import ProcessPoolExecutor
+from itertools import combinations, product
 import math
 from pathlib import Path
 import time
@@ -71,7 +72,7 @@ import numpy as np
 import scipy.linalg as la
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
-from scipy.spatial import ConvexHull
+from scipy.sparse.csgraph import dijkstra
 
 from green_response.core import enforce_single_thread_env
 from learned_portal_phase3.kriging_green_certificates import (
@@ -81,8 +82,13 @@ from learned_portal_phase3.kriging_green_certificates import (
     evaluate_global_coupled_policy_upper_bound,
 )
 from learned_portal_phase3.kriging_green_certificates.basis_and_priors import (
-    _scaled_l2_bounds,
+    build_spatial_kriging_basis,
+    build_transition_edge_features,
     collect_chronological_split_passive,
+    compute_support_reference_step,
+)
+from learned_portal_phase3.kriging_green_certificates.kriging_cost_certificate import (
+    _scaled_row_l2_hi,
 )
 from learned_portal_phase3.kriging_green_certificates.kriging_transition_certificate import (
     solve_whitened_with_residual_bound,
@@ -102,6 +108,7 @@ from learned_portal_phase3.or_supplementary.oracle_and_utils import (
     ROOT,
     _fmt,
     finite_or_none,
+    post_seal_structural_witnesses,
     sanitize_for_json,
     sha256_file,
     verify_frozen_packages_untouched,
@@ -114,7 +121,6 @@ from learned_portal_phase3.spql_core import (
     U_MACH_F64,
     UnknownDiscreteKLEnv,
     _dn1,
-    _dn2,
     _up1,
     _up2,
     backward_reachable_mask,
@@ -132,91 +138,109 @@ def circumscribed_unit_ball_polytope(
     radius_scale: float = 1.0,
     n_2d_sides: int = 12,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
-    """Constructs a verified outer polytope `P_dim = conv(verts) supseteq B_2^dim(radius_scale)`.
+    """Return analytic vertices enclosing the Euclidean ball of radius `radius_scale`.
 
-    Every polytope is scaled outward by `(1 + 1e-11)` on top of exact analytic inradius
-    normalization so binary64 rounding can never shrink the inradius below `radius_scale`.
+    Interval arithmetic encloses the analytic constants before conversion to
+    binary64. Independent sign symmetry lets the 3D and 4D vertices round away
+    from zero. The polygon instead budgets for coordinate rounding by expanding
+    the inradius before conversion.
     """
     if dim < 1 or dim > 4:
         raise ValueError(f"Supported polytope dimensions are 1..4, got {dim}.")
     if not math.isfinite(radius_scale) or radius_scale <= 0.0:
         raise ValueError(f"radius_scale must be positive finite, got {radius_scale}.")
 
-    safety = 1.0 + 1e-11
     if dim == 1:
-        verts = np.array([[-1.0], [1.0]], dtype=float)
-        inrad_exact = 1.0
+        verts = np.array([[-radius_scale], [radius_scale]], dtype=float)
         name = "interval_1d"
-    elif dim == 2:
-        m = max(6, int(n_2d_sides))
-        angles = np.arange(m, dtype=float) * (2.0 * math.pi / float(m))
-        cos_half = math.cos(math.pi / float(m))
-        verts = np.column_stack([np.cos(angles), np.sin(angles)]) / cos_half
-        inrad_exact = 1.0
-        name = f"regular_{m}gon_2d"
-    elif dim == 3:
-        # Regular dodecahedron (20 vertices, 12 pentagonal faces):
-        # Vertices (+-1,+-1,+-1) and cyclic permutations of (0, +-1/phi, +-phi).
-        # Exact inradius of these coordinates is sqrt((5 + 2*sqrt(5)) / 5) * ... -> verified directly via ConvexHull
-        # and analytic formula: r_in = phi^2 / sqrt(1 + phi^2) = (3 + sqrt(5)) / sqrt(10 + 2*sqrt(5))?
-        # Even better: compute face distance directly from the 12 exact icosahedral normals!
-        phi = 0.5 * (1.0 + math.sqrt(5.0))
-        v_list = [[float(sx), float(sy), float(sz)] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]
-        for s1 in (-1.0, 1.0):
-            for s2 in (-1.0, 1.0):
-                v_list.append([0.0, s1 / phi, s2 * phi])
-                v_list.append([s2 * phi, 0.0, s1 / phi])
-                v_list.append([s1 / phi, s2 * phi, 0.0])
-        verts_raw = np.asarray(v_list, dtype=float)
-        hull = ConvexHull(verts_raw)
-        inrad_raw = float(np.min(-hull.equations[:, -1]))
-        # Outward-round division: shrink inrad_raw down slightly so verts expand strictly outward!
-        inrad_dn = _dn2(inrad_raw * (1.0 - 64.0 * U_MACH_F64))
-        verts = verts_raw / inrad_dn
-        inrad_exact = float(np.min(-ConvexHull(verts).equations[:, -1]))
-        name = "regular_dodecahedron_3d"
+        inrad_unscaled = 1.0
     else:
-        # Regular 24-cell in R^4 (24 vertices, 24 octahedral facets, exact inradius 1.0, circumradius sqrt(2)):
-        # 8 permutations of (+-sqrt(2), 0, 0, 0) and 16 sign tuples (+-1/sqrt(2), +-1/sqrt(2), +-1/sqrt(2), +-1/sqrt(2)).
-        s2 = math.sqrt(2.0)
-        v_list = []
-        for ax in range(4):
-            for sg in (-1.0, 1.0):
-                row = [0.0, 0.0, 0.0, 0.0]
-                row[ax] = sg * s2
-                v_list.append(row)
-        for s0 in (-1.0, 1.0):
-            for s1 in (-1.0, 1.0):
-                for s2_ in (-1.0, 1.0):
-                    for s3 in (-1.0, 1.0):
-                        v_list.append([s0 / s2, s1 / s2, s2_ / s2, s3 / s2])
-        verts = np.asarray(v_list, dtype=float)
-        inrad_exact = 1.0
-        name = "regular_24cell_4d"
+        from mpmath.ctx_iv import MPIntervalContext
 
-    scale = _up2(float(radius_scale) * safety)
-    verts_scaled = verts * scale
-    circ = float(np.max(np.linalg.norm(verts_scaled, axis=1)))
-    if dim >= 2:
-        hull_chk = ConvexHull(verts_scaled)
-        inrad_verified = float(np.min(-hull_chk.equations[:, -1]))
-    else:
-        inrad_verified = float(np.min(np.abs(verts_scaled)))
-    if inrad_verified < float(radius_scale):
-        raise RuntimeError(
-            f"Polytope {name} failed inradius check: {inrad_verified} < {radius_scale}"
-        )
-    meta = {
+        iv = MPIntervalContext()
+        iv.dps = 30
+        radius = iv.mpf(float(radius_scale))
+
+        def ceil_f64(endpoint):
+            value = float(endpoint)
+            return math.nextafter(value, math.inf) if iv.mpf(value) < endpoint else value
+
+        if dim == 2:
+            m = max(6, int(n_2d_sides))
+            name = f"regular_{m}gon_2d"
+            half_angle = iv.pi / m
+            normalization_hi = (1 / iv.cos(half_angle).a).b
+            # A vertex can move at most the sum of its coordinate errors.
+            # Budget relative roundoff and absolute subnormal rounding separately.
+            padding = 16 * U_MACH_F64 * radius + 4 * iv.mpf(ETA_SUB_F64)
+            circumradius = (radius + padding) * normalization_hi
+            verts = np.empty((m, 2), dtype=float)
+            for j in range(m):
+                angle = 2 * j * half_angle
+                point = [circumradius * iv.cos(angle), circumradius * iv.sin(angle)]
+                row = [float(x.mid) for x in point]
+                if not all(map(math.isfinite, row)):
+                    raise ValueError(f"Scaled vertices of {name} overflow float64.")
+                error = sum(abs(iv.mpf(x) - coord).b for x, coord in zip(row, point))
+                if error.b > padding.a:
+                    raise ArithmeticError("Polygon vertex roundoff exceeds the radial padding.")
+                verts[j] = row
+            inrad_unscaled = 1.0
+        else:
+            if dim == 3:
+                name = "regular_dodecahedron_3d"
+                phi = (1 + iv.sqrt(5)) / 2
+                normal_scale = iv.sqrt(1 + phi**2)
+                inradius = phi**2 / normal_scale
+                raw = list(product((-1, 1), repeat=3))
+                normals = []
+                for s1, s2 in product((-1, 1), repeat=2):
+                    raw.extend([(0, s1 / phi, s2 * phi), (s2 * phi, 0, s1 / phi), (s1 / phi, s2 * phi, 0)])
+                    a, b = s1 * phi / normal_scale, s2 / normal_scale
+                    normals.extend([(0, a, b), (b, 0, a), (a, b, 0)])
+            else:
+                name = "regular_24cell_4d"
+                sqrt_two = iv.sqrt(2)
+                inradius = iv.mpf(1)
+                raw = [tuple(s / sqrt_two for s in signs) for signs in product((-1, 1), repeat=4)]
+                raw.extend(
+                    tuple(sign * sqrt_two if i == j else 0 for i in range(4))
+                    for j, sign in product(range(4), (-1, 1))
+                )
+                normals = [
+                    tuple(s1 / sqrt_two if i == j else s2 / sqrt_two if i == k else 0 for i in range(4))
+                    for j, k in combinations(range(4), 2)
+                    for s1, s2 in product((-1, 1), repeat=2)
+                ]
+            # These are all facet normals. Check their support directly on the
+            # unscaled vertices, keeping the lower endpoint for normalization.
+            support_lo = min(max(sum(a * b for a, b in zip(n, v)).a for v in raw) for n in normals)
+            inrad_lo = min(inradius.a, support_lo)
+            inrad_unscaled = float(inradius.mid)
+
+            def scale_outward(x):
+                if not x:
+                    return 0.0
+                magnitude_hi = ceil_f64((abs(x) * radius / inrad_lo).b)
+                return -magnitude_hi if x < 0 else magnitude_hi
+
+            verts = np.array([[scale_outward(x) for x in row] for row in raw], dtype=float)
+            if not np.all(np.isfinite(verts)):
+                raise ValueError(f"Scaled vertices of {name} overflow float64.")
+
+    # The Euclidean radius can overflow even when every vertex entry is finite.
+    circ = max(math.hypot(*row) for row in verts)
+    circ_ratio = max(math.hypot(*(x / radius_scale for x in row)) for row in verts)
+    return verts, {
         "name": name,
         "dim": int(dim),
-        "n_vertices": int(len(verts_scaled)),
+        "n_vertices": len(verts),
         "radius_scale": float(radius_scale),
-        "verified_inradius": float(inrad_verified),
-        "circumradius": float(circ),
-        "circumradius_over_target": float(circ / float(radius_scale)),
-        "inrad_unscaled": float(inrad_exact),
+        "verified_inradius": float(radius_scale),
+        "circumradius": circ,
+        "circumradius_over_target": circ_ratio,
+        "inrad_unscaled": inrad_unscaled,
     }
-    return verts_scaled, meta
 
 
 # ---------------------------------------------------------------------------
@@ -254,7 +278,18 @@ def certify_intersected_lower_bound(
             "eval_ms": 1000.0 * (time.perf_counter() - t0),
         }
 
-    # Simultaneous Box cap Tabular-Row-KL (always valid on E!)
+    # Tabular KL conditions on observed edges, even when KG models the full support.
+    obs = planner.tabular_table.P_hat_csr > 0.0
+    support = (planner.lower_support_csr > 0.0).astype(np.int8)
+    unobserved = support - support.multiply(obs)
+    unobserved_hi = planner.lower_P_hi_csr.multiply(unobserved).tocsr()
+    rho_tab = np.zeros(planner.N, dtype=float)
+    for i in np.flatnonzero(np.diff(unobserved.indptr)):
+        start, end = unobserved_hi.indptr[i:i + 2]
+        rho_tab[i] = min(1.0, _up2(math.fsum(unobserved_hi.data[start:end])))
+    if planner.regime == "regime_b2_track2b" and planner.trans_cert is not None:
+        rho_tab = np.minimum(rho_tab, planner.trans_cert.rho_unobs_hi)
+
     L_int_tab, diag_tab = solve_multistep_optimistic_lower_bound(
         planner.lower_support_csr,
         planner.lower_P_lo_csr,
@@ -267,7 +302,7 @@ def certify_intersected_lower_bound(
         phi_goal=phi_goal,
         obs_row_kl_table=planner.tabular_table,
         obs_support_csr=planner.tabular_table.P_hat_csr,
-        rho_unobs_hi=planner.lower_rho_unobs,
+        rho_unobs_hi=rho_tab,
         howard_iters=howard_iters,
         bellman_polish_iters=bellman_polish_iters,
     )
@@ -590,7 +625,7 @@ def compute_whitened_transition_diagnostics(planner: KrigingGreenSPQLPlanner) ->
     V_phi = V_phi_T.T  # (n_edges, p_tot)
     # Row-mean whitened vectors bar_v[i] = sum_j p_ref_e[i,j] V_phi[i,j]
     bar_v = np.add.reduceat(V_phi * p_ref_e[:, None], starts, axis=0)  # (N, p_tot)
-    v_norms_hi = np.nextafter(np.linalg.norm(V_phi, axis=1) * (1.0 + (2.0 * p_tot + 8.0) * U_MACH_F64), np.inf)
+    v_norms_hi = _scaled_row_l2_hi(V_phi)
     # Row-mean L2 error bound: sum_j (p_ref_abs_err * ||v|| + p_ref_hi * err_v + roundoff)
     per_edge_bar_err = np.nextafter(
         p_ref_abs_err * v_norms_hi
@@ -606,12 +641,12 @@ def compute_whitened_transition_diagnostics(planner: KrigingGreenSPQLPlanner) ->
 
     D_raw = V_phi - bar_v[r_ids]
     D_phi_w = R_ell * D_raw
-    d_raw_norm_hi = np.nextafter(np.linalg.norm(D_raw, axis=1) * (1.0 + (2.0 * p_tot + 8.0) * U_MACH_F64), np.inf)
+    d_raw_norm_hi = _scaled_row_l2_hi(D_raw)
     err_D_e = np.nextafter(
         R_ell * (
             err_v_phi
             + bar_v_err_l2[r_ids]
-            + (4.0 * U_MACH_F64) * (v_norms_hi + np.linalg.norm(bar_v, axis=1)[r_ids] + d_raw_norm_hi)
+            + (4.0 * U_MACH_F64) * (v_norms_hi + _scaled_row_l2_hi(bar_v)[r_ids] + d_raw_norm_hi)
             + 4.0 * ETA_SUB_F64
         ),
         np.inf,
@@ -623,12 +658,13 @@ def compute_whitened_transition_diagnostics(planner: KrigingGreenSPQLPlanner) ->
     eff_rank_p = float(1.0 / max(float(np.sum(e_p ** 2)), 1e-300))
     top_k_e = {str(k): float(np.sum(e_p[: min(k, len(e_p))])) for k in (1, 2, 3, 4)}
 
+    d_norms_hi = _scaled_row_l2_hi(D_phi_w)
     out.update({
         "has_coupled_trans": True,
         "eff_rank_P": eff_rank_p,
         "top_k_energy_P": top_k_e,
-        "median_edge_whitened_norm": float(np.median(np.linalg.norm(D_phi_w, axis=1))),
-        "max_edge_whitened_norm": float(np.max(np.linalg.norm(D_phi_w, axis=1))),
+        "median_edge_whitened_norm": float(np.median(d_norms_hi)),
+        "max_edge_whitened_norm": float(np.max(d_norms_hi)),
         "_internal": {
             "M_csr": M_csr,
             "D_phi_w": D_phi_w,
@@ -734,8 +770,8 @@ def certify_subspace_polytope_lower_bound(
         proj = G_edge @ U.T
         resid = D_phi_w - proj
         resid_norm_hi = np.nextafter(
-            np.linalg.norm(resid, axis=1) * (1.0 + (2.0 * p_tot + 8.0) * U_MACH_F64)
-            + ((4.0 * p_tot + 16.0) * U_MACH_F64) * np.linalg.norm(D_phi_w, axis=1)
+            _scaled_row_l2_hi(resid)
+            + ((4.0 * p_tot + 16.0) * U_MACH_F64) * _scaled_row_l2_hi(D_phi_w)
             + (p_tot + 2.0) * ETA_SUB_F64,
             np.inf,
         )
@@ -881,24 +917,27 @@ def certify_subspace_polytope_lower_bound(
 # ---------------------------------------------------------------------------
 
 def _project_row_onto_cap_simplex(pi_row: np.ndarray, ub: np.ndarray) -> np.ndarray:
-    """Exact Euclidean projection onto `{p >= 0 : sum(p) = 1, p <= ub}` via bisection."""
-    if float(np.sum(ub)) < 1.0 - 1e-12:
-        # Degenerate cap sum < 1 (cannot happen for kappa > 1): fall back proportionally to ub
-        return ub / max(float(np.sum(ub)), 1e-300)
-    if np.all(pi_row <= ub + 1e-14):
-        p = np.maximum(pi_row, 0.0)
-        return p / float(np.sum(p))
+    """Project onto the capped simplex with bisection and cap-safe rounding."""
+    if math.fsum(ub) < 1.0:
+        raise ValueError("The coordinate caps do not admit a probability row.")
+    if np.all(pi_row >= 0.0) and np.all(pi_row <= ub) and math.fsum(pi_row) == 1.0:
+        return pi_row.copy()
     lo_m = float(np.min(pi_row - ub)) - 1.0
     hi_m = float(np.max(pi_row)) + 1.0
     for _ in range(70):
         mid = 0.5 * (lo_m + hi_m)
-        if float(np.sum(np.clip(pi_row - mid, 0.0, ub))) > 1.0:
+        if math.fsum(np.clip(pi_row - mid, 0.0, ub)) > 1.0:
             lo_m = mid
         else:
             hi_m = mid
-    p = np.clip(pi_row - 0.5 * (lo_m + hi_m), 0.0, ub)
-    s = float(np.sum(p))
-    return p / s if s > 0.0 else (ub / float(np.sum(ub)))
+    p = np.minimum(np.maximum(pi_row - hi_m, 0.0), ub)
+    for j in np.argsort(ub - p)[::-1]:
+        residual = 1.0 - math.fsum(p)
+        if residual <= 0.0:
+            break
+        if p[j] < ub[j]:
+            p[j] = min(ub[j], p[j] + residual)
+    return p
 
 
 def build_constrained_operational_policies(
@@ -921,7 +960,8 @@ def build_constrained_operational_policies(
     N = planner.N
     P_nom_ext = planner.trans_cert.P_hat_kg_full_csr[ext].tocsr()
     P_nom_ext.sort_indices()
-    Pi_u = Pi_unconstrained.tocsr()
+    Pi_u = Pi_unconstrained.tocsr(copy=True)
+    Pi_u.sum_duplicates()
     Pi_u.sort_indices()
 
     indptr = P_nom_ext.indptr.copy()
@@ -983,41 +1023,46 @@ def build_constrained_operational_policies(
 
     # Class 3: Blocked-Corridor / Curfew Link Closure (zeroes highest-cost non-goal neighbor safely!)
     q_hat_nom = planner.cost_cert.q_hat_kg if planner.cost_cert is not None else planner.q_lo
-    # First compute BFS distance to goal on P_nom_ext to guarantee every state keeps a strictly decreasing-hop edge!
-    full_sup = planner.trans_cert.model_support_csr.tocsr()
-    from scipy.sparse.csgraph import shortest_path
-    dists_g = shortest_path(full_sup.T, directed=True, unweighted=True, indices=np.flatnonzero(gm))
-    min_hops = np.min(dists_g, axis=0) if dists_g.ndim == 2 else dists_g
+    full_indptr = np.zeros(N + 1, dtype=Pi_u.indptr.dtype)
+    full_indptr[ext + 1] = np.diff(Pi_u.indptr)
+    np.cumsum(full_indptr, out=full_indptr)
+    pi_u_full = sp.csr_matrix((Pi_u.data, Pi_u.indices, full_indptr), shape=(N, N))
+    positive_support = pi_u_full > 0.0
+    pi_u_reaches_goal = backward_reachable_mask(positive_support, gm)
+    min_hops = dijkstra(
+        positive_support.T.tocsr(), directed=True, unweighted=True,
+        indices=np.flatnonzero(gm), min_only=True,
+    )
 
-    dat_blk = pi_u_aligned.copy()
+    dat_blk = Pi_u.data.copy()
     n_blk = 0
-    for r in range(n_ext):
-        st, en = indptr[r], indptr[r + 1]
-        if en - st < 4:
+    for r, state in enumerate(ext):
+        if indptr[r + 1] - indptr[r] < 4 or not pi_u_reaches_goal[state]:
             continue
-        cols_r = indices[st:en]
-        st_i = int(ext[r])
-        # Candidate links to block: non-self, non-goal, not the unique shortest-hop link, currently carrying positive weight
-        cand = []
-        best_hop = float(np.min(min_hops[cols_r]))
-        for k_loc in range(en - st):
-            j_st = int(cols_r[k_loc])
-            if j_st == st_i or bool(gm[j_st]):
-                continue
-            if min_hops[j_st] <= best_hop + 0.5:
-                continue  # Never cut a shortest-path link to G!
-            if dat_blk[st + k_loc] > 1e-12:
-                cand.append((float(q_hat_nom[j_st]), k_loc))
-        if cand:
-            cand.sort(reverse=True)
-            k_cut = cand[0][1]
-            rem = dat_blk[st:en].copy()
-            rem[k_cut] = 0.0
-            s_rem = float(np.sum(rem))
-            if s_rem > 1e-12:
-                dat_blk[st:en] = rem / s_rem
+        st, en = Pi_u.indptr[r:r + 2]
+        cols_r = Pi_u.indices[st:en]
+        row = Pi_u.data[st:en]
+        positive = row > 0.0
+        shortest = positive & (min_hops[cols_r] == min_hops[state] - 1.0)
+        eligible = positive & (cols_r != state) & ~gm[cols_r]
+        if np.count_nonzero(shortest) == 1:
+            eligible &= ~shortest
+        candidates = np.flatnonzero(eligible)
+        if candidates.size:
+            cut = candidates[np.argmax(q_hat_nom[cols_r[candidates]])]
+            rem = row.copy()
+            rem[cut] = 0.0
+            if np.any((rem > 0.0) & (cols_r != state)):
+                dat_blk[st:en] = rem / math.fsum(rem)
                 n_blk += 1
-    Pi_blk = sp.csr_matrix((dat_blk, indices.copy(), indptr.copy()), shape=(n_ext, N))
+    Pi_blk_full = sp.csr_matrix((dat_blk, Pi_u.indices, full_indptr), shape=(N, N))
+    pi_blk_reaches_goal = backward_reachable_mask(Pi_blk_full, gm)
+    if not np.all(pi_blk_reaches_goal[pi_u_reaches_goal]):
+        # Restore the baseline if the batch did not preserve reachability,
+        # including from s0 whenever the unconstrained policy reaches G there.
+        Pi_blk_full = pi_u_full
+        n_blk = 0
+    Pi_blk = Pi_blk_full[ext].tocsr()
     Pi_blk.eliminate_zeros()
     policies["blocked_corridor_curfew"] = {
         "label": "Blocked-Corridor Curfew",
@@ -1056,7 +1101,7 @@ def certify_constrained_policies_prop5(
     """Evaluates Proposition 5 across all constrained policy classes with 100% zero-slack oracle checks."""
     policies = build_constrained_operational_policies(planner, Pi_unconstrained, goal_mask, s0)
     v_lo, v_hi = certify_true_optimal_value_interval(env, goal_mask, phi_goal, s0)
-    v_star = 0.5 * (v_lo + v_hi)
+    v_star = finite_or_none(0.5 * float(v_lo) + 0.5 * float(v_hi))
 
     results: Dict[str, Any] = {}
     pass_count = 0
@@ -1079,38 +1124,39 @@ def certify_constrained_policies_prop5(
         )
         eval_ms = 1000.0 * (time.perf_counter() - t0)
         j_lo, j_hi = certify_true_policy_value_interval(env, Pi_c, goal_mask, phi_goal, s0)
-        j_mid = 0.5 * (j_lo + j_hi)
+        properness_verified = math.isfinite(j_lo) and math.isfinite(j_hi) and 0.0 <= j_lo <= j_hi
+        j_mid = 0.5 * float(j_lo) + 0.5 * float(j_hi) if properness_verified else None
 
         u_glob = float(info.get("U_global", float("inf")))
         u_srow = float(info.get("U_struct_row", float("inf")))
         u_tab = float(info.get("U_tabular_row", float("inf")))
 
-        # Zero-slack oracle verification for EVERY certificate (`U_global`, `U_struct_row`, `U_tabular_row`, and `J >= V*`)
-        checks = [("U_global", u_glob), ("U_struct_row", u_srow), ("U_tabular_row", u_tab)]
         pol_viols = 0
         pol_undec = 0
-        for _, u_val in checks:
-            if not math.isfinite(u_val):
-                pass_count += 1  # +inf is trivially sound!
-            elif j_hi <= u_val:
+        if not properness_verified:
+            pol_viols += 1
+        else:
+            for u_val in (u_glob, u_srow, u_tab):
+                if (math.isfinite(u_val) and j_hi <= u_val) or u_val == math.inf:
+                    pass_count += 1
+                elif math.isnan(u_val) or u_val < j_lo:
+                    pol_viols += 1
+                else:
+                    pol_undec += 1
+
+            if v_hi <= j_lo:
                 pass_count += 1
-            elif u_val < j_lo:
-                violations += 1
+            elif j_hi < v_lo:
                 pol_viols += 1
             else:
-                undecided += 1
                 pol_undec += 1
-        # Check J(pi_c) >= V*
-        if v_lo <= j_hi:
-            pass_count += 1
-        else:
-            violations += 1
-            pol_viols += 1
+        violations += pol_viols
+        undecided += pol_undec
 
         red_abs = (u_srow - u_glob) if (math.isfinite(u_srow) and math.isfinite(u_glob)) else None
         red_pct = (100.0 * (u_srow - u_glob) / u_srow) if (red_abs is not None and u_srow > 0.0) else None
-        excess_srow = (u_srow - j_mid) if math.isfinite(u_srow) else None
-        excess_glob = (u_glob - j_mid) if math.isfinite(u_glob) else None
+        excess_srow = u_srow - j_mid if j_mid is not None and math.isfinite(u_srow) else None
+        excess_glob = u_glob - j_mid if j_mid is not None and math.isfinite(u_glob) else None
         excess_red_pct = (
             100.0 * (excess_srow - excess_glob) / excess_srow
             if (excess_srow is not None and excess_glob is not None and excess_srow > 1e-12)
@@ -1121,14 +1167,15 @@ def certify_constrained_policies_prop5(
             "label": p_spec["label"],
             "binding_rows": p_spec["binding_rows"],
             "binding_frac": p_spec["binding_frac"],
-            "V_star": float(v_star),
-            "J_true": float(j_mid),
-            "J_suboptimality_vs_uncon_Vstar": float(j_mid - v_star),
+            "V_star": v_star,
+            "J_true": j_mid,
+            "J_suboptimality_vs_uncon_Vstar": j_mid - v_star if j_mid is not None and v_star is not None else None,
+            "properness_verified": properness_verified,
             "U_best": finite_or_none(u_best),
             "U_global": finite_or_none(u_glob),
             "U_struct_row": finite_or_none(u_srow),
             "U_tabular_row": finite_or_none(u_tab),
-            "U_tabular_is_inf": not math.isfinite(u_tab),
+            "U_tabular_is_inf": u_tab == math.inf,
             "U_reduction_vs_struct_row_abs": red_abs,
             "U_reduction_vs_struct_row_pct": red_pct,
             "overestimation_reduction_pct": excess_red_pct,
@@ -1149,9 +1196,15 @@ def certify_constrained_policies_prop5(
 # 5. Low-Effective-Dimension Global-Drift U-Corridor SSP (p_theta = 3 exact)
 # ---------------------------------------------------------------------------
 
+_UCORRIDOR_TRANS_KERNEL = "rbf"
+_UCORRIDOR_TRANS_LENGTHSCALE = 0.42
+_UCORRIDOR_EPS_LOGIT_INF = 0.002
+
+
 def build_global_drift_ucorridor_ssp(seed: int = 9000, nx: int = 24, ny: int = 24) -> Tuple[UnknownDiscreteKLEnv, sp.csr_matrix, Dict[Tuple[int, int], int]]:
     """Constructs a clean 2D U-corridor / barrier SSP with exact 3D parametric transition drift
-    (`p_theta = 3`: 2D prevailing congestion wind + uniform self-loop stickiness, `eps_logit_inf = 0`).
+    (`p_theta = 3`): one spatial drift landmark with two displacement coefficients
+    and uniform self-loop stickiness.
     """
     rng = np.random.default_rng(int(seed))
     wall = np.zeros((nx, ny), dtype=bool)
@@ -1172,7 +1225,13 @@ def build_global_drift_ucorridor_ssp(seed: int = 9000, nx: int = 24, ny: int = 2
                 cols.append(idx_map[nb])
     sup = sp.csr_matrix((np.ones(len(rows), dtype=float), (rows, cols)), shape=(N, N))
     sup.sort_indices()
-    h_med = 1.0 / float(nx - 1)
+    drift_basis = build_spatial_kriging_basis(
+        coords, n_landmarks=1, kernel_kind=_UCORRIDOR_TRANS_KERNEL,
+        lengthscale=_UCORRIDOR_TRANS_LENGTHSCALE, c0_sq=0.25,
+    )
+    edges = build_transition_edge_features(
+        sup, coords, drift_basis.Psi, h_med=compute_support_reference_step(coords, sup),
+    )
 
     # Seeded modest prevailing congestion drift + stickiness
     theta_true = np.array([
@@ -1180,12 +1239,8 @@ def build_global_drift_ucorridor_ssp(seed: int = 9000, nx: int = 24, ny: int = 2
         float(rng.uniform(-0.22, 0.22)),
         float(rng.uniform(0.10, 0.25)),
     ])
-    deg = np.diff(sup.indptr)
-    r_ids = np.repeat(np.arange(N, dtype=np.int64), deg)
-    c_ids = sup.indices
-    dx = (coords[c_ids] - coords[r_ids]) / h_med
-    is_self = (r_ids == c_ids).astype(float)
-    logits = -1.75 * is_self + dx[:, 0] * theta_true[0] + dx[:, 1] * theta_true[1] + is_self * theta_true[2]
+    r_ids = edges.row_ids
+    logits = edges.base_logits + edges.Phi_edges @ theta_true
     starts = sup.indptr[:-1]
     lmax = np.maximum.reduceat(logits, starts)
     ex = np.exp(logits - lmax[r_ids])
@@ -1249,7 +1304,9 @@ def _eval_ucorridor_seed(args: Tuple[int, int, int]) -> Dict[str, Any]:
         n_drift_landmarks=1,
         n_self_landmarks=0,
         B_theta=1.0,
-        eps_logit_inf=0.0,
+        trans_kernel_kind=_UCORRIDOR_TRANS_KERNEL,
+        trans_lengthscale=_UCORRIDOR_TRANS_LENGTHSCALE,
+        eps_logit_inf=_UCORRIDOR_EPS_LOGIT_INF,
     )
     diag = compute_whitened_transition_diagnostics(pl)
     tasks = sample_ucorridor_detour_tasks(idx_map, env.n_states, n_tasks=n_tasks)
@@ -1299,6 +1356,7 @@ def _eval_ucorridor_seed(args: Tuple[int, int, int]) -> Dict[str, Any]:
         "eff_rank_P": diag["eff_rank_P"],
         "R_ell": float(pl.trans_cert.ellipsoid_radius_R),
         "records": records,
+        "post_seal_structural_witnesses": post_seal_structural_witnesses(env, pl),
         "oracle_pass_count": passes,
         "zero_slack_violations": viols,
         "undecided_checks": undec,
@@ -1404,6 +1462,7 @@ def _eval_rkhs_domain_seed(args: Tuple[str, int, int, int, bool]) -> Dict[str, A
         "R_ell": float(pl.trans_cert.ellipsoid_radius_R),
         "lower_records": lower_records,
         "prop5_records": prop5_records,
+        "post_seal_structural_witnesses": post_seal_structural_witnesses(env, pl),
         "oracle_pass_count": passes,
         "zero_slack_violations": viols,
         "undecided_checks": undec,
@@ -1421,14 +1480,16 @@ def _aggregate_prop5(records: List[Dict[str, Any]]) -> Dict[str, Any]:
         u_globs = [r["U_global"] for r in rows if r["U_global"] is not None]
         u_srows = [r["U_struct_row"] for r in rows if r["U_struct_row"] is not None]
         u_tabs = [r["U_tabular_row"] for r in rows if r["U_tabular_row"] is not None]
+        v_stars = [r["V_star"] for r in rows if r["V_star"] is not None]
+        js = [r["J_true"] for r in rows if r["J_true"] is not None]
         reds_pct = [r["U_reduction_vs_struct_row_pct"] for r in rows if r["U_reduction_vs_struct_row_pct"] is not None]
         ov_reds = [r["overestimation_reduction_pct"] for r in rows if r["overestimation_reduction_pct"] is not None]
         out[pk] = {
             "label": rows[0]["label"],
             "n_queries": len(rows),
             "mean_binding_frac": float(np.mean([r["binding_frac"] for r in rows])),
-            "mean_V_star": float(np.mean([r["V_star"] for r in rows])),
-            "mean_J_true": float(np.mean([r["J_true"] for r in rows])),
+            "mean_V_star": float(np.mean(v_stars)) if v_stars else None,
+            "mean_J_true": float(np.mean(js)) if js else None,
             "mean_U_global": float(np.mean(u_globs)) if u_globs else None,
             "mean_U_struct_row": float(np.mean(u_srows)) if u_srows else None,
             "mean_U_tabular_finite": float(np.mean(u_tabs)) if u_tabs else None,
@@ -1448,12 +1509,25 @@ def _render_report_markdown(summary: Dict[str, Any]) -> str:
         "",
         f"- Mode: `{summary['mode']}` | Wall clock: `{_fmt(summary['wall_clock_s'], 2, suffix='s')}`",
         f"- Zero-slack oracle checks: **`{summary['oracle_pass_count']}` passed, `{summary['zero_slack_violations']}` violations, `{summary['undecided_checks']}` undecided**",
+        f"- Oracle and structural witness gate: **{'PASS' if summary['all_zero_slack_and_witnesses_verified'] else 'FAIL'}**",
+        "",
+        "| Domain | Seed | Cost witness | Transition witness |",
+        "| :--- | ---: | :--- | :--- |",
+    ]
+    for seed_run in summary["structural_witnesses"]:
+        witnesses = seed_run["post_seal_structural_witnesses"]
+        statuses = [
+            "unavailable" if witness is None else "PASS" if witness.get("passed") else "FAIL"
+            for witness in (witnesses["cost_contract"], witnesses["transition_contract"])
+        ]
+        lines.append(f"| {seed_run['domain']} | {seed_run['seed']} | {statuses[0]} | {statuses[1]} |")
+    lines.extend([
         "",
         "## Part A — Frontier 1A: Non-Rectangular Lower Bound (`L_base -> L_intersect -> L_coupled`) & Spectral Asymmetry",
         "",
         "| Regime | `p_theta` | `d_eff(P)` | Top-3 Energy | Queries | Mean `V*` | Mean `L_base` | Mean `L_intersect` | Mean `L_coupled` | Gain vs `L_base` | Trans-Gap Closed |",
         "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-    ]
+    ])
     uc = summary["frontier_1a"]["ucorridor_lowdim"]
     lines.append(
         f"| `U-Corridor (Low-Dim Drift)` | {uc['p_theta']} | {_fmt(uc['mean_eff_rank_P'], 2)} | 100.0% | "
@@ -1585,6 +1659,21 @@ def run_exp_coupled_lower_and_prop5(
     total_viols = int(sum(s["zero_slack_violations"] for s in uc_res) + sum(s["zero_slack_violations"] for s in rkhs_res))
     total_undec = int(sum(s["undecided_checks"] for s in uc_res) + sum(s["undecided_checks"] for s in rkhs_res))
 
+    structural_witnesses = [
+        {
+            "domain": run.get("domain", "ucorridor"),
+            "seed": run["seed"],
+            "post_seal_structural_witnesses": run["post_seal_structural_witnesses"],
+        }
+        for run in uc_res + rkhs_res
+    ]
+    all_witnesses_passed = all(
+        (run["post_seal_structural_witnesses"].get(contract) or {}).get("passed") is True
+        for run in structural_witnesses
+        for contract in ("cost_contract", "transition_contract")
+    )
+    all_zero_slack_verified = total_viols == 0 and total_undec == 0
+
     summary = {
         "experiment": "or_r1_coupled_lower_and_prop5",
         "mode": "smoke" if smoke else "full",
@@ -1592,7 +1681,10 @@ def run_exp_coupled_lower_and_prop5(
         "oracle_pass_count": total_passes,
         "zero_slack_violations": total_viols,
         "undecided_checks": total_undec,
-        "all_zero_slack_verified": bool(total_viols == 0 and total_undec == 0),
+        "all_zero_slack_verified": all_zero_slack_verified,
+        "all_witnesses_passed": all_witnesses_passed,
+        "all_zero_slack_and_witnesses_verified": all_zero_slack_verified and all_witnesses_passed,
+        "structural_witnesses": structural_witnesses,
         "frozen_boundary_audit": verify_frozen_packages_untouched(),
         "frontier_1a": {
             "ucorridor_lowdim": uc_agg,
@@ -1643,7 +1735,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"elapsed={_fmt(summary['wall_clock_s'], 2, suffix='s')} out={out_dir}",
         flush=True,
     )
-    return 0 if summary["all_zero_slack_verified"] else 1
+    return 0 if summary["all_zero_slack_and_witnesses_verified"] else 1
 
 
 if __name__ == "__main__":

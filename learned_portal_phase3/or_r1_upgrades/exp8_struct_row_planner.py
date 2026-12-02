@@ -7,7 +7,7 @@ robust planning baseline.
 
 Mathematical & Zero-Cheating Contract
 -------------------------------------
-`StructRowRDPPlanner` uses the **exact same** statistical Kriging-Green ambiguity objects
+`StructRowRDPPlanner` uses the same statistical Kriging-Green ambiguity objects
 (`q_lo`, `q_hi`, `q_map_safe`, `P_lo_int_csr`, `P_hi_int_csr`, `tabular_table`, `kg_row_table`)
 and spectral portal decomposition as `KG-Global` (`KrigingGreenSPQLPlanner`), under the identical
 failure budget `delta = 0.05`, **projected strictly onto `s`-rectangular rows**:
@@ -16,13 +16,18 @@ failure budget `delta = 0.05`, **projected strictly onto `s`-rectangular rows**:
      `V_hat`, `Psi_basis`, `L_P`, or `ellipsoid_radius_R`.
   2. **End-to-End `s`-Rectangular Synthesis & Candidate Selection**:
      - Evaluates every candidate policy strictly via the Higham-certified `s`-rectangular Bellman-KL
-       upper bound `evaluate_kriging_green_policy_upper_bound` (`U_struct_row`),
+       upper bound `evaluate_kriging_green_policy_upper_bound` (`U_struct_row`). Its frozen
+       Bellman operator takes the row-wise minimum of the Box and KL upper operators,
+       which upper-bounds the Bellman operator over the exact row intersection.
      - Supports both matched 0-round candidate-pool selection (`min_{pi in {pes, MAP}} U_struct_row(pi)`)
        and active `s`-rectangular structural Bellman policy improvement (`solve_kriging_green_robust_policy`
        seeded from both pessimistic and MAP anchors),
      - Deploys `hat{pi}_SR = argmin_pi U_struct_row(pi)` and reports `U = U_struct_row(hat{pi}_SR)`.
-  3. **Three-Way End-to-End Progression**:
-     Benchmarks `Tabular-RDP -> Struct-Row-RDP -> KG-Global` across both:
+  3. **Matched-Pool Attribution and Bellman-Opt Comparison**
+     The attribution follows `Tabular-RDP -> Struct-Row-RDP (Matched) -> KG-Global`.
+     Bellman-Opt expands the candidate pool by polishing both anchors with the
+     `s`-rectangular operator. Its comparison with KG-Global incorporates both
+     candidate generation and upper-bound evaluation. Both benchmarks cover
        - Six-Hub Stochastic Fulfillment Suite (`seeds 7000..7003`, `64` queries in `--full`; `seed 7000` in `--smoke`),
        - 3D Multi-Chamber Bottleneck Dev Cohort (`seeds 5000..5003`, `96` queries in `--full`; `seed 5000` in `--smoke`),
      verifying **100% of candidate and deployed policies** via `verify_planner_mode_result_zero_slack`
@@ -36,6 +41,7 @@ for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB
     os.environ[_k] = "1"
 
 from concurrent.futures import ProcessPoolExecutor
+from copy import copy
 from dataclasses import replace
 from fractions import Fraction
 import math
@@ -82,6 +88,7 @@ from learned_portal_phase3.or_supplementary.oracle_and_utils import (
 )
 from learned_portal_phase3.spql_core import (
     UnknownDiscreteKLEnv,
+    _SingleMMatrixPortalChannel,
     build_curved_3d_cave_env,
     sample_unseen_goal_tasks,
 )
@@ -105,7 +112,8 @@ class StructRowRDPPlanner:
     def __init__(self, base_kg_planner: KrigingGreenSPQLPlanner) -> None:
         if base_kg_planner.regime not in ("regime_b2_track2a", "regime_b2_track2b"):
             raise ValueError(f"StructRowRDPPlanner requires a spatial KG planner, got {base_kg_planner.regime!r}.")
-        self._base = base_kg_planner
+        self._base = copy(base_kg_planner)
+        self._base._lower_cache = {}
         self.regime = f"{base_kg_planner.regime}_struct_row_rdp"
         self.N = int(base_kg_planner.N)
         self.lam = float(base_kg_planner.lam)
@@ -133,8 +141,14 @@ class StructRowRDPPlanner:
         self.q_map_safe = base_kg_planner.q_map_safe
         self.M_pes_kg = base_kg_planner.M_pes_kg
         self.M_map_kg = base_kg_planner.M_map_kg
-        self.pes_portal_chan = base_kg_planner.pes_portal_chan
-        self.map_portal_chan = base_kg_planner.map_portal_chan
+        self.pes_portal_chan = self._base.pes_portal_chan = _SingleMMatrixPortalChannel(
+            base_kg_planner.A_pes_kg, base_kg_planner.dec, b_source=None, enable_pou_conservation=True
+        )
+        self.map_portal_chan = self._base.map_portal_chan = (
+            _SingleMMatrixPortalChannel(
+                base_kg_planner.A_map_kg, base_kg_planner.dec, b_source=None, enable_pou_conservation=True
+            ) if self.has_map_channel else None
+        )
 
     def certify_lower_bounds_pair(
         self,
@@ -155,7 +169,10 @@ class StructRowRDPPlanner:
         phi_goal: float,
         s0: int,
     ) -> Tuple[float, Dict[str, Any]]:
-        """Certifies a candidate policy strictly via `s`-rectangular `U_struct_row` (`U_global = +inf`)."""
+        """Evaluate the frozen Bellman-KL upper bound of the exact row intersection.
+
+        The operator takes the row-wise minimum of the separate Box and KL upper operators.
+        """
         if Pi_ext_csr is None:
             return math.inf, {
                 "U_best": math.inf,
@@ -511,7 +528,7 @@ def _compute_three_way_progression_metrics(
     sr_records: Sequence[Dict[str, Any]],
     kg_records: Sequence[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """Quantify exact end-to-end progression `Tabular-RDP -> Struct-Row-RDP -> KG-Global`."""
+    """Attribute the matched-pool progression `Tabular-RDP -> Struct-Row-RDP -> KG-Global`."""
     n = len(kg_records)
     if not (len(tab_records) == len(sr_records) == n and n > 0):
         raise ValueError("Mismatched task record counts across 3-way progression.")
@@ -600,6 +617,29 @@ def _compute_three_way_progression_metrics(
     }
 
 
+def _compute_bellman_opt_comparison(opt_records, kg_records) -> Dict[str, Any]:
+    """Compare end-to-end outcomes when Bellman-Opt expands the candidate pool."""
+    if len(opt_records) != len(kg_records) or not kg_records:
+        raise ValueError("Mismatched task record counts in Bellman-Opt comparison.")
+    w_opt = [float(r["W"]) for r in opt_records]
+    w_kg = [float(r["W"]) for r in kg_records]
+    j_opt = [finite_or_none(r.get("J")) for r in opt_records]
+    j_kg = [finite_or_none(r.get("J")) for r in kg_records]
+    n = len(kg_records)
+    return {
+        "n_tasks": n,
+        "W_ratio_kg_global_over_bellman_opt": exact_width_ratio(w_kg, w_opt),
+        "mean_W_bellman_opt": float(np.mean(w_opt)) if all(map(math.isfinite, w_opt)) else None,
+        "mean_W_kg_global": float(np.mean(w_kg)) if all(map(math.isfinite, w_kg)) else None,
+        "delta_J_bellman_opt_minus_kg_global": (
+            float(np.mean(np.asarray(j_opt) - np.asarray(j_kg))) if None not in (*j_opt, *j_kg) else None
+        ),
+        "policy_divergence_rate": sum(
+            opt.get("deployed_sha256") != kg.get("deployed_sha256") for opt, kg in zip(opt_records, kg_records)
+        ) / n,
+    }
+
+
 def _evaluate_exp8_instance(job: Dict[str, Any]) -> Dict[str, Any]:
     enforce_single_thread_env(force=True)
     t_inst = time.perf_counter()
@@ -657,6 +697,7 @@ def _evaluate_exp8_instance(job: Dict[str, Any]) -> Dict[str, Any]:
         max_degree_bound=8,
     )
     pl_sr = StructRowRDPPlanner(pl_kg)
+    pl_sr_opt = StructRowRDPPlanner(pl_kg)
 
     arms_pq: Dict[str, List[Dict[str, Any]]] = {
         TABULAR_RDP: [],
@@ -676,6 +717,8 @@ def _evaluate_exp8_instance(job: Dict[str, Any]) -> Dict[str, Any]:
     for t_idx, (s0, gm) in enumerate(tasks):
         lo_tab = pl_tab.certify_lower_bounds_pair(s0, gm, include_row_kl_bound=True)
         lo_kg = pl_kg.certify_lower_bounds_pair(s0, gm, include_row_kl_bound=True)
+        lo_sr = pl_sr.certify_lower_bounds_pair(s0, gm, include_row_kl_bound=True)
+        lo_sr_opt = pl_sr_opt.certify_lower_bounds_pair(s0, gm, include_row_kl_bound=True)
 
         # 1. Tabular-RDP (PQ 0-rd & FS default)
         r_tab_pq = pl_tab.solve_coarse_spql_policy(
@@ -688,24 +731,24 @@ def _evaluate_exp8_instance(job: Dict[str, Any]) -> Dict[str, Any]:
         # 2. Struct-Row-RDP:
         #    (a) Matched-pool baseline (`polish_rounds=0` in PQ; `improvement_rounds=fs_imp_default` in FS)
         r_sr_pq = pl_sr.solve_coarse_spql_policy(
-            s0, gm, precomputed_lower=lo_kg, include_row_kl_lower=True, polish_rounds=0
+            s0, gm, precomputed_lower=lo_sr, include_row_kl_lower=True, polish_rounds=0
         )
         r_sr_fs = pl_sr.solve_full_resolution_policy(
-            s0, gm, precomputed_lower=lo_kg, include_row_kl_lower=True, improvement_rounds=fs_imp_default
+            s0, gm, precomputed_lower=lo_sr, include_row_kl_lower=True, improvement_rounds=fs_imp_default
         )
         #    (b) Active s-rectangular Bellman-polished baseline (optimizes BOTH pes and MAP anchors!)
-        r_sr_opt_pq = pl_sr.solve_coarse_spql_policy(
+        r_sr_opt_pq = pl_sr_opt.solve_coarse_spql_policy(
             s0,
             gm,
-            precomputed_lower=lo_kg,
+            precomputed_lower=lo_sr_opt,
             include_row_kl_lower=True,
             polish_rounds=1,
             polish_map_anchor=True,
         )
-        r_sr_opt_fs = pl_sr.solve_full_resolution_policy(
+        r_sr_opt_fs = pl_sr_opt.solve_full_resolution_policy(
             s0,
             gm,
-            precomputed_lower=lo_kg,
+            precomputed_lower=lo_sr_opt,
             include_row_kl_lower=True,
             improvement_rounds=fs_imp_default,
             polish_map_anchor=True,
@@ -762,14 +805,14 @@ def _evaluate_exp8_instance(job: Dict[str, Any]) -> Dict[str, Any]:
         "progression_pq_matched": _compute_three_way_progression_metrics(
             arms_pq[TABULAR_RDP], arms_pq[STRUCT_ROW_RDP], arms_pq[KG_GLOBAL]
         ),
-        "progression_pq_bellman_opt": _compute_three_way_progression_metrics(
-            arms_pq[TABULAR_RDP], arms_pq[STRUCT_ROW_RDP_POLISHED], arms_pq[KG_GLOBAL]
+        "bellman_opt_pq_comparison": _compute_bellman_opt_comparison(
+            arms_pq[STRUCT_ROW_RDP_POLISHED], arms_pq[KG_GLOBAL]
         ),
         "progression_fs_matched": _compute_three_way_progression_metrics(
             arms_fs[TABULAR_RDP], arms_fs[STRUCT_ROW_RDP], arms_fs[KG_GLOBAL]
         ),
-        "progression_fs_bellman_opt": _compute_three_way_progression_metrics(
-            arms_fs[TABULAR_RDP], arms_fs[STRUCT_ROW_RDP_POLISHED], arms_fs[KG_GLOBAL]
+        "bellman_opt_fs_comparison": _compute_bellman_opt_comparison(
+            arms_fs[STRUCT_ROW_RDP_POLISHED], arms_fs[KG_GLOBAL]
         ),
         "methods": methods_summary,
         "wall_clock_s": float(time.perf_counter() - t_inst),
@@ -827,9 +870,9 @@ def _aggregate_cohort(inst_results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "trans_witness_passed_networks": int(trans_wit_ok),
         "pooled_methods": pooled_methods,
         "progression_pq_matched": _compute_three_way_progression_metrics(pq_tab, pq_sr, pq_kg),
-        "progression_pq_bellman_opt": _compute_three_way_progression_metrics(pq_tab, pq_sro, pq_kg),
+        "bellman_opt_pq_comparison": _compute_bellman_opt_comparison(pq_sro, pq_kg),
         "progression_fs_matched": _compute_three_way_progression_metrics(fs_tab, fs_sr, fs_kg),
-        "progression_fs_bellman_opt": _compute_three_way_progression_metrics(fs_tab, fs_sro, fs_kg),
+        "bellman_opt_fs_comparison": _compute_bellman_opt_comparison(fs_sro, fs_kg),
         "per_network": list(inst_results),
     }
 
@@ -942,6 +985,8 @@ def format_exp8_markdown(summary: Dict[str, Any]) -> str:
         f"- **Mode**: `{'smoke' if summary['smoke'] else 'full'}` | **Elapsed**: `{_fmt(summary['wall_clock_s'], 2, suffix='s')}`",
         f"- **Zero-Slack Interval Oracle**: **`{summary['zero_slack_violations']}`** violations, **`{summary['undecided_checks']}`** undecided (`{summary['oracle_pass_count']}` checks passed)",
         "",
+        "`U_struct_row` is the frozen `s`-rectangular Bellman-KL upper bound. It uses the row-wise minimum of the Box and KL upper operators, which upper-bounds the Bellman operator over their exact row intersection. Each arm starts with a cold portal cache.",
+        "",
     ]
     cohort_titles = {
         "fulfillment_6hub": "Six-Hub Stochastic Fulfillment Network Suite",
@@ -973,16 +1018,14 @@ def format_exp8_markdown(summary: Dict[str, Any]) -> str:
 
         lines.extend([
             "",
-            "### Three-Way End-to-End Attribution (`Tabular-RDP -> Struct-Row-RDP -> KG-Global`)",
+            "### Matched-Pool Attribution (`Tabular-RDP -> Struct-Row-RDP (Matched) -> KG-Global`)",
             "",
             "| Progression Arm | `W(SR)/W(Tab)` | `W(KG)/W(SR)` | `W(KG)/W(Tab)` | Prior Gain (`Share`) | Coupling Gain (`Share`) | Coupling `%` vs SR | Policy Div. Rate | `ΔJ (SR - KG)` |",
             "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ])
         for p_lbl, pk in (
             ("PQ (Matched 0-rd)", "progression_pq_matched"),
-            ("PQ (Bellman-Opt SR)", "progression_pq_bellman_opt"),
             ("FS (Matched)", "progression_fs_matched"),
-            ("FS (Bellman-Opt SR)", "progression_fs_bellman_opt"),
         ):
             pr = c_data[pk]
             lines.append(
@@ -994,6 +1037,23 @@ def format_exp8_markdown(summary: Dict[str, Any]) -> str:
                 f"**{_fmt(pr['occupancy_coupling_pct_width_reduction_vs_struct_row'], 2, suffix='%')}** | "
                 f"{_fmt(pr['policy_divergence_rate'], 1, scale=100.0, suffix='%')} | "
                 f"{_fmt(pr['delta_J_struct_row_minus_kg_global'], 3)} |"
+            )
+        lines.extend([
+            "",
+            "### Bellman-Opt Comparison (`Struct-Row-RDP (Bellman-Opt)` vs `KG-Global`)",
+            "",
+            "Bellman-Opt expands the candidate pool by applying `s`-rectangular polishing to both anchors. Differences reflect candidate generation as well as upper-bound evaluation.",
+            "",
+            "| Synthesis | Mean `W(Bellman-Opt)` | Mean `W(KG)` | `W(KG)/W(Bellman-Opt)` | Policy Divergence | `ΔJ (Bellman-Opt - KG)` |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for mode in ("pq", "fs"):
+            comp = c_data[f"bellman_opt_{mode}_comparison"]
+            lines.append(
+                f"| {mode.upper()} | {_fmt(comp['mean_W_bellman_opt'], 3)} | {_fmt(comp['mean_W_kg_global'], 3)} | "
+                f"{_fmt(comp['W_ratio_kg_global_over_bellman_opt'], 4)} | "
+                f"{_fmt(comp['policy_divergence_rate'], 1, scale=100.0, suffix='%')} | "
+                f"{_fmt(comp['delta_J_bellman_opt_minus_kg_global'], 3)} |"
             )
         lines.append("")
     return "\n".join(lines)

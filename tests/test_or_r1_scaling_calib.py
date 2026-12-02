@@ -1,4 +1,4 @@
-"""Unit, Prefix-Nesting, Floor-Attribution, Zero-Leakage, GoF-Fallback, Resumability,
+"""Unit, Prefix-Nesting, Certified Upper-Bound, Zero-Leakage, GoF-Fallback, Resumability,
 and Zero-Slack Interval Oracle Tests for Workstream 2 (`exp5_sample_scaling` & `exp7_nonoracle_calibration`)
 (`tests/test_or_r1_scaling_calib.py`).
 """
@@ -47,15 +47,17 @@ def test_exp5_nested_prefix_trajectory_invariance():
     ds_t1 = collect_chronological_split_passive(
         env, total_steps=8_000, prefix_frac=0.50, episode_len=ep_len, seed=traj_seed
     ).full_dataset
-    ds_t2 = collect_chronological_split_passive(
+    split_t2 = collect_chronological_split_passive(
         env, total_steps=16_000, prefix_frac=0.50, episode_len=ep_len, seed=traj_seed
-    ).full_dataset
+    )
+    prefix_t2 = split_t2.warmup_dataset
 
     assert int(np.sum(ds_t1.visit_counts)) == 8_000
-    assert int(np.sum(ds_t2.visit_counts)) == 16_000
-    assert np.all(ds_t1.visit_counts <= ds_t2.visit_counts)
-    diff_trans = (ds_t2.trans_counts - ds_t1.trans_counts).tocsr()
-    assert np.all(diff_trans.data >= 0.0)
+    assert int(np.sum(split_t2.full_dataset.visit_counts)) == 16_000
+    assert prefix_t2.total_steps == ds_t1.total_steps
+    assert (prefix_t2.trans_counts != ds_t1.trans_counts).nnz == 0
+    np.testing.assert_array_equal(prefix_t2.visit_counts, ds_t1.visit_counts)
+    np.testing.assert_array_equal(prefix_t2.cost_sums, ds_t1.cost_sums)
 
 
 @pytest.mark.parametrize(
@@ -121,6 +123,7 @@ def test_exp7_zero_oracle_and_zero_suffix_leakage_invariance():
         known_support_csr=sup_true,
         n_cost_basis=scaled_ref["n_cost_basis"],
         B_q=scaled_ref["B_q_hat"],
+        eps_trunc_q=scaled_ref["eps_trunc_q_hat"],
         B_theta=scaled_ref["B_theta_hat"],
         eps_logit_inf=scaled_ref["eps_logit_hat"],
     )
@@ -147,6 +150,7 @@ def test_exp7_zero_oracle_and_zero_suffix_leakage_invariance():
         known_support_csr=sup_true,
         n_cost_basis=scaled_poisoned["n_cost_basis"],
         B_q=scaled_poisoned["B_q_hat"],
+        eps_trunc_q=scaled_poisoned["eps_trunc_q_hat"],
         B_theta=scaled_poisoned["B_theta_hat"],
         eps_logit_inf=scaled_poisoned["eps_logit_hat"],
     )
@@ -166,8 +170,15 @@ def test_exp7_zero_oracle_and_zero_suffix_leakage_invariance():
         support_track="known_local_support",
         known_support_csr=sup_true,
     )
-    for k in ("n_cost_basis_selected", "B_q_raw", "B_theta_raw", "eps_logit_raw", "prefix_roughness_warning"):
+    for k in ("n_cost_basis_selected", "B_q_raw", "eps_trunc_q_raw", "B_theta_raw", "eps_logit_raw", "prefix_roughness_warning"):
         assert cal_after_suffix_tamper[k] == cal_ref[k]
+
+
+def test_exp7_kappa_keys_round_trip_without_collisions():
+    kappas = (1.251, 1.254, 1.5, float(np.nextafter(1.5, np.inf)))
+    keys = [exp7._kappa_key(kappa) for kappa in kappas]
+    assert len(set(keys)) == len(kappas)
+    assert tuple(float(key.removeprefix("kappa_")) for key in keys) == kappas
 
 
 def test_exp5_smoke_cli_zero_slack_and_checkpoint_resume(tmp_path: Path):
@@ -183,28 +194,45 @@ def test_exp5_smoke_cli_zero_slack_and_checkpoint_resume(tmp_path: Path):
     assert summary["zero_slack_violations"] == 0
     assert summary["undecided_checks"] == 0
     assert summary["all_zero_slack_verified"] is True
+    assert summary["all_witnesses_passed"] is True
+    assert summary["all_verified"] is True
     assert summary["resumed_jobs_from_checkpoint"] == 0
 
-    # Statistical uncertainty shrinks strictly from T=25k -> T=60k on both domains
+    # The coupled upper is the outward-rounded sum of the verifier's reported terms.
     for dom_key in exp5.VALID_DOMAINS:
         dom = summary["domains"][dom_key]
-        t0, t1 = str(dom["T_grid"][0]), str(dom["T_grid"][1])
         cfg_d = dom["configs"]["kg2a_p16_eps028"]
-        stat0 = cfg_d["by_T"][t0]["full_res"]["summary"]["mean_total_statistical_uncertainty_hi"]
-        stat1 = cfg_d["by_T"][t1]["full_res"]["summary"]["mean_total_statistical_uncertainty_hi"]
-        assert stat0 is not None and stat1 is not None and stat1 < stat0
+        full = cfg_d["by_T"][str(dom["T_grid"][-1])]["full_res"]
+        for task in full["tasks"]:
+            terms = [task[key] for key in exp5.GLOBAL_UPPER_FIELDS if key != "sum_nu"]
+            term_total = math.fsum(terms)
+            assert term_total <= task["U_global"] <= term_total + 4 * math.ulp(term_total)
+            assert task["sum_nu"] > 0.0 and task["mis_kl_hi"] > 0.0
+        for key in exp5.GLOBAL_UPPER_FIELDS:
+            assert full["summary"][f"mean_{key}"] == np.mean([task[key] for task in full["tasks"]])
+            assert key in md_path.read_text(encoding="utf-8")
 
-        # Exact floor is positive and bounded by certified direct floor on full-coupled Track 2A
-        fl_exact = cfg_d["by_T"][t1]["full_res"]["summary"]["mean_exact_irreducible_logit_floor"]
-        fl_cert = cfg_d["by_T"][t1]["full_res"]["summary"]["mean_certified_direct_logit_floor_hi"]
-        assert fl_exact is not None and fl_cert is not None and 0.0 < fl_exact <= fl_cert + 1e-9
+    # Resume matching checkpoints, recompute all mismatches, and gate on the failed witness.
+    checkpoint_dir = out_dir / "checkpoints_exp5"
+    checkpoint_files = sorted(checkpoint_dir.glob("*.json"))
+    mismatch_fields = ("source_sha256", "full_dataset_sha256", "job_spec_sha256")
+    for path, field in zip(checkpoint_files[:3], mismatch_fields):
+        cached = json.loads(path.read_text(encoding="utf-8"))
+        cached[field] = "stale"
+        path.write_text(json.dumps(cached), encoding="utf-8")
+    failed_witness_file = checkpoint_files[3]
+    cached = json.loads(failed_witness_file.read_text(encoding="utf-8"))
+    assert cached["post_seal_witnesses"]["cost_contract"]["passed"]
+    cached["post_seal_witnesses"]["cost_contract"]["passed"] = False
+    failed_witness_file.write_text(json.dumps(cached), encoding="utf-8")
 
-    # Second run resumes 100% of jobs from disk checkpoints
-    rc2 = exp5.main(["--smoke", "--out-dir", str(out_dir), "--workers", "2"])
-    assert rc2 == 0
+    rc2 = exp5.main(["--smoke", "--out-dir", str(out_dir), "--workers", "8"])
+    assert rc2 == 1
     summary2 = json.loads(json_path.read_text(encoding="utf-8"))
-    assert summary2["resumed_jobs_from_checkpoint"] == summary2["total_jobs"]
-    assert summary2["zero_slack_violations"] == 0
+    assert summary2["resumed_jobs_from_checkpoint"] == summary2["total_jobs"] - len(mismatch_fields)
+    assert summary2["all_zero_slack_verified"] is True
+    assert summary2["all_witnesses_passed"] is False
+    assert summary2["all_verified"] is False
 
 
 def test_exp7_smoke_cli_witnesses_cliff_fallback_and_resume(tmp_path: Path):
@@ -220,34 +248,71 @@ def test_exp7_smoke_cli_witnesses_cliff_fallback_and_resume(tmp_path: Path):
     assert summary["zero_slack_violations"] == 0
     assert summary["undecided_checks"] == 0
     assert summary["all_zero_slack_verified"] is True
+    assert tuple(summary["kappas"]) == exp7.DEFAULT_KAPPAS == (1.25, 1.50, 2.00)
+    assert summary["calibration_guarantee_scope"] == (
+        "empirical_prefix_heuristic_conditional_on_calibrated_prior_plus_gof_guard"
+    )
 
     # Smooth environments pass true structural witnesses and GoF without fallback
     for smooth_key in (exp7.SMOOTH_3D_ENV, exp7.FULFILLMENT_ENV):
         ed = summary["environments"][smooth_key]
-        assert ed["prefix_calibration_raw"][exp7.TRACK_2A]["prefix_roughness_warning"] is False
-        for kap_str in ("1.50", "2.00"):
-            t2a = ed["calibrated_by_kappa"][kap_str][exp7.TRACK_2A]
+        prefix = ed["prefix_calibration_raw"][exp7.TRACK_2A]
+        assert prefix["prefix_roughness_warning"] is False
+        for kappa in exp7.DEFAULT_KAPPAS:
+            arms = ed["calibrated_by_kappa"][exp7._kappa_key(kappa)]
+            t2a = arms[exp7.TRACK_2A]
             assert t2a["cost_gof_fallback"] is False
             assert t2a["trans_gof_fallback"] is False
             assert t2a["post_seal_witnesses"]["cost_contract"]["passed"] is True
             assert t2a["post_seal_witnesses"]["transition_contract"]["passed"] is True
+            assert arms["pass_rates"]["empirical_witness_pass_rate"] == 1.0
+            assert arms["pass_rates"]["gof_pass_rate"] == 1.0
+            assert arms["pass_rates"]["zero_slack_oracle_pass_rate"] == 1.0
+            assert t2a["effective_config"]["eps_trunc_q"] == t2a["calibrated_hyperparameters"]["eps_trunc_q_hat"]
+            assert 0.0 < t2a["effective_config"]["eps_trunc_q"] == min(
+                kappa * prefix["eps_trunc_q_raw"], prefix["eps_trunc_q_smooth_ceiling"]
+            )
             assert math.isfinite(t2a["W_ratio_coarse_vs_tabular_100pct_T"])
             assert t2a["W_ratio_coarse_vs_tabular_100pct_T"] < 0.75
 
     # Adversarial cliff flags prefix roughness AND triggers GoF tabular fallback with 0 violations
     cliff_ed = summary["environments"][exp7.CLIFF_ENV]
     assert cliff_ed["prefix_calibration_raw"][exp7.TRACK_2A]["prefix_roughness_warning"] is True
-    for kap_str in ("1.50", "2.00"):
+    for kappa in exp7.DEFAULT_KAPPAS:
+        arms = cliff_ed["calibrated_by_kappa"][exp7._kappa_key(kappa)]
+        assert arms["pass_rates"]["empirical_witness_pass_rate"] == 0.0
+        assert arms["pass_rates"]["gof_pass_rate"] == 0.0
+        assert arms["pass_rates"]["zero_slack_oracle_pass_rate"] == 1.0
         for tr_key in (exp7.TRACK_2A, exp7.TRACK_2B):
-            td = cliff_ed["calibrated_by_kappa"][kap_str][tr_key]
+            td = arms[tr_key]
             assert td["cost_gof_fallback"] is True
             assert td["trans_gof_fallback"] is True
             assert td["coarse_spql"]["summary"]["zero_slack_violations"] == 0
             assert td["full_res"]["summary"]["zero_slack_violations"] == 0
 
-    # Second run resumes all 27 planner arm jobs from checkpoints
-    rc2 = exp7.main(["--smoke", "--out-dir", str(out_dir), "--workers", "2"])
+    # Tamper with both checkpoint phases and each kind of arm provenance.
+    checkpoint_dir = out_dir / "checkpoints_exp7"
+    prefix_file = checkpoint_dir / f"prefix__{exp7.CLIFF_ENV}.json"
+    prefix_checkpoint = json.loads(prefix_file.read_text(encoding="utf-8"))
+    changed_prefix_checkpoint = {**prefix_checkpoint, "source_sha256": "stale"}
+    prefix_file.write_text(json.dumps(changed_prefix_checkpoint), encoding="utf-8")
+
+    arm_files = sorted(checkpoint_dir.glob(f"arm__{exp7.CLIFF_ENV}__*.json"))
+    digest_paths = (
+        ("source_sha256",), ("job_spec_sha256",),
+        ("dataset_digests", "prefix_dataset_sha256"),
+        ("dataset_digests", "suffix_dataset_sha256"),
+    )
+    for path, field_path in zip(arm_files, digest_paths):
+        cached = json.loads(path.read_text(encoding="utf-8"))
+        fields = cached if len(field_path) == 1 else cached[field_path[0]]
+        fields[field_path[-1]] = "stale"
+        path.write_text(json.dumps(cached), encoding="utf-8")
+
+    rc2 = exp7.main(["--smoke", "--out-dir", str(out_dir), "--workers", "8"])
     assert rc2 == 0
     summary2 = json.loads(json_path.read_text(encoding="utf-8"))
-    assert summary2["resumed_arm_jobs_from_checkpoint"] == summary2["total_arm_jobs"] == 27
+    assert summary2["total_arm_jobs"] == 33
+    assert summary2["resumed_arm_jobs_from_checkpoint"] == summary2["total_arm_jobs"] - len(digest_paths)
+    assert summary2["environments"][exp7.CLIFF_ENV]["loaded_from_checkpoint"] is False
     assert summary2["zero_slack_violations"] == 0

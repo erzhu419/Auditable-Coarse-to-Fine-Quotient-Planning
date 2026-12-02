@@ -1,5 +1,5 @@
 """Experiment 5 (`exp5_sample_scaling`, Frontier 1B):
-Sample-Size Convergence `W(T) -> 0` & Irreducible Floor Attribution.
+Sample-Size Convergence and Certified Upper-Bound Terms.
 
 Charts finite-sample certificate convergence across trajectory budgets `T` on:
   1. `fulfillment_seed_7000`: Multi-Hub Stochastic Fulfillment & Consolidation SSP (`seed = 7000`, `N = 2,593`)
@@ -13,8 +13,9 @@ Charts finite-sample certificate convergence across trajectory budgets `T` on:
 At every `(domain, config, T)`, records:
   - Certified endpoints `L`, `J`, `U`, `U_global`, `U_struct_row`, `U_tabular_row`, `W`, `W / V*`, `(U - J) / V*`;
   - Threshold crossing rates for `W / V* < {50%, 25%, 15%}` and `(U - J) / V* < {25%, 15%, 10%}`;
-  - Exact additive decomposition separating `O(T^{-1/2})` statistical uncertainty from the irreducible
-    logit-misspecification floor `2 * lam * eps_logit * <nu^pi, 1>` and Nystrom cost tail;
+  - Certified global upper-bound terms, including the direct logit-misspecification allowance `mis_kl_hi`
+    and certified occupancy total `sum_nu`;
+  - A matched multi-resolution ladder refining `(p_cost, p_drift, B_theta, eps_logit_inf)` jointly;
   - 100% post-seal zero-slack interval oracle checks (`0` violations, `0` undecided) and true structural witnesses;
   - Atomic per-job checkpoints under `<out_dir>/checkpoints/` for resumable 128-core cluster execution.
 """
@@ -34,9 +35,7 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-import scipy.linalg as la
 import scipy.sparse as sp
-import scipy.sparse.linalg as spla
 
 from green_response.core import enforce_single_thread_env
 from learned_portal_phase3.kriging_green_certificates import (
@@ -45,19 +44,8 @@ from learned_portal_phase3.kriging_green_certificates import (
 from learned_portal_phase3.kriging_green_certificates.basis_and_priors import (
     collect_chronological_split_passive,
 )
-from learned_portal_phase3.kriging_green_certificates.kriging_cost_certificate import (
-    KrigingCostCertificate,
-    _gram_action_error_hi,
-    _leverage_hi,
-    _nonnegative_dot_hi,
-    _scaled_row_l2_hi,
-    _weighted_l2_hi,
-)
 from learned_portal_phase3.kriging_green_certificates.multistep_certificates_and_spql import (
     _dataset_sha256,
-    _reachable_policy_rows,
-    deserialize_policy_csr,
-    serialize_policy_csr,
 )
 from learned_portal_phase3.or_supplementary.exp2_or_fulfillment_network import (
     build_multi_hub_fulfillment_ssp,
@@ -65,7 +53,6 @@ from learned_portal_phase3.or_supplementary.exp2_or_fulfillment_network import (
 )
 from learned_portal_phase3.or_supplementary.oracle_and_utils import (
     ROOT,
-    _finite_claim,
     _fmt,
     exact_width_ratio,
     finite_or_none,
@@ -79,11 +66,7 @@ from learned_portal_phase3.or_supplementary.oracle_and_utils import (
     write_text_atomic,
 )
 from learned_portal_phase3.spql_core import (
-    ETA_SUB_F64,
-    U_MACH_F64,
     UnknownDiscreteKLEnv,
-    _up1,
-    _up2,
     build_curved_3d_cave_env,
     sample_unseen_goal_tasks,
 )
@@ -221,176 +204,18 @@ def _build_domain_problem(
     return env, sup_true, tasks, traj_seed, episode_len
 
 
-def _compute_exact_policy_expected_steps(
-    true_support_csr: sp.csr_matrix,
-    pi_ext_csr: Optional[sp.csr_matrix],
-    gm: np.ndarray,
-    s0: int,
-) -> Optional[float]:
-    """Compute `<nu^pi, 1>` (expected transient steps to absorption under `pi`) directly from `(Pi_ext_csr, gm)`."""
-    if bool(gm[s0]):
-        return 0.0
-    if pi_ext_csr is None:
-        return None
-    sealed = serialize_policy_csr(pi_ext_csr)
-    pi_chk = deserialize_policy_csr(sealed)
-    reached = _reachable_policy_rows(pi_chk, true_support_csr, gm, s0)
-    if reached is None:
-        return None
-    states, rows = reached
-    if len(states) == 0:
-        return 0.0
-    row_sums = np.asarray(rows.sum(axis=1)).ravel()
-    if np.any(row_sums <= 0.0) or np.any(~np.isfinite(row_sums)):
-        return None
-    rows_norm = (sp.diags(1.0 / row_sums) @ rows).tocsr()
-    pi_rr = rows_norm[:, states].tocsr()
-    sys_mat = (sp.eye(len(states), format="csc") - pi_rr.tocsc()).tocsc()
-    try:
-        lu = spla.splu(sys_mat)
-        t_vec = lu.solve(np.ones(len(states), dtype=float))
-    except (RuntimeError, ValueError, np.linalg.LinAlgError):
-        return None
-    if not np.all(np.isfinite(t_vec)):
-        return None
-    loc = int(np.searchsorted(states, s0))
-    return max(0.0, float(t_vec[loc]))
-
-
-def _decompose_cost_terms_for_policy(
-    cost_cert: Optional[KrigingCostCertificate],
-    pi_ext_csr: Optional[sp.csr_matrix],
-    true_support_csr: sp.csr_matrix,
-    gm: np.ndarray,
-    s0: int,
-) -> Dict[str, Optional[float]]:
-    """Decompose `_coupled_cost_functional_hi` into nominal cost, O(T^{-1/2}) statistical+ridge uncertainty,
-    and the irreducible Nystrom basis tail `<nu^pi, B_q * tau_nys>` read-only.
-    """
-    empty = {
-        "cost_nominal_mean_hi": None,
-        "cost_stat_noise_hi": None,
-        "cost_ridge_bias_hi": None,
-        "cost_stat_total_hi": None,
-        "cost_nystrom_floor_hi": None,
-    }
-    if bool(gm[s0]):
-        return {k: 0.0 for k in empty}
-    if (
-        cost_cert is None
-        or (not cost_cert.gof_passed)
-        or cost_cert.Psi_basis is None
-        or cost_cert.V_hat is None
-        or pi_ext_csr is None
-    ):
-        return empty
-
-    reached = _reachable_policy_rows(deserialize_policy_csr(serialize_policy_csr(pi_ext_csr)), true_support_csr, gm, s0)
-    if reached is None:
-        return empty
-    states_r, rows = reached
-    n_r = len(states_r)
-    if n_r == 0:
-        return {k: 0.0 for k in empty}
-
-    row_sums = np.asarray(rows.sum(axis=1)).ravel()
-    rows_norm = (sp.diags(1.0 / row_sums) @ rows).tocsr()
-    pi_rr = rows_norm[:, states_r].tocsr()
-    e_s0 = np.zeros(n_r, dtype=float)
-    e_s0[int(np.searchsorted(states_r, s0))] = 1.0
-    try:
-        lu = spla.splu((sp.eye(n_r, format="csc") - pi_rr.tocsc()).tocsc())
-        nu_hat = np.maximum(0.0, lu.solve(e_s0, trans="T"))
-    except (RuntimeError, ValueError, np.linalg.LinAlgError):
-        return empty
-    if not np.all(np.isfinite(nu_hat)):
-        return empty
-
-    Psi_all = cost_cert.Psi_basis
-    p = Psi_all.shape[1]
-    Psi_r = Psi_all[states_r]
-    u_nu = Psi_r.T @ nu_hat
-    u_err = (n_r + 4.0) * U_MACH_F64 * _nonnegative_dot_hi(np.abs(Psi_r.T) @ nu_hat, n_r) + (n_r + 1.0) * ETA_SUB_F64
-    try:
-        factor = la.cho_factor(cost_cert.V_hat)
-        z_nu = la.cho_solve(factor, u_nu)
-    except la.LinAlgError:
-        return empty
-    if not np.all(np.isfinite(z_nu)):
-        return empty
-
-    q_sum = cost_cert.q_mid * float(np.sum(nu_hat))
-    zb_raw = float(z_nu @ cost_cert.b_T)
-    mean_nom = q_sum + zb_raw
-
-    v_cnt = cost_cert.visit_counts
-    vis_idx = np.flatnonzero(v_cnt > 0)
-    n_vis = v_cnt[vis_idx].astype(float)
-    Psi_vis = Psi_all[vis_idx]
-    kz_vis = Psi_vis @ z_nu
-    kz_err = (p + 4.0) * U_MACH_F64 * _nonnegative_dot_hi(np.abs(Psi_vis) @ np.abs(z_nu), p) + (p + 1.0) * ETA_SUB_F64
-    abs_kz_hi = np.nextafter(np.abs(kz_vis) + kz_err, np.inf)
-    lev_nu_hi = float(_leverage_hi(_scaled_row_l2_hi(z_nu), _weighted_l2_hi(abs_kz_hi, n_vis), cost_cert.lam_reg))
-    noise_hi = _up2(cost_cert.beta_noise_hi * lev_nu_hi)
-
-    bias = u_nu - cost_cert.G_hat @ z_nu
-    bias_err = np.nextafter(u_err + _gram_action_error_hi(cost_cert.abs_G, z_nu, len(vis_idx)), np.inf)
-    bias_hi = _up2(
-        cost_cert.B_q
-        * _up2(float(_scaled_row_l2_hi(bias)) * (1.0 + 4.0 * U_MACH_F64) + float(_scaled_row_l2_hi(bias_err)))
-    )
-
-    eps_vec = cost_cert.eps_vec
-    trunc_hi = 0.0
-    if eps_vec is not None and np.any(eps_vec > 0.0):
-        raw_coeff = n_vis * kz_vis
-        coeff_signed = np.zeros(cost_cert.n_states, dtype=float)
-        coeff_signed[vis_idx] = -raw_coeff
-        coeff_signed[states_r] += nu_hat
-        coeff_pad = np.zeros(cost_cert.n_states, dtype=float)
-        coeff_pad[vis_idx] = np.nextafter(
-            np.nextafter(n_vis * kz_err, np.inf) + 4.0 * U_MACH_F64 * np.abs(raw_coeff) + 2.0 * ETA_SUB_F64, np.inf
-        )
-        coeff_hi = np.nextafter(np.abs(coeff_signed) * (1.0 + 4.0 * U_MACH_F64) + coeff_pad + ETA_SUB_F64, np.inf)
-        trunc_l1 = float(_nonnegative_dot_hi(coeff_hi @ eps_vec, cost_cert.n_states))
-        l2_tr_vis = float(_weighted_l2_hi(eps_vec[vis_idx], n_vis))
-        trunc_cs = float(_up2(_nonnegative_dot_hi(nu_hat @ eps_vec[states_r], n_r) + _up1(lev_nu_hi * l2_tr_vis)))
-        trunc_hi = min(trunc_l1, trunc_cs)
-
-    return {
-        "cost_nominal_mean_hi": finite_or_none(mean_nom),
-        "cost_stat_noise_hi": finite_or_none(noise_hi),
-        "cost_ridge_bias_hi": finite_or_none(bias_hi),
-        "cost_stat_total_hi": finite_or_none(noise_hi + bias_hi),
-        "cost_nystrom_floor_hi": finite_or_none(trunc_hi),
-    }
-
-
-def _transition_stat_radius_fraction(planner: KrigingGreenSPQLPlanner) -> float:
-    """Compute `R_stat / R_total in [0, 1]`, separating pure zero-misspecification Ville radius
-    `tau_stat = log(1/delta_b) + 0.5 * logdet_hub + 0.5 * B_theta^2` from Robbins misspecification drift.
-    """
-    tc = planner.trans_cert
-    if tc is None or (not tc.gof_passed) or not math.isfinite(tc.ellipsoid_radius_R) or tc.ellipsoid_radius_R <= 0.0:
-        return 1.0
-    delta_b = (0.80 * tc.delta_kg) if tc.eps_logit_inf > 0.0 else tc.delta_kg
-    tau_stat = math.log(1.0 / delta_b) + 0.5 * tc.logdet_hub_hi + 0.5 * (tc.B_theta ** 2)
-    if not math.isfinite(tau_stat) or not math.isfinite(tc.tau_bar_hi) or tc.tau_bar_hi <= 0.0:
-        return 1.0
-    return float(min(1.0, max(0.0, math.sqrt(max(0.0, tau_stat) / tc.tau_bar_hi))))
+# Fields returned by the frozen global upper-bound verifier for its selected policy.
+GLOBAL_UPPER_FIELDS = (
+    "q_global_hi", "nom_kl_hi", "term1_kl_hi", "term2_kl_hi", "mis_kl_hi",
+    "unobs_kl_hi", "tabular_kl_hi", "occupancy_error_hi", "sum_nu",
+)
 
 
 def _augment_task_scaling_record(
-    env: UnknownDiscreteKLEnv,
-    true_support_csr: sp.csr_matrix,
-    planner: KrigingGreenSPQLPlanner,
-    r_stat_frac: float,
-    s0: int,
-    gm: np.ndarray,
     raw_res: Dict[str, Any],
     ver_rec: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """Attach relative width ratios and exact statistical vs. irreducible floor attribution to a verified task."""
+    """Attach relative widths and the verifier's certified global upper-bound terms."""
     v_star = ver_rec.get("V_star")
     w_val = ver_rec.get("W")
     u_minus_j = ver_rec.get("U_minus_J")
@@ -411,60 +236,13 @@ def _augment_task_scaling_record(
     sel_cand = str(raw_res.get("selected_candidate", ""))
     sel_info = raw_res.get("info_map", {}) if sel_cand == "map" else raw_res.get("info_row", {})
 
-    eps_logit = float(planner.trans_cert.eps_logit_inf) if planner.trans_cert is not None else 0.0
-    exp_steps = _compute_exact_policy_expected_steps(true_support_csr, raw_res.get("Pi_ext_csr"), gm, s0)
-    exact_logit_floor = (
-        2.0 * float(env.lam) * eps_logit * exp_steps if exp_steps is not None else None
-    )
-
-    q_glob = finite_or_none(sel_info.get("q_global_hi"))
-    nom_kl = finite_or_none(sel_info.get("nom_kl_hi"))
-    t1_kl = finite_or_none(sel_info.get("term1_kl_hi"))
-    t2_kl = finite_or_none(sel_info.get("term2_kl_hi"))
-    mis_kl = finite_or_none(sel_info.get("mis_kl_hi"))
-    sum_nu_cert = finite_or_none(sel_info.get("sum_nu"))
-
-    cost_parts = _decompose_cost_terms_for_policy(
-        planner.cost_cert, raw_res.get("Pi_ext_csr"), true_support_csr, gm, s0
-    )
-
-    if t1_kl is not None and t2_kl is not None:
-        trans_stat_hi = r_stat_frac * t1_kl + (r_stat_frac ** 2) * t2_kl
-        trans_indirect_mis_hi = max(0.0, (t1_kl + t2_kl) - trans_stat_hi)
-    else:
-        trans_stat_hi = None
-        trans_indirect_mis_hi = None
-
-    c_stat = cost_parts["cost_stat_total_hi"]
-    c_floor = cost_parts["cost_nystrom_floor_hi"]
-    tot_stat_unc = (c_stat + trans_stat_hi) if (c_stat is not None and trans_stat_hi is not None) else None
-    tot_irred_floor = (
-        c_floor + (mis_kl or 0.0) + (trans_indirect_mis_hi or 0.0)
-        if (c_floor is not None and mis_kl is not None and trans_indirect_mis_hi is not None)
-        else None
-    )
-
-    out = dict(ver_rec)
-    out.update({
+    return {
+        **ver_rec,
         "W_over_V_star": w_over_v,
         "U_minus_J_over_V_star": uj_over_v,
         "V_star_minus_L_over_V_star": vl_over_v,
-        "expected_hitting_steps_pi": exp_steps,
-        "certified_sum_nu": sum_nu_cert,
-        "eps_logit_declared": eps_logit,
-        "exact_irreducible_logit_floor": exact_logit_floor,
-        "certified_direct_logit_floor_hi": mis_kl,
-        "q_global_hi": q_glob,
-        "nom_kl_hi": nom_kl,
-        "term1_kl_hi": t1_kl,
-        "term2_kl_hi": t2_kl,
-        "trans_stat_uncertainty_hi": trans_stat_hi,
-        "trans_indirect_mis_ellipsoid_hi": trans_indirect_mis_hi,
-        **cost_parts,
-        "total_statistical_uncertainty_hi": tot_stat_unc,
-        "total_irreducible_floor_hi": tot_irred_floor,
-    })
-    return out
+        **{key: finite_or_none(sel_info.get(key)) for key in GLOBAL_UPPER_FIELDS},
+    }
 
 
 def _summarize_scaling_records(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
@@ -508,18 +286,7 @@ def _summarize_scaling_records(records: Sequence[Dict[str, Any]]) -> Dict[str, A
         "frac_U_minus_J_over_V_star_lt_25pct": float(sum(1 for x in uj_ratios if x < 0.25) / n) if len(uj_ratios) == n else None,
         "frac_U_minus_J_over_V_star_lt_15pct": float(sum(1 for x in uj_ratios if x < 0.15) / n) if len(uj_ratios) == n else None,
         "frac_U_minus_J_over_V_star_lt_10pct": float(sum(1 for x in uj_ratios if x < 0.10) / n) if len(uj_ratios) == n else None,
-        "mean_expected_hitting_steps_pi": _mean_opt("expected_hitting_steps_pi"),
-        "mean_certified_sum_nu": _mean_opt("certified_sum_nu"),
-        "mean_exact_irreducible_logit_floor": _mean_opt("exact_irreducible_logit_floor"),
-        "mean_certified_direct_logit_floor_hi": _mean_opt("certified_direct_logit_floor_hi"),
-        "mean_cost_stat_total_hi": _mean_opt("cost_stat_total_hi"),
-        "mean_cost_nystrom_floor_hi": _mean_opt("cost_nystrom_floor_hi"),
-        "mean_term1_kl_hi": _mean_opt("term1_kl_hi"),
-        "mean_term2_kl_hi": _mean_opt("term2_kl_hi"),
-        "mean_trans_stat_uncertainty_hi": _mean_opt("trans_stat_uncertainty_hi"),
-        "mean_trans_indirect_mis_ellipsoid_hi": _mean_opt("trans_indirect_mis_ellipsoid_hi"),
-        "mean_total_statistical_uncertainty_hi": _mean_opt("total_statistical_uncertainty_hi"),
-        "mean_total_irreducible_floor_hi": _mean_opt("total_irreducible_floor_hi"),
+        **{f"mean_{key}": _mean_opt(key) for key in GLOBAL_UPPER_FIELDS},
     })
     return base
 
@@ -529,13 +296,11 @@ def _job_spec_digest(job: Dict[str, Any]) -> str:
         "domain_key": job["domain_key"],
         "smoke": bool(job["smoke"]),
         "steps": int(job["steps"]),
-        "config_key": job["config"]["config_key"],
-        "regime": job["config"]["regime"],
-        "planner_kwargs": job["config"]["planner_kwargs"],
+        "config": job["config"],
         "delta": float(job["delta"]),
         "eps_tol": float(job["eps_tol"]),
     }
-    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode("utf-8")).hexdigest()
 
 
 def _evaluate_exp5_job(job: Dict[str, Any]) -> Dict[str, Any]:
@@ -546,19 +311,6 @@ def _evaluate_exp5_job(job: Dict[str, Any]) -> Dict[str, Any]:
     resume = bool(job.get("resume", True))
     job_id = f"{job['domain_key']}__{job['config']['config_key']}__T{int(job['steps'])}"
     ckpt_path = Path(ckpt_dir_str) / f"{job_id}.json" if ckpt_dir_str else None
-
-    if resume and ckpt_path is not None and ckpt_path.is_file():
-        try:
-            cached = json.loads(ckpt_path.read_text(encoding="utf-8"))
-            if (
-                cached.get("job_spec_sha256") == spec_sha
-                and cached.get("zero_slack_violations") == 0
-                and cached.get("undecided_checks") == 0
-            ):
-                cached["loaded_from_checkpoint"] = True
-                return cached
-        except (OSError, ValueError, KeyError):
-            pass
 
     t_job = time.perf_counter()
     domain_key = str(job["domain_key"])
@@ -573,6 +325,25 @@ def _evaluate_exp5_job(job: Dict[str, Any]) -> Dict[str, Any]:
         env, total_steps=steps, prefix_frac=0.50, episode_len=episode_len, seed=traj_seed
     )
     ds_full = split.full_dataset
+    binding = {
+        "source_sha256": sha256_file(Path(__file__).resolve()),
+        "full_dataset_sha256": _dataset_sha256(ds_full),
+        "job_spec_sha256": spec_sha,
+    }
+
+    if resume and ckpt_path is not None and ckpt_path.is_file():
+        try:
+            cached = json.loads(ckpt_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(cached, dict)
+                and all(cached.get(key) == digest for key, digest in binding.items())
+                and cached.get("zero_slack_violations") == 0
+                and cached.get("undecided_checks") == 0
+            ):
+                cached["loaded_from_checkpoint"] = True
+                return cached
+        except (OSError, ValueError, KeyError):
+            pass
 
     is_tabular = str(cfg["regime"]).startswith("regime_0_tabular")
     pl = KrigingGreenSPQLPlanner(
@@ -586,7 +357,6 @@ def _evaluate_exp5_job(job: Dict[str, Any]) -> Dict[str, Any]:
         **cfg["planner_kwargs"],
     )
 
-    r_stat_frac = _transition_stat_radius_fraction(pl)
     coarse_recs: List[Dict[str, Any]] = []
     full_recs: List[Dict[str, Any]] = []
     v_star_cache: Dict[int, Tuple[Any, Any]] = {}
@@ -605,8 +375,8 @@ def _evaluate_exp5_job(job: Dict[str, Any]) -> Dict[str, Any]:
         vf = verify_planner_mode_result_zero_slack(
             env, sup_true, s0, gm, rf, v_star_cache=v_star_cache, cache_key=t_idx
         )
-        coarse_recs.append(_augment_task_scaling_record(env, sup_true, pl, r_stat_frac, s0, gm, rc, vc))
-        full_recs.append(_augment_task_scaling_record(env, sup_true, pl, r_stat_frac, s0, gm, rf, vf))
+        coarse_recs.append(_augment_task_scaling_record(rc, vc))
+        full_recs.append(_augment_task_scaling_record(rf, vf))
 
     coarse_sum = _summarize_scaling_records(coarse_recs)
     full_sum = _summarize_scaling_records(full_recs)
@@ -620,7 +390,7 @@ def _evaluate_exp5_job(job: Dict[str, Any]) -> Dict[str, Any]:
 
     out = sanitize_for_json({
         "job_id": job_id,
-        "job_spec_sha256": spec_sha,
+        **binding,
         "loaded_from_checkpoint": False,
         "domain_key": domain_key,
         "n_states": int(env.n_states),
@@ -630,7 +400,6 @@ def _evaluate_exp5_job(job: Dict[str, Any]) -> Dict[str, Any]:
         "label": cfg["label"],
         "regime": cfg["regime"],
         "effective_config": dict(pl.effective_config),
-        "full_dataset_sha256": _dataset_sha256(ds_full),
         "offline_init_ms": float(pl.offline_init_ms),
         "cost_gof_passed": bool(cc.gof_passed) if cc is not None else None,
         "cost_gof_fallback": bool(cc.gof_fallback_triggered) if cc is not None else False,
@@ -639,7 +408,6 @@ def _evaluate_exp5_job(job: Dict[str, Any]) -> Dict[str, Any]:
         "trans_gof_fallback": bool(tc.gof_fallback_triggered) if tc is not None else False,
         "trans_gof_reason": str(tc.gof_reason) if tc is not None else "tabular_row_kl_cp",
         "ellipsoid_radius_R": finite_or_none(tc.ellipsoid_radius_R) if tc is not None else None,
-        "transition_stat_radius_fraction": r_stat_frac if tc is not None else None,
         "post_seal_witnesses": witnesses,
         "oracle_pass_count": tot_passes,
         "zero_slack_violations": tot_viols,
@@ -688,10 +456,11 @@ def run_exp5_sample_scaling(
     bottleneck_3d_budgets: Optional[Sequence[int]] = None,
     resume: bool = True,
 ) -> Dict[str, Any]:
-    """Execute Frontier 1B Sample-Size Convergence & Irreducible Floor Attribution (`exp5_sample_scaling`)."""
+    """Execute Frontier 1B Sample-Size Convergence & Certified Upper-Bound Reporting."""
     enforce_single_thread_env(force=True)
     t0 = time.perf_counter()
     pre_manifest = verify_frozen_packages_untouched()
+    source_sha256 = sha256_file(Path(__file__).resolve())
 
     sel_domains = tuple(domains) if domains is not None else VALID_DOMAINS
     for d_key in sel_domains:
@@ -735,6 +504,9 @@ def run_exp5_sample_scaling(
             for fut in as_completed(futs):
                 raw_results.append(fut.result())
 
+    if any(r["source_sha256"] != source_sha256 for r in raw_results):
+        raise RuntimeError("Experiment 5 source digest changed during execution.")
+
     by_key: Dict[Tuple[str, str, int], Dict[str, Any]] = {
         (r["domain_key"], r["config_key"], int(r["steps"])): r for r in raw_results
     }
@@ -743,6 +515,7 @@ def run_exp5_sample_scaling(
     total_passes = 0
     total_viols = 0
     total_undec = 0
+    all_witnesses_passed = True
     resumed_count = sum(1 for r in raw_results if r.get("loaded_from_checkpoint"))
 
     for d_key in sel_domains:
@@ -759,6 +532,12 @@ def run_exp5_sample_scaling(
                 total_passes += int(rec["oracle_pass_count"])
                 total_viols += int(rec["zero_slack_violations"])
                 total_undec += int(rec["undecided_checks"])
+                if not str(cfg["regime"]).startswith("regime_0_tabular"):
+                    witnesses = rec.get("post_seal_witnesses") or {}
+                    all_witnesses_passed &= all(
+                        (witnesses.get(contract) or {}).get("passed") is True
+                        for contract in ("cost_contract", "transition_contract")
+                    )
 
                 if ck != "tabular_known" and (d_key, "tabular_known", int(t_steps)) in by_key:
                     tab_rec = by_key[(d_key, "tabular_known", int(t_steps))]
@@ -776,10 +555,7 @@ def run_exp5_sample_scaling(
 
                 by_t[str(t_steps)] = rec
 
-            # Compute empirical convergence slopes across T
             t_list = list(t_grid)
-            c_stat_series = [by_t[str(t)]["coarse_spql"]["summary"].get("mean_total_statistical_uncertainty_hi") for t in t_list]
-            f_stat_series = [by_t[str(t)]["full_res"]["summary"].get("mean_total_statistical_uncertainty_hi") for t in t_list]
             c_w_series = [by_t[str(t)]["coarse_spql"]["summary"].get("mean_W") for t in t_list]
             f_w_series = [by_t[str(t)]["full_res"]["summary"].get("mean_W") for t in t_list]
 
@@ -796,8 +572,6 @@ def run_exp5_sample_scaling(
                 "regime": cfg["regime"],
                 "planner_kwargs": cfg["planner_kwargs"],
                 "empirical_slopes": {
-                    "coarse_stat_unc_dlog_dlogT": _fit_loglog_slope(t_list, c_stat_series),
-                    "full_stat_unc_dlog_dlogT": _fit_loglog_slope(t_list, f_stat_series),
                     "coarse_W_dlog_dlogT": _fit_loglog_slope(t_list, c_w_series),
                     "full_W_dlog_dlogT": _fit_loglog_slope(t_list, f_w_series),
                 },
@@ -836,8 +610,10 @@ def run_exp5_sample_scaling(
         "zero_slack_violations": total_viols,
         "undecided_checks": total_undec,
         "all_zero_slack_verified": (total_viols == 0 and total_undec == 0),
+        "all_witnesses_passed": all_witnesses_passed,
+        "all_verified": bool(total_viols == 0 and total_undec == 0 and all_witnesses_passed),
         "domains": domains_out,
-        "source_sha256": sha256_file(Path(__file__).resolve()),
+        "source_sha256": source_sha256,
         "frozen_immutability_check": post_manifest,
         "wall_clock_s": float(time.perf_counter() - t0),
     })
@@ -852,10 +628,15 @@ def run_exp5_sample_scaling(
 
 def format_exp5_markdown(summary: Dict[str, Any]) -> str:
     lines = [
-        "# Experiment 5 (Frontier 1B) — Sample-Size Convergence `W(T) -> 0` & Irreducible Floor Attribution",
+        "# Experiment 5 (Frontier 1B) — Sample-Size Convergence and Certified Upper-Bound Terms",
         "",
         f"- **Mode**: `{'smoke' if summary['smoke'] else 'full'}` | **Jobs**: `{summary['total_jobs']}` (`{summary['resumed_jobs_from_checkpoint']}` resumed)",
         f"- **Zero-Slack Oracle**: **`{summary['zero_slack_violations']}`** violations, **`{summary['undecided_checks']}`** undecided (`{summary['oracle_pass_count']}` checks passed) in `{_fmt(summary['wall_clock_s'], 2, suffix='s')}`",
+        f"- **All structural witnesses passed** `{summary['all_witnesses_passed']}`. **Run verified** `{summary['all_verified']}`.",
+        "",
+        "The global upper-bound terms come from the verifier for the deployed policy. `mis_kl_hi` is the certified direct logit-misspecification allowance. The ellipsoid terms use the full certified radius. The verifier reports `sum_nu` as its occupancy total and `occupancy_error_hi` as a separate error allowance.",
+        "",
+        "The witness rungs refine `(p_cost, p_drift, B_theta, eps_logit_inf)` jointly along a matched multi-resolution ladder. Differences in interval width reflect the combined changes.",
         "",
     ]
     domain_titles = {
@@ -867,9 +648,10 @@ def format_exp5_markdown(summary: Dict[str, Any]) -> str:
         lines.extend([
             f"## {domain_titles.get(d_key, d_key)} (`N = {dom['n_states']}`, `tasks = {dom['n_tasks']}`, `T in {dom['T_grid']}`)",
             "",
-            "| Config | `T` | Witness (Cost/Trans) | GoF | Mode | `L` | `J` (`Reg`) | `U_struct_row` | `U_glob` | `W` | `W / V*` | `<50%/<25%/<15%` | Stat Unc | Direct Logit Floor (`Exact`) | Viols |",
-            "| :--- | ---: | :---: | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: |",
+            "| Config | `T` | Witness (Cost/Trans) | GoF | Mode | `L` | `J` (`Reg`) | `U_struct_row` | `U_glob` | `W` | `W / V*` | `<50%/<25%/<15%` | Viols |",
+            "| :--- | ---: | :---: | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: |",
         ])
+        term_rows = []
         for ck, c_dat in dom["configs"].items():
             for t_val in dom["T_grid"]:
                 rec = c_dat["by_T"][str(t_val)]
@@ -883,30 +665,35 @@ def format_exp5_markdown(summary: Dict[str, Any]) -> str:
                     cross_str = (
                         f"{ms['count_W_over_V_star_lt_50pct']}/{ms['count_W_over_V_star_lt_25pct']}/{ms['count_W_over_V_star_lt_15pct']}"
                     )
-                    fl_str = (
-                        f"{_fmt(ms.get('mean_certified_direct_logit_floor_hi'), 3)} "
-                        f"({_fmt(ms.get('mean_exact_irreducible_logit_floor'), 3)})"
-                    )
                     lines.append(
                         f"| `{ck}` | `{t_val:,}` | {wit_str} | {gof_str} | {m_lbl} | "
                         f"{_fmt(ms['mean_L'], 3)} | {_fmt(ms['mean_J'], 3)} ({_fmt(ms['mean_regret'], 3)}) | "
                         f"{_fmt(ms['mean_U_struct_row'], 3)} | {_fmt(ms['mean_U_global'], 3)} | "
                         f"**{_fmt(ms['mean_W'], 3)}** | **{_fmt(ms.get('pooled_W_over_V_star'), 2, scale=100, suffix='%')}** | "
-                        f"`{cross_str}` | {_fmt(ms.get('mean_total_statistical_uncertainty_hi'), 3)} | {fl_str} | `{ms['zero_slack_violations']}` |"
+                        f"`{cross_str}` | `{ms['zero_slack_violations']}` |"
                     )
+                    terms = " | ".join(_fmt(ms.get(f"mean_{key}"), 3) for key in GLOBAL_UPPER_FIELDS)
+                    term_rows.append(f"| `{ck}` | `{t_val:,}` | {m_lbl} | {terms} |")
             sl = c_dat["empirical_slopes"]
             lines.append(
                 f"| *`{ck}` slopes* | — | — | — | PQ/FS | — | — | — | — | "
-                f"`dlogW/dlogT={_fmt(sl['full_W_dlog_dlogT'], 3)}` | — | — | "
-                f"`dlogStat/dlogT={_fmt(sl['full_stat_unc_dlog_dlogT'], 3)}` | — | — |"
+                f"`dlogW/dlogT={_fmt(sl['full_W_dlog_dlogT'], 3)}` | — | — | — |"
             )
-        lines.append("")
+        lines.extend([
+            "",
+            "### Mean certified global upper-bound terms",
+            "",
+            "| Config | `T` | Mode | " + " | ".join(f"`{key}`" for key in GLOBAL_UPPER_FIELDS) + " |",
+            "| :--- | ---: | :---: | " + "---: | " * len(GLOBAL_UPPER_FIELDS),
+            *term_rows,
+            "",
+        ])
     return "\n".join(lines)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Experiment 5 (Frontier 1B): Sample-Size Convergence W(T)->0 & Irreducible Floor Attribution."
+        description="Experiment 5 (Frontier 1B): Sample-Size Convergence and Certified Upper-Bound Terms."
     )
     mode_grp = parser.add_mutually_exclusive_group()
     mode_grp.add_argument("--smoke", action="store_true", help="Fast local verification sweep (< 45s).")
@@ -947,7 +734,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"out={out_dir}",
         flush=True,
     )
-    return 0 if summary["all_zero_slack_verified"] else 1
+    return 0 if summary["all_verified"] else 1
 
 
 if __name__ == "__main__":

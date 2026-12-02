@@ -18,7 +18,8 @@ Evaluates the complete ambiguity & coarsening hierarchy across cross-city O-D ro
   - `Tabular_Multistep_Radius` (`Tabular-RDP (radius)`, both `PQ` and `FS`)
   - `Track2B_5050_Radius` (`KG-Radius (50/50)`, both `PQ` and `FS`)
   - `Track2A_Known` (`KG-Known`, both `PQ` and `FS`)
-with 100% zero-slack interval oracle verification (`0` violations, `0` undecided).
+Verification requires zero oracle violations, zero undecided checks, and passing
+post-seal cost and transition witnesses on every structural arm and seed.
 """
 from __future__ import annotations
 
@@ -938,6 +939,40 @@ def _evaluate_sioux_logging_seed(job: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _summarize_structural_witnesses(
+    seed_results: Sequence[Dict[str, Any]], method: str,
+) -> Dict[str, Any]:
+    witnesses = [sr["methods"][method].get("post_seal_witnesses") or {} for sr in seed_results]
+
+    def available_contracts(key: str) -> List[Dict[str, Any]]:
+        return [
+            entry for witness in witnesses
+            if isinstance(entry := witness.get(key), dict) and entry
+            and entry.get("available") is not False and entry.get("status") != UNAVAILABLE
+        ]
+
+    def values(entries: Sequence[Dict[str, Any]], key: str) -> List[float]:
+        return [float(value) for entry in entries if (value := entry.get(key)) is not None]
+
+    costs = available_contracts("cost_contract")
+    transitions = available_contracts("transition_contract")
+    edge_counts = values(transitions, "n_checked_edges")
+    return {
+        "n_seeds": len(seed_results),
+        "cost_passed_count": sum(c.get("passed") is True for c in costs),
+        "trans_passed_count": sum(t.get("passed") is True for t in transitions),
+        "max_cost_w_norm_hi": max(values(costs, "w_norm_hi"), default=None),
+        "B_q": next(iter(values(costs, "B_q")), None),
+        "max_cost_abs_residual_hi": max(values(costs, "max_abs_residual_hi"), default=None),
+        "max_cost_tail_ratio": max(values(costs, "max_tail_ratio"), default=None),
+        "max_trans_whitened_norm_hi": max(values(transitions, "whitened_norm_hi"), default=None),
+        "B_theta": next(iter(values(transitions, "B_theta")), None),
+        "max_trans_abs_logit_residual_hi": max(values(transitions, "max_abs_logit_residual_hi"), default=None),
+        "eps_logit_inf": next(iter(values(transitions, "eps_logit_inf")), None),
+        "mean_checked_edges": float(np.mean(edge_counts)) if edge_counts else None,
+    }
+
+
 def run_exp9_sioux_falls_network(
     *,
     smoke: bool = False,
@@ -966,6 +1001,8 @@ def run_exp9_sioux_falls_network(
     goal_radius_nodes = 8
     workers = max(1, int(max_workers))
 
+    if not eff_seeds:
+        raise ValueError("Experiment 9 requires at least one logging seed")
     seed_workers = min(workers, len(eff_seeds))
     arm_workers = max(1, workers // seed_workers) if len(eff_seeds) == 1 else 1
 
@@ -1029,24 +1066,10 @@ def run_exp9_sioux_falls_network(
         w_cost_pass = None
         w_trans_pass = None
         if m_key in (TRACK2A_KNOWN, TRACK2B_RADIUS):
-            c_list = [sr["methods"][m_key]["post_seal_witnesses"]["cost_contract"] for sr in seed_results]
-            t_list = [sr["methods"][m_key]["post_seal_witnesses"]["transition_contract"] for sr in seed_results]
-            w_cost_pass = sum(1 for c in c_list if c and c.get("passed") is True)
-            w_trans_pass = sum(1 for t in t_list if t and t.get("passed") is True)
-            witness_summary[m_key] = {
-                "n_seeds": len(seed_results),
-                "cost_passed_count": w_cost_pass,
-                "trans_passed_count": w_trans_pass,
-                "max_cost_w_norm_hi": float(max(c["w_norm_hi"] for c in c_list)),
-                "B_q": float(c_list[0]["B_q"]),
-                "max_cost_abs_residual_hi": float(max(c["max_abs_residual_hi"] for c in c_list)),
-                "max_cost_tail_ratio": float(max(c["max_tail_ratio"] for c in c_list)),
-                "max_trans_whitened_norm_hi": float(max(t["whitened_norm_hi"] for t in t_list)),
-                "B_theta": float(t_list[0]["B_theta"]),
-                "max_trans_abs_logit_residual_hi": float(max(t["max_abs_logit_residual_hi"] for t in t_list)),
-                "eps_logit_inf": float(t_list[0]["eps_logit_inf"]),
-                "mean_checked_edges": float(np.mean([t["n_checked_edges"] for t in t_list])),
-            }
+            witnesses = _summarize_structural_witnesses(seed_results, m_key)
+            witness_summary[m_key] = witnesses
+            w_cost_pass = witnesses["cost_passed_count"]
+            w_trans_pass = witnesses["trans_passed_count"]
 
         pooled_methods[m_key] = {
             "display_label": METHOD_DISPLAY_LABELS[m_key],
@@ -1089,6 +1112,11 @@ def run_exp9_sioux_falls_network(
     mean_emp_sep_ratio = float(np.mean([sr["empirical_separator"]["separator_ratio"] for sr in seed_results]))
     mean_emp_gamma = float(np.mean([sr["empirical_separator"]["gamma_size"] for sr in seed_results]))
 
+    all_witnesses_passed = all(
+        w["cost_passed_count"] == w["trans_passed_count"] == w["n_seeds"]
+        for w in witness_summary.values()
+    )
+    all_verified = total_viols == 0 and total_undecided == 0 and all_witnesses_passed
     summary = sanitize_for_json({
         "experiment": "exp9_sioux_falls_network",
         "domain": "Stochastic Sioux Falls Urban Arterial Congestion-Routing SSP (LeBlanc et al. 1975)",
@@ -1105,6 +1133,8 @@ def run_exp9_sioux_falls_network(
         "oracle_pass_count": total_passes,
         "zero_slack_violations": total_viols,
         "undecided_checks": total_undecided,
+        "all_witnesses_passed": all_witnesses_passed,
+        "all_verified": all_verified,
         "witness_summary": witness_summary,
         "pooled_ratios": pooled_ratios,
         "pooled_methods": pooled_methods,
@@ -1121,9 +1151,11 @@ def run_exp9_sioux_falls_network(
         md_sha = write_text_atomic(md_path, format_exp9_markdown(summary))
         manifest = sanitize_for_json({
             "experiment": "exp9_sioux_falls_network",
-            "status": "PASS" if (total_viols == 0 and total_undecided == 0) else "FAIL_OR_UNDECIDED",
+            "status": "PASS" if all_verified else "FAIL_OR_UNDECIDED",
             "zero_slack_violations": total_viols,
             "undecided_checks": total_undecided,
+            "all_witnesses_passed": all_witnesses_passed,
+            "all_verified": all_verified,
             "generated_files_sha256": {
                 json_path.name: json_sha,
                 md_path.name: md_sha,
@@ -1152,6 +1184,7 @@ def format_exp9_markdown(summary: Dict[str, Any]) -> str:
         f"- **Lifted State Space**: `N = {summary['n_states']:,}` states (`{sc['n_corridor_portal_states']}` corridor boundary portals = `{_fmt(sc['corridor_portal_fraction'], 2, scale=100, suffix='%')}`; spectral vertex separator `|Gamma| = {sep_t['gamma_size']}`, **`|Gamma| / N = {_fmt(sep_t['separator_ratio'], 4)}`**; empirical `|Gamma| / N = {_fmt(summary['mean_empirical_separator_ratio'], 4)}`)",
         f"- **Logging Protocol**: seeds `{summary['seeds']}` x `{summary['steps_per_seed']:,}` transitions/seed | **`{summary['total_queries']}`** cross-city O-D queries (`mean V* = {_fmt(oa['mean_V_star'], 3)}`)",
         f"- **Zero-Slack Oracle**: **`{summary['zero_slack_violations']}`** violations, **`{summary['undecided_checks']}`** undecided (`{summary['oracle_pass_count']}` checks passed) | Wall-clock `{_fmt(summary['wall_clock_s'], 2, suffix='s')}`",
+        f"- **Verification** {'PASS' if summary['all_verified'] else 'FAIL_OR_UNDECIDED'} | All structural witnesses passed = `{summary['all_witnesses_passed']}`",
         f"- **Key Width Ratios**: `KG-Known (PQ) / Tabular-RDP (known, PQ)` = **`{_fmt(pr['kg_known_over_tabular_known_pq'])}`** | `KG-Known (PQ) / Row-KL RDP (2-rd)` = **`{_fmt(pr['kg_known_pq_over_rowkl_rdp'])}`** | `KG-Radius (PQ) / Tabular-RDP (radius, PQ)` = **`{_fmt(pr['kg_radius_over_tabular_radius_pq'])}`**",
         "",
         "## Ambiguity & Coarsening Hierarchy",
@@ -1235,13 +1268,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         output_dir=args.out_dir,
         seed_offset=args.seed_offset,
     )
-    ok = summary["zero_slack_violations"] == 0 and summary["undecided_checks"] == 0
     print(
         f"[exp9_sioux_falls_network] mode={summary['mode']} N={summary['n_states']} "
         f"queries={summary['total_queries']} violations={summary['zero_slack_violations']} "
-        f"undecided={summary['undecided_checks']} wall={summary['wall_clock_s']:.2f}s"
+        f"undecided={summary['undecided_checks']} witnesses_passed={summary['all_witnesses_passed']} "
+        f"wall={summary['wall_clock_s']:.2f}s"
     )
-    return 0 if ok else 1
+    return 0 if summary["all_verified"] else 1
 
 
 if __name__ == "__main__":

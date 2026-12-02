@@ -4,8 +4,11 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
+from scipy import sparse as sp
 from scipy.optimize import linprog
 from scipy.spatial import ConvexHull
 
@@ -16,7 +19,10 @@ from learned_portal_phase3.kriging_green_certificates import (
 from learned_portal_phase3.kriging_green_certificates.basis_and_priors import (
     collect_chronological_split_passive,
 )
+from learned_portal_phase3.or_r1_upgrades import coupled_lower_bound
 from learned_portal_phase3.or_r1_upgrades.coupled_lower_bound import (
+    _certify_holder_blended_vertex_v_space,
+    _project_row_onto_cap_simplex,
     build_constrained_operational_policies,
     build_global_drift_ucorridor_ssp,
     certify_constrained_policies_prop5,
@@ -29,6 +35,13 @@ from learned_portal_phase3.or_r1_upgrades.coupled_lower_bound import (
 from learned_portal_phase3.or_supplementary.exp2_or_fulfillment_network import (
     build_multi_hub_fulfillment_ssp,
     sample_fulfillment_od_tasks,
+)
+from learned_portal_phase3.or_supplementary.oracle_and_utils import post_seal_structural_witnesses
+from learned_portal_phase3.row_confidence_study.row_kl_certificates import build_row_kl_confidence_table
+from learned_portal_phase3.spql_core import (
+    EmpiricalTrajectoryDataset,
+    UnknownDiscreteKLEnv,
+    backward_reachable_mask,
 )
 
 
@@ -61,6 +74,131 @@ def test_circumscribed_polytopes_contain_unit_ball(dim: int, expected_n: int) ->
         assert sol.success, f"LP convex combination failed for dim={dim}, idx={idx}"
 
 
+@pytest.mark.parametrize("dim", [1, 2, 3, 4])
+@pytest.mark.parametrize("scale", [math.ulp(0.0), 1e-300, 1e308])
+def test_circumscribed_polytopes_handle_extreme_radius(dim: int, scale: float) -> None:
+    verts, meta = circumscribed_unit_ball_polytope(dim, radius_scale=scale, n_2d_sides=7)
+    assert np.all(np.isfinite(verts))
+    assert meta["verified_inradius"] >= scale
+    if dim > 1:
+        with pytest.raises(ValueError, match="overflow float64"):
+            circumscribed_unit_ball_polytope(dim, radius_scale=np.finfo(float).max)
+
+
+def _three_state_shortcut_env() -> UnknownDiscreteKLEnv:
+    return UnknownDiscreteKLEnv(
+        name="unobserved_known_shortcut",
+        n_states=3,
+        coords=np.arange(3, dtype=float)[:, None],
+        P_true=sp.csr_matrix([[0., 0.5, 0.5], [0., 0., 1.], [0., 0., 1.]]),
+        q_true=np.ones(3),
+        q_min=0.25,
+        q_max=2.0,
+        lam=1.0,
+        cost_noise_std=0.0,
+    )
+
+
+def test_track2a_tabular_intersection_allows_unobserved_known_shortcut() -> None:
+    env = _three_state_shortcut_env()
+    visits = np.array([1, 1, 1])
+    counts = sp.csr_matrix([[0, 1, 0], [0, 0, 1], [0, 0, 1]])
+    ds = EmpiricalTrajectoryDataset(3, 3, visits, counts, env.q_true.copy(), env.q_min, env.q_max, env.lam)
+    planner = SimpleNamespace(
+        N=3,
+        regime="regime_b2_track2a",
+        lower_support_csr=(env.P_true > 0).astype(float),
+        lower_P_lo_csr=sp.csr_matrix([[0., 0.25, 0.], [0., 0., 1.], [0., 0., 1.]]),
+        lower_P_hi_csr=sp.csr_matrix([[0., 1., 0.75], [0., 0., 1.], [0., 0., 1.]]),
+        lower_rho_unobs=np.zeros(3),
+        q_lo=env.q_true,
+        q_min=env.q_min,
+        lam=env.lam,
+        tabular_table=build_row_kl_confidence_table(ds),
+        kg_row_table=None,
+        certify_lower_bounds_pair=lambda *args, **kwargs: {"L": 1.0, "L_direct": 1.0, "L_row": 1.0},
+    )
+    gm = np.array([False, False, True])
+    v_lo, _ = certify_true_optimal_value_interval(env, gm, 0.0, 0)
+    result = certify_intersected_lower_bound(planner, 0, gm)
+    assert result["L_box_cap_tab_kl"] > result["L_base"]
+    assert result["L_intersect"] <= v_lo
+
+
+def test_holder_blended_vertex_certifies_finite_mixed_alpha_bound() -> None:
+    env = _three_state_shortcut_env()
+    gm = np.array([False, False, True])
+    support = (env.P_true > 0).astype(float)
+    alpha = np.array([0.5, 1.0, 1.0])
+    assert 0.0 < alpha[~gm].min() < 1.0
+    # W >= P* componentwise, with a nonzero log-normalization shift.
+    L_poly, diag = _certify_holder_blended_vertex_v_space(
+        support, env.P_true, env.P_true, 1.5 * env.P_true.data, np.full(3, 1.5),
+        alpha, env.q_true, 0.5, env.lam, gm, 0,
+    )
+    v_lo, _ = certify_true_optimal_value_interval(env, gm, 0.0, 0)
+    assert diag["status"] == "certified_holder_blended_v_space"
+    assert math.isfinite(L_poly)
+    assert L_poly <= v_lo
+
+
+def test_expedite_projection_respects_tiny_cap() -> None:
+    caps = np.array([1.5e-20, 0.55, 0.55])
+    proposed = np.array([1e-15, 0.5, 0.5 - 1e-15])
+    projected = _project_row_onto_cap_simplex(proposed, caps)
+    assert np.all(projected >= 0.0)
+    assert np.all(projected <= caps)
+    assert math.fsum(projected) == 1.0
+
+
+def test_curfew_protects_only_positive_policy_route_to_goal() -> None:
+    nominal = sp.csr_matrix([
+        [0.25, 0.25, 0.25, 0.25, 0.0],
+        [0.0, 0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 1.0],
+        [0.0, 0.0, 0.0, 0.0, 1.0],
+        [0.0, 0.0, 0.0, 0.0, 1.0],
+    ])
+    Pi_u = nominal[:4].copy()
+    Pi_u.data[:4] = [0.5, 0.5, 0.0, 0.0]
+    planner = SimpleNamespace(
+        N=5, cost_cert=None, q_lo=np.ones(5),
+        trans_cert=SimpleNamespace(P_hat_kg_full_csr=nominal, model_support_csr=(nominal > 0).astype(float)),
+    )
+    gm = np.array([False, False, False, False, True])
+    result = build_constrained_operational_policies(planner, Pi_u, gm, 0)["blocked_corridor_curfew"]
+    Pi_blk = result["Pi_ext_csr"]
+    assert Pi_blk[0, 1] > 0.0
+    assert result["binding_rows"] == 0
+    Pi_blk_full = sp.vstack([Pi_blk, sp.csr_matrix((1, 5))], format="csr")
+    assert np.all(backward_reachable_mask(Pi_blk_full, gm))
+
+
+@pytest.mark.parametrize("j_interval,uppers,expected", [
+    ((2.0, 2.5), (float("nan"), -math.inf, math.inf), (2, 2, 0)),
+    ((2.0, 2.5), (1.9, 2.1, 2.5), (2, 1, 1)),
+    ((1.0, 2.0), (2.0, 2.0, 2.0), (3, 0, 1)),
+    ((math.inf, math.inf), (math.inf, math.inf, math.inf), (0, 1, 0)),
+    ((-math.inf, math.inf), (math.inf, math.inf, math.inf), (0, 1, 0)),
+    ((float("nan"), 2.5), (math.inf, math.inf, math.inf), (0, 1, 0)),
+])
+def test_prop5_oracle_uses_strict_interval_checks(monkeypatch, j_interval, uppers, expected) -> None:
+    env = _three_state_shortcut_env()
+    gm = np.array([False, False, True])
+    policy = env.P_true[~gm]
+    planner = SimpleNamespace(tabular_table=None, cost_cert=None, trans_cert=None, lam=1.0)
+    monkeypatch.setattr(coupled_lower_bound, "build_constrained_operational_policies", lambda *args: {
+        "test": {"Pi_ext_csr": policy, "label": "Test", "binding_rows": 0, "binding_frac": 0.0},
+    })
+    monkeypatch.setattr(coupled_lower_bound, "certify_true_optimal_value_interval", lambda *args: (1.25, 1.5))
+    monkeypatch.setattr(coupled_lower_bound, "certify_true_policy_value_interval", lambda *args: j_interval)
+    monkeypatch.setattr(coupled_lower_bound, "evaluate_global_coupled_policy_upper_bound", lambda *args, **kwargs: (
+        uppers[0], dict(zip(("U_global", "U_struct_row", "U_tabular_row"), uppers)),
+    ))
+    result = certify_constrained_policies_prop5(env, planner, policy, gm, 0)
+    assert tuple(result[k] for k in ("oracle_pass_count", "zero_slack_violations", "undecided_checks")) == expected
+
+
 def test_ucorridor_polytope_strictly_tightens_lower_bound_zero_violations() -> None:
     env, sup, idx_map = build_global_drift_ucorridor_ssp(seed=9000)
     split = collect_chronological_split_passive(env, total_steps=12000, prefix_frac=0.50, episode_len=80, seed=9400)
@@ -75,8 +213,13 @@ def test_ucorridor_polytope_strictly_tightens_lower_bound_zero_violations() -> N
         n_drift_landmarks=1,
         n_self_landmarks=0,
         B_theta=1.0,
-        eps_logit_inf=0.0,
+        eps_logit_inf=0.002,
     )
+    witnesses = post_seal_structural_witnesses(env, pl)
+    assert witnesses["cost_contract"]["passed"] is True
+    assert witnesses["cost_contract"]["max_tail_ratio"] < 1.0
+    assert witnesses["transition_contract"]["passed"] is True
+    assert witnesses["transition_contract"]["max_abs_logit_residual_hi"] < 1e-12
     tasks = sample_ucorridor_detour_tasks(idx_map, env.n_states, n_tasks=2)
     for s0, gm in tasks:
         v_lo, v_hi = certify_true_optimal_value_interval(env, gm, 0.0, s0)
@@ -153,6 +296,9 @@ def test_prop5_constrained_policies_and_high_dim_asymmetry() -> None:
 def test_smoke_driver_outputs_and_zero_violations(tmp_path: Path) -> None:
     summary = run_exp_coupled_lower_and_prop5(smoke=True, max_workers=2, output_dir=tmp_path)
     assert summary["all_zero_slack_verified"] is True
+    assert summary["all_zero_slack_and_witnesses_verified"] is True
+    assert summary["all_witnesses_passed"] is True
+    assert {w["domain"] for w in summary["structural_witnesses"]} == {"ucorridor", "fulfillment", "cave3d"}
     assert summary["zero_slack_violations"] == 0
     assert summary["undecided_checks"] == 0
     assert summary["oracle_pass_count"] >= 40

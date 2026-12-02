@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 from scipy.sparse.csgraph import connected_components
 
+from learned_portal_phase3.or_r1_upgrades import exp9_sioux_falls_network as exp9
 from learned_portal_phase3.or_r1_upgrades.exp9_sioux_falls_network import (
     DEFAULT_LOGGING_SEEDS,
     PLUGIN_CE,
@@ -31,6 +32,7 @@ from learned_portal_phase3.or_r1_upgrades.exp9_sioux_falls_network import (
     verify_sioux_falls_ssp_contracts,
 )
 from learned_portal_phase3.or_supplementary.oracle_and_utils import (
+    UNAVAILABLE,
     sha256_file,
     verify_frozen_packages_untouched,
 )
@@ -154,6 +156,8 @@ def test_exp9_cli_args_and_smoke_zero_slack_hierarchy(tmp_path: Path):
     assert manifest["status"] == "PASS"
     assert manifest["zero_slack_violations"] == 0
     assert manifest["undecided_checks"] == 0
+    assert manifest["all_witnesses_passed"] is True
+    assert manifest["all_verified"] is True
     for fname, digest in manifest["generated_files_sha256"].items():
         assert sha256_file(out_dir / fname) == digest
 
@@ -163,6 +167,8 @@ def test_exp9_cli_args_and_smoke_zero_slack_hierarchy(tmp_path: Path):
     assert summary["total_queries"] == 4
     assert summary["zero_slack_violations"] == 0
     assert summary["undecided_checks"] == 0
+    assert summary["all_witnesses_passed"] is True
+    assert summary["all_verified"] is True
     assert summary["oracle_pass_count"] > 0
     assert 0.005 < summary["mean_empirical_separator_ratio"] < 0.04
 
@@ -202,3 +208,54 @@ def test_exp9_cli_args_and_smoke_zero_slack_hierarchy(tmp_path: Path):
     # Confirm 0 frozen files touched
     frozen = verify_frozen_packages_untouched()
     assert frozen["option_b_confirmation_source_count"] == 11
+
+
+def test_exp9_unavailable_witness_fails_gate_without_losing_available_metrics(tmp_path, monkeypatch):
+    verified_task = {"W": 1.0, "oracle_pass_count": 1}
+    mode = {"tasks": [verified_task]}
+    methods = {
+        PLUGIN_CE: {"offline_init_ms": 0.0, "tasks": []},
+        ROWKL_OPTION_A: {"offline_init_ms": 0.0, "tasks": [verified_task]},
+    }
+    for method in (TABULAR_KNOWN, TABULAR_RADIUS, TRACK2B_RADIUS, TRACK2A_KNOWN):
+        methods[method] = {
+            "offline_init_ms": 0.0,
+            "coarse_spql": mode,
+            "full_res": mode,
+            "cost_gof_fallback": False,
+            "trans_gof_fallback": False,
+        }
+    verified_witnesses = {
+        "cost_contract": {"passed": True, "w_norm_hi": 0.2, "B_q": 0.5},
+        "transition_contract": {"passed": True, "n_checked_edges": 42},
+    }
+    methods[TRACK2A_KNOWN]["post_seal_witnesses"] = verified_witnesses
+    methods[TRACK2B_RADIUS]["post_seal_witnesses"] = {
+        **verified_witnesses, "transition_contract": {"status": UNAVAILABLE},
+    }
+
+    def evaluate_seed(job):
+        return {
+            "seed": job["seed"],
+            "methods": methods,
+            "empirical_separator": {"separator_ratio": 0.01, "gamma_size": 25},
+        }
+
+    monkeypatch.setattr(exp9, "_evaluate_sioux_logging_seed", evaluate_seed)
+    assert exp9_cli_main(["--smoke", "--workers", "1", "--out-dir", str(tmp_path)]) == 1
+
+    summary = json.loads((tmp_path / "exp9_sioux_falls_network.json").read_text(encoding="utf-8"))
+    assert summary["zero_slack_violations"] == summary["undecided_checks"] == 0
+    assert summary["all_witnesses_passed"] is False
+    assert summary["all_verified"] is False
+    witness = summary["witness_summary"][TRACK2B_RADIUS]
+    assert witness["cost_passed_count"] == 1
+    assert witness["max_cost_w_norm_hi"] == 0.2
+    assert witness["trans_passed_count"] == 0
+    assert witness["max_trans_whitened_norm_hi"] is None
+    assert witness["mean_checked_edges"] is None
+    assert "N/A" in (tmp_path / "exp9_sioux_falls_network.md").read_text(encoding="utf-8")
+
+    manifest = json.loads((tmp_path / "sha256_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "FAIL_OR_UNDECIDED"
+    assert manifest["all_verified"] is False

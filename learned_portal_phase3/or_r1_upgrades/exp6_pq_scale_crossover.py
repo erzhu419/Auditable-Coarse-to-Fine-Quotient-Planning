@@ -13,11 +13,13 @@ crossover frontier across network scale `N` and multi-query throughput
        factorization on unseen goal exterior `X_G = S \\ G`),
      - `PQ_1rd`: Matched 1-round Portal-Quotient synthesis + `1` row-Bellman polish round (independent cold L0 cache),
      - `FS_1rd`: Matched 1-round Full-State synthesis + `1` row-Bellman improvement round.
-  2. **Strict Offline Initialization Separation (Zero Unfair Overhead Attribution)**:
-     Separates shared statistical ambiguity-set fitting (`stat_init_ms`) from solver-specific offline
-     operator setup (`pq_solver_init_ms` for spectral separator discovery + room-interior LU factorizations
-     vs. `fs_solver_init_ms` for sparse M-matrix assembly without portal/room LUs), so `FS_Krylov_0rd` and
-     `Direct_SPLU_0rd` are **never** charged `PQ`'s offline portal-factorization overhead!
+  2. **Setup, synthesis and certification timings**
+     Fits the shared cost, drift and tabular certificates once. Each PQ arm discovers its
+     own spectral decomposition and builds fresh Schur channels. Each FS arm assembles
+     its sparse synthesis matrices once and has zero portal setup time. `synthesis_only_s`
+     includes proposal generation in the one-round arms. `cert_eval_s` includes the
+     row-certificate comparisons during polishing and the frozen global verifier, which
+     uses a sparse direct transpose solve for all arms, including `FS_Krylov_0rd`.
   3. **Canonical Scales (`--full`) & Fast Multi-Scale Verification (`--smoke` `< 45s`)**:
      - `--full`: `N ~ 2,593` (6-hub fulfillment, `seeds 7000..7001`), `N ~ 15,604` (`38^3` 3D bottleneck,
        `seeds 5000..5001`), and `N ~ 29,994` (`47^3` 3D bottleneck, `seeds 5000..5001`).
@@ -32,21 +34,28 @@ for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB
     os.environ[_k] = "1"
 
 from concurrent.futures import ProcessPoolExecutor
+from copy import copy
+from fractions import Fraction
+import hashlib
 import math
 from pathlib import Path
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+import warnings
 
 import numpy as np
 import scipy.sparse as sp
-from scipy.sparse.csgraph import dijkstra as cs_dijkstra
+from scipy.sparse.csgraph import breadth_first_order, dijkstra as cs_dijkstra
 import scipy.sparse.linalg as spla
 
 from green_response.core import enforce_single_thread_env
 from learned_portal_phase3.kriging_green_certificates import (
     KrigingGreenSPQLPlanner,
+    build_kriging_transition_certificate,
+    build_spatial_kriging_basis,
+    compute_kriging_cost_bounds,
     evaluate_global_coupled_policy_upper_bound,
-    solve_kriging_green_robust_policy,
+    evaluate_kriging_green_policy_upper_bound,
 )
 from learned_portal_phase3.kriging_green_certificates.basis_and_priors import (
     collect_chronological_split_passive,
@@ -55,7 +64,10 @@ from learned_portal_phase3.kriging_green_certificates.multistep_certificates_and
     _canonical_policy_sha256,
     _candidate_breakdown,
     _dataset_sha256,
+    _json_sha256,
+    _row_step_costs_from_table,
 )
+from learned_portal_phase3.row_confidence_study.row_robust_planner import _greedy_rows
 from learned_portal_phase3.or_supplementary.exp2_or_fulfillment_network import (
     build_multi_hub_fulfillment_ssp,
     sample_fulfillment_od_tasks,
@@ -115,6 +127,121 @@ def _portal_channel_factor_bytes(chan: Optional[_SingleMMatrixPortalChannel]) ->
     return int(total)
 
 
+class _KnownSupportCertificateFit(KrigingGreenSPQLPlanner):
+    """Exp6's frozen Track 2A statistical recipe, without solver-specific setup."""
+
+    def __init__(self, dataset, coords, support, delta, eps_tol):
+        self.dataset = self.full_dataset = dataset
+        self.regime = "regime_b2_track2a"
+        self.N = int(dataset.n_states)
+        self.lam = float(dataset.lam)
+        self.q_min = float(dataset.q_min)
+        self.delta = float(delta)
+        self.eps_tol = float(eps_tol)
+        self._lower_cache = {}
+        self.dataset_sha256 = _json_sha256([_dataset_sha256(dataset), _dataset_sha256(None), _dataset_sha256(dataset)])
+
+        X = np.asarray(coords, dtype="<f8")
+        dim = X.shape[1]
+        p_cost, ell_cost, b_q = (96, 0.28, 0.68) if dim == 2 else (180, 0.40, 0.50)
+        ell_trans, b_theta, eps_logit = (0.42, 1.4, 0.015) if dim == 2 else (0.48, 1.3, 0.028)
+        self.spatial_cost_basis = build_spatial_kriging_basis(
+            X, n_landmarks=p_cost, kernel_kind="rbf", lengthscale=ell_cost, c0_sq=0.25
+        )
+        self.cost_cert = compute_kriging_cost_bounds(
+            dataset, self.spatial_cost_basis.Psi, B_q=b_q, eps_trunc_q=0.0,
+            nystrom_tail_sd=self.spatial_cost_basis.nystrom_tail_sd,
+            lam_reg=1.0, delta_cost=0.5 * delta, intersect_tabular_kt=True,
+            enable_gof_gate=True, coords_for_audit_patches=X, full_dataset_for_kt=dataset,
+        )
+        self.q_lo, self.q_hi = self.cost_cert.q_lo, self.cost_cert.q_hi
+        self.trans_cert = build_kriging_transition_certificate(
+            dataset, X, q_lo=self.q_lo, q_hi=self.q_hi, support_track="known_local_support",
+            known_support_csr=support, full_dataset_for_tabular=dataset,
+            n_landmarks_drift=16, n_landmarks_self=0, self_base_logit=-1.75,
+            kernel_kind="rbf", lengthscale=ell_trans, c0_sq=0.25,
+            prior_sigma0=0.40, prior_sigma0_self=0.50, B_theta=b_theta, eps_logit_inf=eps_logit,
+            delta_trans=0.5 * delta, max_degree_bound=8, enable_gof_gate=True,
+        )
+        self.tabular_table = self.trans_cert.tabular_row_table
+        self.kg_row_table = self.trans_cert.kg_row_table
+        self.invalid_support_detected = self.trans_cert.invalid_support_detected
+        if self.invalid_support_detected:
+            self.lower_support_csr = self.lower_P_lo_csr = self.lower_P_hi_csr = self.lower_rho_unobs = None
+        else:
+            self.lower_support_csr = self.trans_cert.support_csr
+            self.lower_P_lo_csr = self.trans_cert.P_lo_int_csr
+            self.lower_P_hi_csr = self.trans_cert.P_hi_int_csr
+            self.lower_rho_unobs = self.trans_cert.rho_unobs_hi
+        self.effective_config = {
+            "regime": self.regime, "dim": dim, "B_q": b_q, "eps_trunc_q": 0.0,
+            "cost_kernel_kind": "rbf", "cost_lengthscale": ell_cost, "n_cost_basis": p_cost,
+            "n_cost_basis_realized": int(self.spatial_cost_basis.Psi.shape[1]), "cost_lam_reg": 1.0,
+            "B_theta": b_theta, "eps_logit_inf": eps_logit, "trans_kernel_kind": "rbf",
+            "trans_lengthscale": ell_trans, "n_drift_landmarks": 16, "n_self_landmarks": 0,
+            "self_base_logit": -1.75, "prior_sigma0": 0.40, "prior_sigma0_self": 0.50,
+            "kernel_c0_sq": 0.25, "r_max": None, "delta": self.delta, "eps_tol": self.eps_tol,
+            "max_rooms": 10, "max_degree_bound": 8, "enable_gof_gate": True,
+            "effective_max_degree_bound": int(self.tabular_table.max_degree_bound),
+            "coords_sha256": _json_sha256([list(X.shape), hashlib.sha256(X.tobytes()).hexdigest()]),
+            "known_support_sha256": _json_sha256([list(support.shape), _canonical_policy_sha256(support)]),
+        }
+        self.config_sha256 = _json_sha256(self.effective_config)
+
+
+def _synthesis_matrix(P_csr, q, lam):
+    matrix = (sp.diags(np.exp(-q / lam)) @ P_csr).tocsr()
+    matrix.sum_duplicates()
+    matrix.sort_indices()
+    return matrix
+
+
+def _prepare_synthesis_inputs(fit):
+    """Prepare passive kernels, costs and M matrices once for a single arm."""
+    if fit.invalid_support_detected:
+        P_lo = fit.tabular_table.P_lo_csr
+        P_lo = P_lo.copy() if P_lo is not None else sp.csr_matrix((fit.N, fit.N))
+    else:
+        P_lo = fit.lower_P_lo_csr.copy()
+    P_lo.eliminate_zeros()
+    pes = (P_lo, fit.q_hi, _synthesis_matrix(P_lo, fit.q_hi, fit.lam))
+
+    if not (fit.trans_cert.gof_passed and fit.kg_row_table is not None and fit.cost_cert.gof_passed):
+        return pes, None
+    q_map = np.clip(fit.cost_cert.q_hat_kg, fit.q_lo, fit.q_hi)
+    P_map = fit.kg_row_table.P_hat_csr.copy()
+    P_map.eliminate_zeros()
+    empty = np.diff(P_map.indptr) == 0
+    if np.any(empty):
+        P_map = (P_map + fit.tabular_table.P_hat_csr.multiply(empty[:, None])).tocsr()
+        P_map.eliminate_zeros()
+    P_map.sort_indices()
+    return pes, (P_map, q_map, _synthesis_matrix(P_map, q_map, fit.lam))
+
+
+def _prepare_portal_arm(fit):
+    t_init = time.perf_counter()
+    pes, map_inputs = _prepare_synthesis_inputs(fit)
+    t_portal = time.perf_counter()
+    planner = copy(fit)
+    planner.dec = discover_spectral_portals_from_trajectories(
+        fit.full_dataset.trans_counts, max_rooms=10, min_room_size=max(20, fit.N // 35)
+    )
+    eye = sp.eye(fit.N, format="csr")
+
+    def channel(M):
+        A = (eye - M).tocsr()
+        A.sort_indices()
+        return _SingleMMatrixPortalChannel(A, planner.dec, b_source=None, enable_pou_conservation=True)
+
+    planner.M_pes_kg = pes[2]
+    planner.M_map_kg = map_inputs[2] if map_inputs is not None else None
+    planner.pes_portal_chan = channel(planner.M_pes_kg)
+    planner.map_portal_chan = channel(planner.M_map_kg) if planner.M_map_kg is not None else None
+    t_done = time.perf_counter()
+    return planner, 1000.0 * (t_done - t_init), 1000.0 * (t_done - t_portal)
+
+
 def synthesize_full_state_cole_hopf_policy(
     P_policy_csr: sp.csr_matrix,
     q_vec: np.ndarray,
@@ -123,6 +250,7 @@ def synthesize_full_state_cole_hopf_policy(
     s0: int,
     *,
     linear_solver: str = "krylov",
+    M_mat: Optional[sp.csr_matrix] = None,
 ) -> Tuple[Optional[sp.csr_matrix], Dict[str, Any]]:
     """Synthesizes a proper full-state Cole-Hopf policy on `X_G = S \\ G` using either:
       - `linear_solver == "krylov"`: Iterative `BiCGSTAB` (with `GMRES(callback_type='pr_norm')`
@@ -140,15 +268,14 @@ def synthesize_full_state_cole_hopf_policy(
     gm = np.asarray(goal_mask, dtype=bool)
     N = len(gm)
     q_arr = np.asarray(q_vec, dtype=float)
-    gam = np.exp(-q_arr / float(lam))
-    M_mat = (sp.diags(gam) @ P_policy_csr).tocsr()
-    M_mat.sum_duplicates()
-    M_mat.sort_indices()
+    if M_mat is None:
+        M_mat = _synthesis_matrix(P_policy_csr, q_arr, float(lam))
 
     stats: Dict[str, Any] = {
         "linear_solver": linear_solver,
         "synth_ms": 0.0,
         "splu_factor_ms": 0.0,
+        "synthesis_splu_calls": 0,
         "linear_solve_ms": 0.0,
         "n_linear_solves": 0,
         "krylov_iters": 0,
@@ -169,6 +296,7 @@ def synthesize_full_state_cole_hopf_policy(
             Sys_csc = Sys_csr.tocsc()
             tf = time.perf_counter()
             lu = spla.splu(Sys_csc)
+            stats["synthesis_splu_calls"] += 1
             stats["splu_factor_ms"] += 1000.0 * (time.perf_counter() - tf)
             stats["max_splu_factor_bytes"] = max(stats["max_splu_factor_bytes"], _superlu_factor_bytes(lu))
             ts = time.perf_counter()
@@ -335,6 +463,106 @@ def synthesize_full_state_cole_hopf_policy(
     return Pi_csr, stats
 
 
+def _propose_one_row_bellman_step(fit, opt_table, base_pi, gm, s0):
+    """Generate the frozen polishing algorithm's one-step proposal on one table."""
+    ext = np.flatnonzero(~gm)
+    degrees = np.zeros(fit.N, dtype=np.int64)
+    degrees[ext] = np.diff(base_pi.indptr)
+    anchor_graph = sp.csr_matrix(
+        (base_pi.data, base_pi.indices, np.r_[0, degrees.cumsum()]), shape=(fit.N, fit.N)
+    )
+    reached = breadth_first_order(anchor_graph, s0, directed=True, return_predecessors=False)
+    active = np.sort(reached[~gm[reached]])
+    if len(active) == 0:
+        return None
+    reach_opt = backward_reachable_mask(opt_table.P_hat_csr, gm)
+    opt_valid = (~gm) & reach_opt & np.isfinite(opt_table.kl_radii_hi) & (np.diff(opt_table.P_hat_csr.indptr) > 0)
+    if not opt_valid[s0]:
+        return None
+    active = np.flatnonzero(opt_valid) if np.all(opt_valid[active]) else active[opt_valid[active]]
+    rows = np.searchsorted(ext, active)
+    cur_sub = base_pi[rows].tocsr()
+    c_eval = _row_step_costs_from_table(fit.tabular_table, active, cur_sub, fit.lam, outward_round=False)
+    if fit.kg_row_table is not None:
+        c_kg = _row_step_costs_from_table(fit.kg_row_table, active, cur_sub, fit.lam, outward_round=False)
+        c_eval = np.minimum(c_eval, c_kg)
+    if not np.all(np.isfinite(c_eval)):
+        return None
+    off = cur_sub[:, active].tocsr()
+    off.setdiag(0.0)
+    off.eliminate_zeros()
+    outgoing = np.asarray(off.sum(axis=1)).ravel() + np.asarray(cur_sub[:, gm].sum(axis=1)).ravel()
+    if np.any(outgoing <= 0.0):
+        return None
+    system = (sp.diags(outgoing, format="csr") - off).tocsc()
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            v_active = spla.spsolve(system, c_eval)
+    except (RuntimeError, ValueError, spla.MatrixRankWarning):
+        return None
+    if not np.all(np.isfinite(v_active)) or float(np.min(v_active)) < -1e-9:
+        return None
+    values = np.full(fit.N, math.inf)
+    values[gm] = 0.0
+    values[active] = np.maximum(0.0, v_active)
+    empirical = opt_table.P_hat_csr[active].tocsr()
+    floors = opt_table.P_lo_csr[active].tocsr() if opt_table.intersect_clopper_pearson else None
+    try:
+        improved = _greedy_rows(empirical, floors, opt_table.kl_radii_hi[active], values, fit.lam)
+    except (ArithmeticError, RuntimeError, ValueError):
+        return None
+    untouched = base_pi.copy()
+    row_mask = np.zeros(len(ext), dtype=bool)
+    row_mask[rows] = True
+    untouched.data[np.repeat(row_mask, np.diff(base_pi.indptr))] = 0.0
+    untouched.eliminate_zeros()
+    degrees = np.zeros(len(ext), dtype=np.int64)
+    degrees[rows] = np.diff(improved.indptr)
+    proposal = sp.csr_matrix((improved.data, improved.indices, np.r_[0, degrees.cumsum()]), shape=base_pi.shape)
+    proposal = proposal + untouched
+    proposal.sum_duplicates()
+    proposal.sort_indices()
+    return proposal
+
+
+def _polish_one_round(fit, anchor, gm, s0):
+    """Apply the frozen one-proposal budget with independently timed synthesis and evaluation."""
+    if anchor is None or gm[s0]:
+        return None, 0, 0.0, 0.0
+
+    def certify(policy):
+        return evaluate_kriging_green_policy_upper_bound(
+            fit.tabular_table, fit.kg_row_table, policy, gm, 0.0, s0, fit.lam, outward_higham_certify=True
+        )[0]
+
+    t0 = time.perf_counter()
+    u_anchor = certify(anchor)
+    cert_ms = 1000.0 * (time.perf_counter() - t0)
+    if not math.isfinite(u_anchor):
+        return None, 0, 0.0, cert_ms
+
+    t0 = time.perf_counter()
+    base_pi = anchor.tocsr(copy=True)
+    base_pi.sum_duplicates()
+    base_pi.sort_indices()
+    base_pi.eliminate_zeros()
+    proposal = None
+    for table in (fit.kg_row_table, fit.tabular_table):
+        if table is not None:
+            proposal = _propose_one_row_bellman_step(fit, table, base_pi, gm, s0)
+            if proposal is not None:
+                break
+    synth_ms = 1000.0 * (time.perf_counter() - t0)
+    if proposal is None:
+        return base_pi, 0, synth_ms, cert_ms
+
+    t0 = time.perf_counter()
+    u_proposal = certify(proposal)
+    cert_ms += 1000.0 * (time.perf_counter() - t0)
+    return (proposal if math.isfinite(u_proposal) and u_proposal < u_anchor else base_pi), 1, synth_ms, cert_ms
+
+
 def _certify_and_package_candidates(
     pl: KrigingGreenSPQLPlanner,
     *,
@@ -346,6 +574,7 @@ def _certify_and_package_candidates(
     lo_info: Dict[str, Any],
     synth_ms: float,
     extra: Dict[str, Any],
+    polish_cert_ms: float = 0.0,
 ) -> Dict[str, Any]:
     """Certify `(Pi_pes, Pi_map)` via `evaluate_global_coupled_policy_upper_bound` and emit oracle-ready dict."""
     t_cert0 = time.perf_counter()
@@ -363,7 +592,8 @@ def _certify_and_package_candidates(
         if Pi_map is not None
         else (math.inf, {"U_global": math.inf, "U_row": math.inf})
     )
-    upper_cert_ms = 1000.0 * (time.perf_counter() - t_cert0)
+    global_cert_ms = 1000.0 * (time.perf_counter() - t_cert0)
+    upper_cert_ms = global_cert_ms + polish_cert_ms
     policy_solve_ms = float(synth_ms + upper_cert_ms)
     lower_ms = float(lo_info["lower_bound_ms"])
 
@@ -435,6 +665,10 @@ def _certify_and_package_candidates(
         "lower_bound_ms": lower_ms,
         "policy_synth_ms": float(synth_ms),
         "upper_cert_ms": float(upper_cert_ms),
+        "synthesis_only_s": synth_ms / 1000.0,
+        "cert_eval_s": upper_cert_ms / 1000.0,
+        "global_cert_eval_s": global_cert_ms / 1000.0,
+        "polish_cert_eval_s": polish_cert_ms / 1000.0,
         "policy_solve_ms": policy_solve_ms,
         "single_query_ms": lower_ms + policy_solve_ms,
         "amortized_query_ms": policy_solve_ms + 0.5 * lower_ms,
@@ -443,42 +677,50 @@ def _certify_and_package_candidates(
     }
 
 
-def compute_exact_crossover_k(
+def compute_crossover_k_star(
     pq_init_s: float,
     pq_per_query_s: float,
     comp_init_s: float,
     comp_per_query_s: float,
 ) -> Dict[str, Any]:
-    """Compute exact break-even query count `K*(N)` where
-        `pq_init_s + K * pq_per_query_s <= comp_init_s + K * comp_per_query_s`.
-    Notice that any shared statistical initialization `stat_init_s` cancels identically!
-    """
-    init_excess = float(pq_init_s) - float(comp_init_s)
-    per_query_saving = float(comp_per_query_s) - float(pq_per_query_s)
+    """Exact crossover regime for the represented timing inputs.
 
-    if init_excess <= 0.0 and per_query_saving >= 0.0:
-        exact_k: Optional[int] = 1
-        regime = "pq_dominates_from_k1"
-    elif per_query_saving > 0.0:
-        exact_k = max(1, int(math.ceil(init_excess / per_query_saving - 1e-15)))
-        regime = "finite_crossover"
+    K_star is the first strict overtake. K_max is the inclusive upper
+    endpoint of a finite window in which PQ is at least as fast.
+    """
+    pq_setup, pq_query, comp_setup, comp_query = map(
+        Fraction, (pq_init_s, pq_per_query_s, comp_init_s, comp_per_query_s)
+    )
+    init_excess = pq_setup - comp_setup
+    per_query_saving = comp_query - pq_query
+
+    exact_k = exact_k_max = None
+    if per_query_saving > 0:
+        exact_k = max(1, init_excess // per_query_saving + 1)
+        regime = "always_faster" if exact_k == 1 else "overtakes_at_K_star"
+    elif per_query_saving == 0 and init_excess < 0:
+        exact_k = 1
+        regime = "always_faster"
+    elif per_query_saving < 0 and init_excess <= per_query_saving:
+        exact_k_max = init_excess // per_query_saving
+        regime = "wins_up_to_K_max"
     else:
-        exact_k = None
-        regime = "no_crossover_comparator_faster_per_query"
+        regime = "never_faster"
 
     grid_first_k: Optional[int] = None
     speedup_by_k: Dict[str, float] = {}
     for k in THROUGHPUT_KS:
-        pq_tot = float(pq_init_s) + k * float(pq_per_query_s)
-        comp_tot = float(comp_init_s) + k * float(comp_per_query_s)
-        ratio = (comp_tot / pq_tot) if pq_tot > 0.0 else math.inf
+        pq_tot = pq_setup + k * pq_query
+        comp_tot = comp_setup + k * comp_query
+        ratio = (comp_tot / pq_tot) if pq_tot > 0 else math.inf
         speedup_by_k[str(k)] = float(ratio)
-        if grid_first_k is None and pq_tot <= comp_tot:
+        if grid_first_k is None and (pq_tot < comp_tot or (exact_k_max is not None and pq_tot == comp_tot)):
             grid_first_k = int(k)
 
     return {
         "crossover_regime": regime,
         "exact_K_star": exact_k,
+        "exact_K_max": exact_k_max,
         "grid_first_K_star": grid_first_k,
         "pq_init_excess_s": float(init_excess),
         "pq_per_query_saving_s": float(per_query_saving),
@@ -490,6 +732,9 @@ def compute_exact_crossover_k(
         "speedup_at_K500": speedup_by_k["500"],
         "speedup_by_K": speedup_by_k,
     }
+
+
+compute_exact_crossover_k = compute_crossover_k_star
 
 
 def _build_amortization_curve(init_s: float, query_s: float) -> Dict[str, Any]:
@@ -542,258 +787,107 @@ def _evaluate_exp6_instance(job: Dict[str, Any]) -> Dict[str, Any]:
     sup_true = (env.P_true > 0).astype(float).tocsr()
     sup_true.sort_indices()
 
-    pl = KrigingGreenSPQLPlanner(
-        ds_full,
-        regime="regime_b2_track2a",
-        coords=env.coords,
-        known_support_csr=sup_true,
-        delta=delta,
-        eps_tol=eps_tol,
-        max_degree_bound=8,
-    )
+    t_stat = time.perf_counter()
+    pl = _KnownSupportCertificateFit(ds_full, env.coords, sup_true, delta, eps_tol)
+    stat_init_ms = 1000.0 * (time.perf_counter() - t_stat)
 
-    # Measure isolated solver-specific offline initializations cleanly:
-    # 1) Full-State operator assembly (zero spectral separator discovery, zero room LUs)
-    t_fs_init0 = time.perf_counter()
-    gam_lo = np.exp(-pl.q_hi / pl.lam)
-    M_pes_fs = (sp.diags(gam_lo) @ pl.P_lo_policy_csr).tocsr()
-    M_pes_fs.sort_indices()
-    A_pes_fs = (sp.eye(pl.N, format="csr") - M_pes_fs).tocsr()
-    A_pes_fs.sort_indices()
-    if pl.has_map_channel and pl.P_map_safe_csr is not None and pl.q_map_safe is not None:
-        gam_map = np.exp(-pl.q_map_safe / pl.lam)
-        M_map_fs = (sp.diags(gam_map) @ pl.P_map_safe_csr).tocsr()
-        M_map_fs.sort_indices()
-        A_map_fs = (sp.eye(pl.N, format="csr") - M_map_fs).tocsr()
-        A_map_fs.sort_indices()
-    fs_solver_init_ms = 1000.0 * (time.perf_counter() - t_fs_init0)
-
-    # 2) Portal-Quotient offline initialization (fresh independent channels for PQ_0rd AND PQ_1rd!)
-    t_pq0 = time.perf_counter()
-    dec_0 = discover_spectral_portals_from_trajectories(
-        ds_full.trans_counts, max_rooms=10, min_room_size=max(20, pl.N // 35)
-    )
-    pes_chan_0 = _SingleMMatrixPortalChannel(pl.A_pes_kg, dec_0, b_source=None, enable_pou_conservation=True)
-    map_chan_0 = (
-        _SingleMMatrixPortalChannel(pl.A_map_kg, dec_0, b_source=None, enable_pou_conservation=True)
-        if (pl.has_map_channel and pl.A_map_kg is not None)
-        else None
-    )
-    pq_solver_init_ms = 1000.0 * (time.perf_counter() - t_pq0)
-
-    # Separate cold portal channels for PQ_1rd so PQ_0rd never warms PQ_1rd's sub-portal cache!
-    pes_chan_1 = _SingleMMatrixPortalChannel(pl.A_pes_kg, dec_0, b_source=None, enable_pou_conservation=True)
-    map_chan_1 = (
-        _SingleMMatrixPortalChannel(pl.A_map_kg, dec_0, b_source=None, enable_pou_conservation=True)
-        if (pl.has_map_channel and pl.A_map_kg is not None)
-        else None
-    )
-
-    stat_init_ms = max(0.0, float(pl.offline_init_ms) - pq_solver_init_ms)
-    pq_factor_bytes = _portal_channel_factor_bytes(pes_chan_0) + _portal_channel_factor_bytes(map_chan_0)
+    pq_arms = {}
+    fs_arms = {}
+    solver_init_ms = {}
+    portal_setup_ms = {}
+    for arm in ALL_SOLVER_ARMS:
+        if arm in (ARM_PQ_0RD, ARM_PQ_1RD):
+            pq_arms[arm], solver_init_ms[arm], portal_setup_ms[arm] = _prepare_portal_arm(pl)
+        else:
+            t_fs_init = time.perf_counter()
+            fs_arms[arm] = _prepare_synthesis_inputs(pl)
+            solver_init_ms[arm] = 1000.0 * (time.perf_counter() - t_fs_init)
+            portal_setup_ms[arm] = 0.0
+    pq0 = pq_arms[ARM_PQ_0RD]
+    dec_0 = pq0.dec
+    pq_factor_bytes = _portal_channel_factor_bytes(pq0.pes_portal_chan) + _portal_channel_factor_bytes(pq0.map_portal_chan)
 
     verified_by_arm: Dict[str, List[Dict[str, Any]]] = {arm: [] for arm in ALL_SOLVER_ARMS}
-    timing_by_arm: Dict[str, List[Dict[str, float]]] = {arm: [] for arm in ALL_SOLVER_ARMS}
     max_direct_splu_bytes = 0
     v_star_cache: Dict[int, Tuple[Any, Any]] = {}
 
+    def synthesize_fs(inputs, gm, s0, solver):
+        if inputs is None:
+            return None, {"splu_factor_ms": 0.0, "synthesis_splu_calls": 0, "krylov_iters": 0,
+                          "n_linear_solves": 0, "max_splu_factor_bytes": 0}
+        passive, q, operator = inputs
+        return synthesize_full_state_cole_hopf_policy(passive, q, pl.lam, gm, s0, linear_solver=solver, M_mat=operator)
+
     for t_idx, (s0, gm) in enumerate(tasks):
         lo_pair = pl.certify_lower_bounds_pair(s0, gm, include_row_kl_bound=True)
+        for arm in ALL_SOLVER_ARMS:
+            t_synth = time.perf_counter()
+            if arm in pq_arms:
+                pq = pq_arms[arm]
+                pi_pes, dofs, lu_rhs = pq._synthesize_coarse_on_channel(pq.pes_portal_chan, pq.M_pes_kg, s0, gm, 0.0, 8, 256)
+                pi_map = None
+                if pq.map_portal_chan is not None:
+                    pi_map, map_dofs, map_rhs = pq._synthesize_coarse_on_channel(
+                        pq.map_portal_chan, pq.M_map_kg, s0, gm, 0.0, 8, 256
+                    )
+                    dofs = max(dofs, map_dofs)
+                    lu_rhs += map_rhs
+                extra = {"active_portal_dofs": int(dofs), "query_lu_rhs": int(lu_rhs)}
+            else:
+                pes, map_inputs = fs_arms[arm]
+                solver = "krylov" if arm == ARM_FS_KRYLOV_0RD else "splu"
+                pi_pes, st_pes = synthesize_fs(pes, gm, s0, solver)
+                pi_map, st_map = synthesize_fs(map_inputs, gm, s0, solver)
+                extra = {key: st_pes[key] + st_map[key] for key in (
+                    "synthesis_splu_calls", "splu_factor_ms", "krylov_iters", "n_linear_solves",
+                )}
+                if arm == ARM_DIRECT_SPLU_0RD:
+                    max_direct_splu_bytes = max(
+                        max_direct_splu_bytes, st_pes["max_splu_factor_bytes"] + st_map["max_splu_factor_bytes"]
+                    )
+            synth_ms = 1000.0 * (time.perf_counter() - t_synth)
+            polish_cert_ms = 0.0
+            if arm in (ARM_PQ_1RD, ARM_FS_1RD):
+                pi_pes, proposals, polish_synth_ms, polish_cert_ms = _polish_one_round(pl, pi_pes, gm, s0)
+                synth_ms += polish_synth_ms
+                extra["improvement_proposals_evaluated"] = proposals
 
-        # (i) PQ_0rd: Matched 0-round Portal-Quotient
-        t_s = time.perf_counter()
-        pi_pq0_pes, dofs_0, rhs_0 = pl._synthesize_coarse_on_channel(
-            pes_chan_0, pl.M_pes_kg, s0, gm, 0.0, 8, 256
-        )
-        pi_pq0_map = None
-        if map_chan_0 is not None and pl.M_map_kg is not None:
-            pi_pq0_map, dofs_0m, rhs_0m = pl._synthesize_coarse_on_channel(
-                map_chan_0, pl.M_map_kg, s0, gm, 0.0, 8, 256
+            raw = _certify_and_package_candidates(
+                pl, Pi_pes=pi_pes, Pi_map=pi_map, s0=s0, gm=gm, phi_goal=0.0, lo_info=lo_pair,
+                synth_ms=synth_ms, polish_cert_ms=polish_cert_ms, extra=extra,
             )
-            dofs_0 = max(dofs_0, dofs_0m)
-            rhs_0 += rhs_0m
-        pq0_synth_ms = 1000.0 * (time.perf_counter() - t_s)
-        raw_pq0 = _certify_and_package_candidates(
-            pl,
-            Pi_pes=pi_pq0_pes,
-            Pi_map=pi_pq0_map,
-            s0=s0,
-            gm=gm,
-            phi_goal=0.0,
-            lo_info=lo_pair,
-            synth_ms=pq0_synth_ms,
-            extra={"active_portal_dofs": int(dofs_0), "query_lu_rhs": int(rhs_0)},
-        )
-
-        # (ii) FS_Krylov_0rd: Matched 0-round Full-State Iterative/Krylov
-        t_s = time.perf_counter()
-        pi_kr_pes, st_kr_pes = synthesize_full_state_cole_hopf_policy(
-            pl.P_lo_policy_csr, pl.q_hi, pl.lam, gm, s0, linear_solver="krylov"
-        )
-        pi_kr_map, st_kr_map = (
-            synthesize_full_state_cole_hopf_policy(
-                pl.P_map_safe_csr, pl.q_map_safe, pl.lam, gm, s0, linear_solver="krylov"
-            )
-            if (pl.has_map_channel and pl.P_map_safe_csr is not None and pl.q_map_safe is not None)
-            else (None, {"synth_ms": 0.0, "krylov_iters": 0, "n_linear_solves": 0})
-        )
-        kr0_synth_ms = 1000.0 * (time.perf_counter() - t_s)
-        raw_kr0 = _certify_and_package_candidates(
-            pl,
-            Pi_pes=pi_kr_pes,
-            Pi_map=pi_kr_map,
-            s0=s0,
-            gm=gm,
-            phi_goal=0.0,
-            lo_info=lo_pair,
-            synth_ms=kr0_synth_ms,
-            extra={
-                "krylov_iters": int(st_kr_pes["krylov_iters"] + st_kr_map["krylov_iters"]),
-                "n_linear_solves": int(st_kr_pes["n_linear_solves"] + st_kr_map["n_linear_solves"]),
-            },
-        )
-
-        # (iii) Direct_SPLU_0rd: Fresh per-query Direct Sparse-LU (`scipy.sparse.linalg.splu`)
-        t_s = time.perf_counter()
-        pi_lu_pes, st_lu_pes = synthesize_full_state_cole_hopf_policy(
-            pl.P_lo_policy_csr, pl.q_hi, pl.lam, gm, s0, linear_solver="splu"
-        )
-        pi_lu_map, st_lu_map = (
-            synthesize_full_state_cole_hopf_policy(
-                pl.P_map_safe_csr, pl.q_map_safe, pl.lam, gm, s0, linear_solver="splu"
-            )
-            if (pl.has_map_channel and pl.P_map_safe_csr is not None and pl.q_map_safe is not None)
-            else (None, {"synth_ms": 0.0, "splu_factor_ms": 0.0, "n_linear_solves": 0, "max_splu_factor_bytes": 0})
-        )
-        lu0_synth_ms = 1000.0 * (time.perf_counter() - t_s)
-        max_direct_splu_bytes = max(
-            max_direct_splu_bytes,
-            int(st_lu_pes["max_splu_factor_bytes"]) + int(st_lu_map["max_splu_factor_bytes"]),
-        )
-        raw_lu0 = _certify_and_package_candidates(
-            pl,
-            Pi_pes=pi_lu_pes,
-            Pi_map=pi_lu_map,
-            s0=s0,
-            gm=gm,
-            phi_goal=0.0,
-            lo_info=lo_pair,
-            synth_ms=lu0_synth_ms,
-            extra={
-                "splu_factor_ms": float(st_lu_pes["splu_factor_ms"] + st_lu_map["splu_factor_ms"]),
-                "n_linear_solves": int(st_lu_pes["n_linear_solves"] + st_lu_map["n_linear_solves"]),
-            },
-        )
-
-        # (iv-a) PQ_1rd: Matched 1-round Portal-Quotient (on isolated cold portal channel!)
-        t_s = time.perf_counter()
-        pi_pq1_pes, dofs_1, rhs_1 = pl._synthesize_coarse_on_channel(
-            pes_chan_1, pl.M_pes_kg, s0, gm, 0.0, 8, 256
-        )
-        if pi_pq1_pes is not None:
-            pol_pq1 = solve_kriging_green_robust_policy(
-                pl.tabular_table, pl.kg_row_table, pi_pq1_pes, gm, s0, pl.lam, phi_goal=0.0, improvement_rounds=1
-            )
-            pi_pq1_pes = pol_pq1["Pi_ext_csr"]
-        pi_pq1_map = None
-        if map_chan_1 is not None and pl.M_map_kg is not None:
-            pi_pq1_map, dofs_1m, rhs_1m = pl._synthesize_coarse_on_channel(
-                map_chan_1, pl.M_map_kg, s0, gm, 0.0, 8, 256
-            )
-            dofs_1 = max(dofs_1, dofs_1m)
-            rhs_1 += rhs_1m
-        pq1_synth_ms = 1000.0 * (time.perf_counter() - t_s)
-        raw_pq1 = _certify_and_package_candidates(
-            pl,
-            Pi_pes=pi_pq1_pes,
-            Pi_map=pi_pq1_map,
-            s0=s0,
-            gm=gm,
-            phi_goal=0.0,
-            lo_info=lo_pair,
-            synth_ms=pq1_synth_ms,
-            extra={"active_portal_dofs": int(dofs_1), "query_lu_rhs": int(rhs_1)},
-        )
-
-        # (iv-b) FS_1rd: Matched 1-round Full-State
-        t_s = time.perf_counter()
-        pi_fs1_anc, _ = synthesize_full_state_cole_hopf_policy(
-            pl.P_lo_policy_csr, pl.q_hi, pl.lam, gm, s0, linear_solver="splu"
-        )
-        rob_fs1 = solve_kriging_green_robust_policy(
-            pl.tabular_table,
-            pl.kg_row_table,
-            pi_fs1_anc,
-            gm,
-            s0,
-            pl.lam,
-            phi_goal=0.0,
-            improvement_rounds=1,
-            stop_on_stall=False,
-        )
-        pi_fs1_pes = rob_fs1["Pi_ext_csr"]
-        pi_fs1_map, _ = (
-            synthesize_full_state_cole_hopf_policy(
-                pl.P_map_safe_csr, pl.q_map_safe, pl.lam, gm, s0, linear_solver="splu"
-            )
-            if (pl.has_map_channel and pl.P_map_safe_csr is not None and pl.q_map_safe is not None)
-            else (None, {})
-        )
-        fs1_synth_ms = 1000.0 * (time.perf_counter() - t_s)
-        raw_fs1 = _certify_and_package_candidates(
-            pl,
-            Pi_pes=pi_fs1_pes,
-            Pi_map=pi_fs1_map,
-            s0=s0,
-            gm=gm,
-            phi_goal=0.0,
-            lo_info=lo_pair,
-            synth_ms=fs1_synth_ms,
-            extra={"improvement_proposals_evaluated": int(rob_fs1["iterations"])},
-        )
-
-        for arm_key, raw_res in (
-            (ARM_PQ_0RD, raw_pq0),
-            (ARM_FS_KRYLOV_0RD, raw_kr0),
-            (ARM_DIRECT_SPLU_0RD, raw_lu0),
-            (ARM_PQ_1RD, raw_pq1),
-            (ARM_FS_1RD, raw_fs1),
-        ):
             ver = verify_planner_mode_result_zero_slack(
-                env, sup_true, s0, gm, raw_res, v_star_cache=v_star_cache, cache_key=t_idx
+                env, sup_true, s0, gm, raw, v_star_cache=v_star_cache, cache_key=t_idx
             )
-            ver["policy_synth_ms"] = float(raw_res["policy_synth_ms"])
-            ver["upper_cert_ms"] = float(raw_res["upper_cert_ms"])
-            for opt_k in ("splu_factor_ms", "krylov_iters", "n_linear_solves", "query_lu_rhs", "active_portal_dofs"):
-                if opt_k in raw_res:
-                    ver[opt_k] = raw_res[opt_k]
-            verified_by_arm[arm_key].append(ver)
-            timing_by_arm[arm_key].append({
-                "policy_synth_ms": float(raw_res["policy_synth_ms"]),
-                "upper_cert_ms": float(raw_res["upper_cert_ms"]),
-                "policy_solve_ms": float(raw_res["policy_solve_ms"]),
-                "single_query_ms": float(raw_res["single_query_ms"]),
-            })
+            ver.update({key: raw[key] for key in (
+                "policy_synth_ms", "upper_cert_ms", "synthesis_only_s", "cert_eval_s",
+                "global_cert_eval_s", "polish_cert_eval_s",
+            )})
+            ver.update(extra)
+            verified_by_arm[arm].append(ver)
 
     arms_out: Dict[str, Any] = {}
     for arm_key in ALL_SOLVER_ARMS:
-        is_pq = arm_key in (ARM_PQ_0RD, ARM_PQ_1RD)
-        solver_init_ms = pq_solver_init_ms if is_pq else fs_solver_init_ms
-        total_init_ms = stat_init_ms + solver_init_ms
-        s_ver = summarize_verified_task_records(verified_by_arm[arm_key])
-        mean_synth_ms = float(np.mean([x["policy_synth_ms"] for x in timing_by_arm[arm_key]]))
-        mean_ucert_ms = float(np.mean([x["upper_cert_ms"] for x in timing_by_arm[arm_key]]))
+        setup_ms = solver_init_ms[arm_key]
+        total_init_ms = stat_init_ms + setup_ms
+        records = verified_by_arm[arm_key]
+        s_ver = summarize_verified_task_records(records)
+        mean_synth_ms = float(np.mean([r["policy_synth_ms"] for r in records]))
+        mean_ucert_ms = float(np.mean([r["upper_cert_ms"] for r in records]))
         mean_psolve_ms = float(s_ver["mean_policy_solve_ms"])
         mean_squery_ms = float(s_ver["mean_single_query_ms"])
 
         arms_out[arm_key] = {
-            "solver_init_ms": float(solver_init_ms),
+            "solver_init_ms": setup_ms,
+            "portal_setup_s": portal_setup_ms[arm_key] / 1000.0,
             "total_init_ms": float(total_init_ms),
             "mean_policy_synth_ms": mean_synth_ms,
             "mean_upper_cert_ms": mean_ucert_ms,
+            "synthesis_only_s": mean_synth_ms / 1000.0,
+            "cert_eval_s": mean_ucert_ms / 1000.0,
             "mean_policy_solve_ms": mean_psolve_ms,
             "mean_single_query_ms": mean_squery_ms,
-            "amortization_synth_only": _build_amortization_curve(solver_init_ms / 1000.0, mean_synth_ms / 1000.0),
+            "amortization_synth_only": _build_amortization_curve(setup_ms / 1000.0, mean_synth_ms / 1000.0),
             "amortization_certified_policy": _build_amortization_curve(total_init_ms / 1000.0, mean_psolve_ms / 1000.0),
             "amortization_full_query": _build_amortization_curve(total_init_ms / 1000.0, mean_squery_ms / 1000.0),
             "summary": s_ver,
@@ -814,8 +908,8 @@ def _evaluate_exp6_instance(job: Dict[str, Any]) -> Dict[str, Any]:
         "pq_factor_mib": float(pq_factor_bytes / (1024.0 * 1024.0)),
         "direct_splu_two_channel_mib": float(max_direct_splu_bytes / (1024.0 * 1024.0)),
         "stat_init_ms": float(stat_init_ms),
-        "pq_solver_init_ms": float(pq_solver_init_ms),
-        "fs_solver_init_ms": float(fs_solver_init_ms),
+        "pq_solver_init_ms": solver_init_ms[ARM_PQ_0RD],
+        "fs_solver_init_ms": solver_init_ms[ARM_FS_KRYLOV_0RD],
         "steps": steps,
         "n_tasks": len(tasks),
         "full_dataset_sha256": _dataset_sha256(ds_full),
@@ -842,8 +936,9 @@ def _aggregate_scale(scale_key: str, inst_list: Sequence[Dict[str, Any]]) -> Dic
         undec += int(s_arm["undecided_checks"])
         passes += int(s_arm["oracle_pass_count"])
 
-        is_pq = arm_key in (ARM_PQ_0RD, ARM_PQ_1RD)
-        sol_init_s = mean_pq_init_s if is_pq else mean_fs_init_s
+        arm_instances = [r["arms"][arm_key] for r in inst_list]
+        sol_init_s = float(np.mean([a["solver_init_ms"] for a in arm_instances])) / 1000.0
+        portal_setup_s = float(np.mean([a["portal_setup_s"] for a in arm_instances]))
         tot_init_s = mean_stat_init_s + sol_init_s
         synth_s = float(np.mean([float(t["policy_synth_ms"]) for t in all_tasks])) / 1000.0
         ucert_s = float(np.mean([float(t["upper_cert_ms"]) for t in all_tasks])) / 1000.0
@@ -852,9 +947,13 @@ def _aggregate_scale(scale_key: str, inst_list: Sequence[Dict[str, Any]]) -> Dic
 
         pooled_arms[arm_key] = {
             "solver_init_s": sol_init_s,
+            "portal_setup_s": portal_setup_s,
             "total_init_s": tot_init_s,
             "mean_policy_synth_s": synth_s,
             "mean_upper_cert_s": ucert_s,
+            "synthesis_only_s": synth_s,
+            "cert_eval_s": ucert_s,
+            "synthesis_splu_calls": sum(int(t["synthesis_splu_calls"]) for t in all_tasks) if arm_key in (ARM_FS_KRYLOV_0RD, ARM_DIRECT_SPLU_0RD) else None,
             "mean_policy_solve_s": psolve_s,
             "mean_single_query_s": squery_s,
             "amortization_synth_only": _build_amortization_curve(sol_init_s, synth_s),
@@ -870,26 +969,26 @@ def _aggregate_scale(scale_key: str, inst_list: Sequence[Dict[str, Any]]) -> Dic
     fs1 = pooled_arms[ARM_FS_1RD]
 
     crossovers = {
-        "pq0_vs_fs_krylov0_synth_only": compute_exact_crossover_k(
+        "pq0_vs_fs_krylov0_synth_only": compute_crossover_k_star(
             pq0["solver_init_s"], pq0["mean_policy_synth_s"], kr0["solver_init_s"], kr0["mean_policy_synth_s"]
         ),
-        "pq0_vs_direct_splu0_synth_only": compute_exact_crossover_k(
+        "pq0_vs_direct_splu0_synth_only": compute_crossover_k_star(
             pq0["solver_init_s"], pq0["mean_policy_synth_s"], lu0["solver_init_s"], lu0["mean_policy_synth_s"]
         ),
-        "pq1_vs_fs1_synth_only": compute_exact_crossover_k(
+        "pq1_vs_fs1_synth_only": compute_crossover_k_star(
             pq1["solver_init_s"], pq1["mean_policy_synth_s"], fs1["solver_init_s"], fs1["mean_policy_synth_s"]
         ),
-        "pq0_vs_fs_krylov0_certified_policy": compute_exact_crossover_k(
-            pq0["total_init_s"], pq0["mean_policy_solve_s"], kr0["total_init_s"], kr0["mean_policy_solve_s"]
+        "pq0_vs_fs_krylov0_certified_policy": compute_crossover_k_star(
+            pq0["solver_init_s"], pq0["mean_policy_solve_s"], kr0["solver_init_s"], kr0["mean_policy_solve_s"]
         ),
-        "pq0_vs_direct_splu0_certified_policy": compute_exact_crossover_k(
-            pq0["total_init_s"], pq0["mean_policy_solve_s"], lu0["total_init_s"], lu0["mean_policy_solve_s"]
+        "pq0_vs_direct_splu0_certified_policy": compute_crossover_k_star(
+            pq0["solver_init_s"], pq0["mean_policy_solve_s"], lu0["solver_init_s"], lu0["mean_policy_solve_s"]
         ),
-        "pq1_vs_fs1_certified_policy": compute_exact_crossover_k(
-            pq1["total_init_s"], pq1["mean_policy_solve_s"], fs1["total_init_s"], fs1["mean_policy_solve_s"]
+        "pq1_vs_fs1_certified_policy": compute_crossover_k_star(
+            pq1["solver_init_s"], pq1["mean_policy_solve_s"], fs1["solver_init_s"], fs1["mean_policy_solve_s"]
         ),
-        "pq0_vs_fs1_confirmation_pairing_full_query": compute_exact_crossover_k(
-            pq0["total_init_s"], pq0["mean_single_query_s"], fs1["total_init_s"], fs1["mean_single_query_s"]
+        "pq0_vs_fs1_confirmation_pairing_full_query": compute_crossover_k_star(
+            pq0["solver_init_s"], pq0["mean_single_query_s"], fs1["solver_init_s"], fs1["mean_single_query_s"]
         ),
     }
 
@@ -1033,6 +1132,13 @@ def run_exp6_pq_scale_crossover(
     tot_passes = sum(int(s["oracle_pass_count"]) for s in scales_out.values())
     tot_viols = sum(int(s["zero_slack_violations"]) for s in scales_out.values())
     tot_undec = sum(int(s["undecided_checks"]) for s in scales_out.values())
+    witness_passes = sum(
+        all((r["post_seal_witnesses"].get(key) or {}).get("passed") is True
+            for key in ("cost_contract", "transition_contract"))
+        for r in raw_insts
+    )
+    all_witnesses_passed = bool(raw_insts) and witness_passes == len(raw_insts)
+    all_zero_slack_verified = tot_viols == 0 and tot_undec == 0
 
     post_manifest = verify_frozen_packages_untouched()
     if pre_manifest["option_b_source_sha256"] != post_manifest["option_b_source_sha256"]:
@@ -1047,7 +1153,11 @@ def run_exp6_pq_scale_crossover(
         "oracle_pass_count": tot_passes,
         "zero_slack_violations": tot_viols,
         "undecided_checks": tot_undec,
-        "all_zero_slack_verified": (tot_viols == 0 and tot_undec == 0),
+        "all_zero_slack_verified": all_zero_slack_verified,
+        "all_witnesses_passed": all_witnesses_passed,
+        "witness_passed_instances": witness_passes,
+        "n_instances": len(raw_insts),
+        "all_verified": all_zero_slack_verified and all_witnesses_passed,
         "scales": scales_out,
         "frozen_immutability_check": post_manifest,
         "wall_clock_s": float(time.perf_counter() - t0),
@@ -1061,7 +1171,7 @@ def run_exp6_pq_scale_crossover(
             out_p / "exp6_sha256_manifest.json",
             {
                 "experiment": "exp6_pq_scale_crossover",
-                "status": "PASS" if summary["all_zero_slack_verified"] else "FAIL_OR_UNDECIDED",
+                "status": "PASS" if summary["all_verified"] else "FAIL_OR_UNDECIDED",
                 "smoke": bool(smoke),
                 "files_sha256": {
                     "exp6_pq_scale_crossover.json": json_sha,
@@ -1079,6 +1189,11 @@ def format_exp6_markdown(summary: Dict[str, Any]) -> str:
         "",
         f"- **Mode**: `{'smoke' if summary['smoke'] else 'full'}` | **Workers**: `{summary['max_workers']}` | **Elapsed**: `{_fmt(summary['wall_clock_s'], 2, suffix='s')}`",
         f"- **Zero-Slack Interval Oracle**: **`{summary['zero_slack_violations']}`** violations, **`{summary['undecided_checks']}`** undecided (`{summary['oracle_pass_count']}` checks passed)",
+        f"- **Structural witnesses** passed on `{summary['witness_passed_instances']}/{summary['n_instances']}` instances.",
+        "",
+        "The shared statistical fit is timed once per instance. Solver setup includes sparse matrix assembly and, for each PQ arm, independent spectral decomposition and Schur setup. FS arms have zero portal setup time.",
+        "",
+        "FS-Krylov synthesis uses zero `splu` calls. Certification evaluation includes the frozen global verifier's sparse direct transpose solve for all arms and any certified acceptance checks of the one-round row-Bellman proposals.",
         "",
     ]
 
@@ -1086,14 +1201,17 @@ def format_exp6_markdown(summary: Dict[str, Any]) -> str:
         lines.extend([
             f"## Scale `{sk}` (`mean N = {_fmt(sd['mean_n_states'], 1)}`, `|Gamma|/N = {_fmt(sd['mean_separator_fraction'], 2, scale=100.0, suffix='%')}`, `PQ LUs = {_fmt(sd['mean_pq_factor_mib'], 2, suffix=' MiB')}` vs `Direct-SPLU = {_fmt(sd['mean_direct_splu_mib'], 2, suffix=' MiB')}`)",
             "",
-            "| Solver Arm | Solver Init (s) | Synth Only (s) | Cert. Policy (s) | Full Query (s) | Mean `J` | Mean `U` | Mean `W` | Viols |",
-            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            f"Mean shared statistical fit `{_fmt(sd['mean_stat_init_s'], 4, suffix=' s')}`.",
+            "",
+            "| Solver Arm | Solver Setup (s) | Portal Setup (s) | Synthesis Only (s) | Certification Evaluation (s) | Certified Policy (s) | Full Query (s) | Mean `J` | Mean `U` | Mean `W` | Viols |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ])
         for arm_key in ALL_SOLVER_ARMS:
             ad = sd["pooled_arms"][arm_key]
             ms = ad["summary"]
             lines.append(
-                f"| `{arm_key}` | {_fmt(ad['solver_init_s'], 3)} | **{_fmt(ad['mean_policy_synth_s'], 4)}** | "
+                f"| `{arm_key}` | {_fmt(ad['solver_init_s'], 3)} | {_fmt(ad['portal_setup_s'], 3)} | "
+                f"**{_fmt(ad['synthesis_only_s'], 4)}** | {_fmt(ad['cert_eval_s'], 4)} | "
                 f"{_fmt(ad['mean_policy_solve_s'], 4)} | {_fmt(ad['mean_single_query_s'], 4)} | "
                 f"{_fmt(ms['mean_J'], 3)} | {_fmt(ms['mean_U'], 3)} | {_fmt(ms['mean_W'], 3)} | {ms['zero_slack_violations']} |"
             )
@@ -1102,8 +1220,10 @@ def format_exp6_markdown(summary: Dict[str, Any]) -> str:
             "",
             "### Crossover Query Count `K*(N)` & Multi-Query Speedup Ratios",
             "",
-            "| Pairing | Regime | Exact `K*(N)` | Speedup `K=24` | Speedup `K=100` | Speedup `K=500` | Asymptotic |",
-            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
+            "`K*` marks the first strict overtake. `K_max` includes a tie at the upper endpoint of a finite winning window.",
+            "",
+            "| Pairing | Regime | Exact `K*` | Exact `K_max` | Speedup `K=24` | Speedup `K=100` | Speedup `K=500` | Asymptotic |",
+            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
         ])
         for c_key, c_lbl in (
             ("pq0_vs_fs_krylov0_synth_only", "PQ (0-rd) vs FS-Krylov (0-rd) [Synth]"),
@@ -1115,9 +1235,10 @@ def format_exp6_markdown(summary: Dict[str, Any]) -> str:
             ("pq0_vs_fs1_confirmation_pairing_full_query", "PQ (0-rd) vs FS (1-rd) [Full Query]"),
         ):
             cr = sd["crossovers"][c_key]
-            k_str = str(cr["exact_K_star"]) if cr["exact_K_star"] is not None else "never"
+            k_str = str(cr["exact_K_star"]) if cr["exact_K_star"] is not None else "—"
+            k_max_str = str(cr["exact_K_max"]) if cr["exact_K_max"] is not None else "—"
             lines.append(
-                f"| {c_lbl} | `{cr['crossover_regime']}` | **{k_str}** | "
+                f"| {c_lbl} | `{cr['crossover_regime']}` | **{k_str}** | **{k_max_str}** | "
                 f"{_fmt(cr['speedup_at_K24'], 3, suffix='x')} | "
                 f"{_fmt(cr['speedup_at_K100'], 3, suffix='x')} | "
                 f"**{_fmt(cr['speedup_at_K500'], 3, suffix='x')}** | "
@@ -1175,11 +1296,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"passes={res['oracle_pass_count']} "
         f"violations={res['zero_slack_violations']} "
         f"undecided={res['undecided_checks']} "
+        f"witnesses={res['witness_passed_instances']}/{res['n_instances']} "
         f"elapsed={_fmt(res['wall_clock_s'], 2, suffix='s')} "
         f"out={out_dir}",
         flush=True,
     )
-    return 0 if res["all_zero_slack_verified"] else 1
+    return 0 if res["all_verified"] else 1
 
 
 if __name__ == "__main__":
