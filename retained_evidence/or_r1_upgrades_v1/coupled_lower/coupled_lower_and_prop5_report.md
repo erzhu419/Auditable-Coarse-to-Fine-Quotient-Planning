@@ -1,6 +1,6 @@
 # Frontiers 1A & 2: Non-Rectangular Lower Certification, Asymmetry, & Proposition 5 Constrained-Policy Report
 
-- Mode: `full` | Wall clock: `214.02s`
+- Mode: `full` | Wall clock: `208.20s`
 - Zero-slack oracle checks: **`1024` passed, `0` violations, `0` undecided**
 - Oracle and structural witness gate: **PASS**
 

@@ -31,6 +31,7 @@ from learned_portal_phase3.or_r1_upgrades.coupled_lower_bound import (
     certify_intersected_lower_bound,
     certify_subspace_polytope_lower_bound,
     circumscribed_unit_ball_polytope,
+    coupled_lower_result_to_json_record,
     run_exp_coupled_lower_and_prop5,
     sample_ucorridor_detour_tasks,
 )
@@ -38,7 +39,7 @@ from learned_portal_phase3.or_supplementary.exp2_or_fulfillment_network import (
     build_multi_hub_fulfillment_ssp,
     sample_fulfillment_od_tasks,
 )
-from learned_portal_phase3.or_supplementary.oracle_and_utils import post_seal_structural_witnesses
+from learned_portal_phase3.or_supplementary.oracle_and_utils import post_seal_structural_witnesses, sanitize_for_json
 from learned_portal_phase3.row_confidence_study.row_kl_certificates import build_row_kl_confidence_table
 from learned_portal_phase3.spql_core import (
     EmpiricalTrajectoryDataset,
@@ -142,6 +143,28 @@ def test_holder_blended_vertex_certifies_finite_mixed_alpha_bound() -> None:
     assert diag["status"] == "certified_holder_blended_v_space"
     assert math.isfinite(L_poly)
     assert L_poly <= v_lo
+
+
+def test_all_zero_alpha_fallback_python_and_json_contract() -> None:
+    visits = np.array([2, 2])
+    counts = sp.csr_matrix([[1, 1], [1, 1]])
+    # Every observed cost is q_min. Keeping the entire floor forces alpha to zero.
+    ds = EmpiricalTrajectoryDataset(2, 4, visits, counts, visits.astype(float), 1.0, 2.0, 1.0)
+    planner = KrigingGreenSPQLPlanner(
+        ds, regime="regime_b2_track2a", coords=np.array([[0., 0.], [1., 0.]]),
+        known_support_csr=counts, n_cost_basis=2, n_drift_landmarks=1,
+    )
+    res = certify_subspace_polytope_lower_bound(planner, 0, np.array([False, True]), q_keep_frac=1.0)
+    assert res["alpha_mean"] == 0.0
+    assert res["status"] == "polytope_fallback_to_intersect"
+    assert res["L_poly"] == res["L_poly_vertex_max"] == -math.inf
+    assert math.isfinite(res["L_intersect"])
+    assert res["L_coupled"] == res["L_intersect"]
+
+    json_rec = coupled_lower_result_to_json_record(res)
+    assert json_rec["L_poly"] is None and json_rec["L_poly_vertex_max"] is None
+    decoded = json.loads(json.dumps(sanitize_for_json(json_rec), allow_nan=False))
+    assert decoded["L_poly"] is None and decoded["L_poly_vertex_max"] is None
 
 
 def test_expedite_projection_respects_tiny_cap() -> None:
@@ -382,11 +405,23 @@ def test_smoke_driver_outputs_and_zero_violations(tmp_path: Path) -> None:
     lower = loaded["frontier_1a"]
     records = [r for domain in lower.values() for r in domain["records"]]
     assert len(records) == 8
-    for domain in lower.values():
+    for name, domain in lower.items():
         seeds = domain["per_seed_records"]
         assert [r["seed"] for r in seeds] == domain["seeds"]
         assert np.mean([r["effective_rank_d_eff"] for r in seeds]) == domain["mean_eff_rank_P"]
         assert np.mean([r["top3_energy_fraction"] for r in seeds]) == pytest.approx(domain.get("mean_top3_energy_P", 1.0))
+        assert np.mean([r["effective_rank_d_eff_Q"] for r in seeds]) == domain["mean_eff_rank_Q"]
+        for r in seeds:
+            assert r["p_theta"] == domain["p_theta"]
+            assert r["effective_rank_d_eff_P"] == r["effective_rank_d_eff"]
+            energy = r["top_k_energy_P"]
+            assert set(energy) == {"1", "2", "3", "4"}
+            assert all(math.isfinite(energy[k]) for k in ("1", "2", "3"))
+            assert energy["3"] == r["top3_energy_fraction"]
+            if name == "ucorridor_lowdim":
+                assert r["p_theta"] == 3 and energy["4"] is None
+            else:
+                assert isinstance(energy["4"], float) and math.isfinite(energy["4"])
 
     for domain, classes in loaded["frontier_2_prop5"].items():
         queries = {(r["seed"], r["query_idx"]) for r in lower[domain]["records"]}

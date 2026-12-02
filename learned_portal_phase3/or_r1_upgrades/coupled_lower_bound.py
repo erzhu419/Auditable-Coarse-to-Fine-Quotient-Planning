@@ -673,7 +673,10 @@ def compute_whitened_transition_diagnostics(planner: KrigingGreenSPQLPlanner) ->
     tot_energy = max(float(np.sum(sv_p ** 2)), 1e-300)
     e_p = (sv_p ** 2) / tot_energy
     eff_rank_p = float(1.0 / max(float(np.sum(e_p ** 2)), 1e-300))
-    top_k_e = {str(k): float(np.sum(e_p[: min(k, len(e_p))])) for k in (1, 2, 3, 4)}
+    top_k_e = {
+        str(k): float(np.sum(e_p[:k])) if k <= len(e_p) else None
+        for k in (1, 2, 3, 4)
+    }
 
     d_norms_hi = _scaled_row_l2_hi(D_phi_w)
     out.update({
@@ -710,6 +713,12 @@ def certify_subspace_polytope_lower_bound(
     and returns `L_coupled = max(L_intersect, L_poly)` with full spectral & Bregman diagnostics.
 
     Strictly zero-oracle: subspace `U` is chosen exclusively from empirical whitened features `D_phi_w`.
+
+    In Python, early returns that use only the intersection have `L_poly=None`.
+    After vertex evaluation, `L_poly` and `L_poly_vertex_max` are floats.
+    The all-zero-alpha fallback returns negative infinity for both and uses
+    `L_intersect` for `L_coupled`. For JSON, `coupled_lower_result_to_json_record`
+    preserves finite values and converts non-finite polytope bounds to null.
     """
     t0 = time.perf_counter()
     gm = np.asarray(goal_mask, dtype=bool)
@@ -907,8 +916,8 @@ def certify_subspace_polytope_lower_bound(
 
     return {
         "L_coupled": float(L_coupled),
-        "L_poly": finite_or_none(L_poly),
-        "L_poly_vertex_max": finite_or_none(L_poly_max),
+        "L_poly": float(L_poly),
+        "L_poly_vertex_max": float(L_poly_max),
         "L_intersect": float(L_intersect),
         "L_base": float(L_base),
         "L_direct": float(inter["L_direct"]),
@@ -932,6 +941,15 @@ def certify_subspace_polytope_lower_bound(
         "status": "certified_coupled_polytope" if math.isfinite(L_poly) else "polytope_fallback_to_intersect",
         "eval_ms": 1000.0 * (time.perf_counter() - t0),
     }
+
+
+def coupled_lower_result_to_json_record(res: Dict[str, Any]) -> Dict[str, Any]:
+    """Copy a certificate result with non-finite polytope bounds represented by JSON null."""
+    record = res.copy()
+    for key in ("L_poly", "L_poly_vertex_max"):
+        if key in record:
+            record[key] = finite_or_none(record[key])
+    return record
 
 
 # ---------------------------------------------------------------------------
@@ -1369,7 +1387,9 @@ def _eval_ucorridor_seed(args: Tuple[int, int, int]) -> Dict[str, Any]:
     for q_idx, (s0, gm) in enumerate(tasks):
         v_lo, v_hi = certify_true_optimal_value_interval(env, gm, 0.0, s0)
         v_mid = 0.5 * (v_lo + v_hi)
-        res = certify_subspace_polytope_lower_bound(pl, s0, gm, k_subspace=3, cached_diag=diag)
+        res = coupled_lower_result_to_json_record(
+            certify_subspace_polytope_lower_bound(pl, s0, gm, k_subspace=3, cached_diag=diag)
+        )
         # Oracle ceiling with true P and certified q_lo (measures exact transition lower-bound gap!)
         L_trueP_qlo, _ = solve_multistep_optimistic_lower_bound(sup, env.P_true, env.P_true, pl.q_lo, pl.q_min, pl.lam, gm, s0)
         # Zero-slack oracle verification for L_base, L_intersect, L_poly, L_coupled
@@ -1410,6 +1430,7 @@ def _eval_ucorridor_seed(args: Tuple[int, int, int]) -> Dict[str, Any]:
         "n_states": int(env.n_states),
         "p_theta": int(pl.trans_cert.p_total),
         "eff_rank_P": diag["eff_rank_P"],
+        "eff_rank_Q": diag.get("eff_rank_Q"),
         "top_k_energy_P": diag["top_k_energy_P"],
         "R_ell": float(pl.trans_cert.ellipsoid_radius_R),
         "records": records,
@@ -1454,7 +1475,9 @@ def _eval_rkhs_domain_seed(args: Tuple[str, int, int, int, bool]) -> Dict[str, A
         v_mid = 0.5 * (v_lo + v_hi)
 
         # Frontier 1A: Pairwise row bounds, k=2 polytope and cost/transition gap attribution.
-        res_lo = certify_subspace_polytope_lower_bound(pl, s0, gm, k_subspace=2, cached_diag=diag)
+        res_lo = coupled_lower_result_to_json_record(
+            certify_subspace_polytope_lower_bound(pl, s0, gm, k_subspace=2, cached_diag=diag)
+        )
         L_trueP_qlo, _ = solve_multistep_optimistic_lower_bound(sup_true, env.P_true, env.P_true, pl.q_lo, pl.q_min, pl.lam, gm, s0)
         L_qtrue_uncP, _ = solve_multistep_optimistic_lower_bound(
             pl.lower_support_csr, pl.lower_P_lo_csr, pl.lower_P_hi_csr, env.q_true, pl.q_min, pl.lam, gm, s0,
@@ -1661,9 +1684,13 @@ def _render_report_markdown(summary: Dict[str, Any]) -> str:
 def _spectral_seed_records(runs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return [
         {
-            "seed": run["seed"],
+            "seed": int(run["seed"]),
+            "p_theta": int(run["p_theta"]),
             "effective_rank_d_eff": run["eff_rank_P"],
+            "effective_rank_d_eff_P": run["eff_rank_P"],
+            "effective_rank_d_eff_Q": run.get("eff_rank_Q"),
             "top3_energy_fraction": run["top_k_energy_P"]["3"],
+            "top_k_energy_P": {str(k): run["top_k_energy_P"].get(str(k)) for k in (1, 2, 3, 4)},
         }
         for run in runs
     ]
@@ -1701,11 +1728,13 @@ def run_exp_coupled_lower_and_prop5(
             rkhs_res = [f.result() for f in fut_rk]
 
     uc_recs = [r for s in uc_res for r in s["records"]]
+    uc_ranks_q = [s["eff_rank_Q"] for s in uc_res if s["eff_rank_Q"] is not None]
     uc_agg = {
         "seeds": [s["seed"] for s in uc_res],
         "per_seed_records": _spectral_seed_records(uc_res),
         "p_theta": int(uc_res[0]["p_theta"]),
         "mean_eff_rank_P": float(np.mean([s["eff_rank_P"] for s in uc_res])),
+        "mean_eff_rank_Q": float(np.mean(uc_ranks_q)) if uc_ranks_q else None,
         "mean_R_ell": float(np.mean([s["R_ell"] for s in uc_res])),
         "n_queries": len(uc_recs),
         "mean_V_star": float(np.mean([r["V_star"] for r in uc_recs])),
