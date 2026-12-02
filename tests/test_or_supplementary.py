@@ -37,9 +37,16 @@ from learned_portal_phase3.or_supplementary import (
 )
 from learned_portal_phase3.or_supplementary import exp3_conservatism_and_gap as exp3
 from learned_portal_phase3.or_supplementary import oracle_and_utils as oracle
+from learned_portal_phase3.or_supplementary import run_or_supplementary_suite as suite
 from learned_portal_phase3.or_supplementary.exp1_radius_false_positives import (
     _escape_bound_stats,
 )
+from learned_portal_phase3.or_supplementary.exp2_or_fulfillment_network import (
+    TRACK2A_KNOWN,
+    _same_policy_attribution_summary,
+    format_exp2_markdown,
+)
+from learned_portal_phase3.or_supplementary.exp4_prior_misspecification import format_exp4_markdown
 from learned_portal_phase3.or_supplementary.oracle_and_utils import sha256_file
 from learned_portal_phase3.or_supplementary.run_or_supplementary_suite import (
     main as suite_cli_main,
@@ -55,50 +62,119 @@ def two_state_probe():
     return env, np.array([False, True]), passive[:1]
 
 
-def test_nonfinite_certificate_claims_fail_closed(two_state_probe):
-    env, goal, policy = two_state_probe
-    result = {
-        "Pi_ext_csr": policy, "Pi_row_csr": policy,
+@pytest.fixture
+def two_state_certified_result(two_state_probe):
+    _, _, policy = two_state_probe
+    digest = oracle.serialize_policy_csr(policy)["sha256"]
+    return {
+        "Pi_ext_csr": policy, "Pi_row_csr": policy, "Pi_row_cand_csr": policy,
+        "policy_sha256": digest, "row_policy_sha256": digest, "row_cand_policy_sha256": digest,
         "L": 1.0, "L_direct": 1.0, "L_row": 1.0,
-        "U": math.inf, "U_row": math.inf, "U_global": math.nan,
+        "U": 1.0, "U_row": 1.0, "U_row_cand": 1.0,
+        "U_global": 1.0, "info_row": {"U_row": 1.0, "U_global": 1.0},
+        "selected_candidate": "row", "row_cand_available": True, "map_available": False,
     }
+
+
+def test_nonfinite_certificate_claims_fail_closed(two_state_probe, two_state_certified_result):
+    env, goal, _ = two_state_probe
+    result = two_state_certified_result
+    result.update(U=math.inf, U_row=math.inf, U_global=math.nan)
     audit = verify_planner_mode_result_zero_slack(env, env.P_true, 0, goal, result)
-    assert audit["zero_slack_violations"] == 3
-    assert audit["upper_checks"] == {
-        "deployed": {"U": oracle.VIOLATION, "U_global": oracle.VIOLATION},
-        "row": {"U_row": oracle.VIOLATION},
-    }
+    assert audit["zero_slack_violations"] >= 3
+    assert audit["upper_checks"]["deployed"] == {"U": oracle.VIOLATION, "U_global": oracle.VIOLATION}
+    assert audit["upper_checks"]["row"] == {"U_row": oracle.VIOLATION}
 
 
 @pytest.mark.parametrize("field", ["L", "U", "U_row"])
-@pytest.mark.parametrize("invalid", ["missing", None, math.nan, -math.inf])
-def test_required_certificate_claims_fail_closed(two_state_probe, field, invalid):
-    env, goal, policy = two_state_probe
-    result = {
-        "Pi_ext_csr": policy, "Pi_row_csr": policy,
-        "L": 1.0, "L_direct": 1.0, "L_row": 1.0, "U": 1.0, "U_row": 1.0,
-    }
+@pytest.mark.parametrize("invalid", ["missing", None, math.nan, -math.inf, "1.0"])
+def test_required_certificate_claims_fail_closed(two_state_probe, two_state_certified_result, field, invalid):
+    env, goal, _ = two_state_probe
+    result = two_state_certified_result
     if invalid == "missing":
         del result[field]
     else:
         result[field] = invalid
     audit = verify_planner_mode_result_zero_slack(env, env.P_true, 0, goal, result)
-    assert audit["zero_slack_violations"] == 1
+    check = {"L": audit["lower_checks"], "U": audit["upper_checks"]["deployed"],
+             "U_row": audit["upper_checks"]["row"]}[field]
+    assert check[field] == oracle.VIOLATION
+    assert audit["zero_slack_violations"] >= 1
 
 
-def test_candidate_structural_and_explicit_map_global_claims_are_checked(two_state_probe):
+def test_candidate_structural_and_explicit_map_global_claims_are_checked(two_state_probe, two_state_certified_result):
     env, goal, policy = two_state_probe
-    result = {
-        "Pi_ext_csr": policy, "Pi_row_csr": policy, "Pi_row_cand_csr": policy, "Pi_map_csr": policy,
-        "L": 1.0, "L_direct": 1.0, "L_row": 1.0, "U": 1.0, "U_row": 1.0, "U_global": None,
-        "info_row": {"U_struct_row": 0.5}, "info_map": {"U_struct_row": 1.0, "U_global": 1.0},
-        "U_map_global": 0.5,
-    }
+    result = two_state_certified_result
+    result["info_row"]["U_struct_row"] = result["U_struct_row"] = 0.5
+    result.update(Pi_map_csr=policy, map_available=True, U_map_cand=1.0, U_map_global=0.5,
+                  info_map={"U_struct_row": 1.0, "U_row": 1.0, "U_global": 1.0})
     audit = verify_planner_mode_result_zero_slack(env, env.P_true, 0, goal, result)
-    assert audit["zero_slack_violations"] == 2
+    assert audit["zero_slack_violations"] == 3
     assert audit["upper_checks"]["row_cand"]["U_struct_row"] == oracle.VIOLATION
     assert audit["upper_checks"]["map_cand"]["U_struct_row"] == oracle.PASS
     assert audit["upper_checks"]["map_cand"]["U_map_global"] == oracle.VIOLATION
+
+
+@pytest.mark.parametrize("tamper", ["selected_candidate", "deployed_policy", "deployed_upper"])
+def test_selected_candidate_is_bound_to_verified_winner(two_state_probe, two_state_certified_result, tamper):
+    env, goal, policy = two_state_probe
+    result = two_state_certified_result
+    map_policy = 2.0 * policy
+    map_digest = oracle.serialize_policy_csr(map_policy)["sha256"]
+    result.update(Pi_map_csr=map_policy, map_policy_sha256=map_digest, map_available=True,
+                  U_map_cand=2.0, U_map_global=2.0, info_map={"U_row": 2.0, "U_global": 2.0})
+    genuine = verify_planner_mode_result_zero_slack(env, env.P_true, 0, goal, result)
+    assert genuine["zero_slack_violations"] == 0
+    assert genuine["recomputed_winner"] == "row"
+    assert genuine["deployed_sha256"] == genuine["row_sha256"] != genuine["map_sha256"] == map_digest
+
+    if tamper == "selected_candidate":
+        result["selected_candidate"] = "map"
+    elif tamper == "deployed_policy":
+        result.update(Pi_ext_csr=map_policy, policy_sha256=map_digest)
+    else:
+        result["U"] = 1.5
+    audit = verify_planner_mode_result_zero_slack(env, env.P_true, 0, goal, result)
+    assert audit["integrity_checks"][tamper] == oracle.VIOLATION
+    assert audit["zero_slack_violations"] == 1
+    assert audit["recomputed_winner"] == "row"
+    assert audit["selected_candidate"] == result["selected_candidate"]
+
+
+@pytest.mark.parametrize("flag", [True, None])
+def test_global_upper_fallback_requires_verified_same_policy_row(two_state_probe, two_state_certified_result, flag):
+    env, goal, policy = two_state_probe
+    result = two_state_certified_result
+    result.update(Pi_map_csr=policy, map_available=True, U_map_cand=1.0, U_map_global=math.inf,
+                  info_map={"U_row": 1.0, "U_global": math.inf}, global_upper_fallback=flag)
+    result["info_row"]["U_global"] = result["U_global"] = math.inf
+    audit = verify_planner_mode_result_zero_slack(env, env.P_true, 0, goal, result)
+    assert audit["recomputed_winner"] == "row"
+    assert audit["zero_slack_violations"] == 0
+    assert audit["global_upper_fallback"] is True
+    assert audit["upper_checks"]["deployed"] == {"U": oracle.PASS, "U_global": oracle.UNAVAILABLE}
+    assert audit["upper_checks"]["map_cand"]["U_map_global"] == oracle.UNAVAILABLE
+    assert audit["oracle_pass_count"] == 14
+
+    for invalid in (math.nan, -math.inf, "+inf"):
+        malformed = verify_planner_mode_result_zero_slack(env, env.P_true, 0, goal, dict(result, U_global=invalid))
+        assert malformed["upper_checks"]["deployed"]["U_global"] == oracle.VIOLATION
+        assert malformed["global_upper_fallback"] is False
+    bad_deployment = verify_planner_mode_result_zero_slack(env, env.P_true, 0, goal, dict(result, U=math.inf))
+    assert bad_deployment["upper_checks"]["deployed"] == {"U": oracle.VIOLATION, "U_global": oracle.VIOLATION}
+
+
+def test_global_upper_fallback_rejects_row_bound_from_another_policy(two_state_probe, two_state_certified_result):
+    env, goal, policy = two_state_probe
+    other_policy = 2.0 * policy
+    result = dict(two_state_certified_result, Pi_row_csr=other_policy, U_global=math.inf,
+                  row_policy_sha256=oracle.serialize_policy_csr(other_policy)["sha256"],
+                  info_row={"U_row": 0.5, "U_global": math.inf}, global_upper_fallback=True)
+    audit = verify_planner_mode_result_zero_slack(env, env.P_true, 0, goal, result)
+    assert audit["upper_checks"]["row"]["U_row"] == oracle.PASS
+    assert audit["upper_checks"]["row_cand"]["U_row"] == oracle.VIOLATION
+    assert audit["upper_checks"]["deployed"]["U_global"] == oracle.VIOLATION
+    assert audit["global_upper_fallback"] is False
 
 
 @pytest.mark.parametrize("interval", [(-math.inf, math.inf), (1.0, math.inf), (math.nan, 1.0)])
@@ -151,6 +227,16 @@ def test_exp3_exact_probability_box_excludes_zero_true_rows(seed):
     assert excluded == 0
 
 
+def test_exp3_row_caps_enclose_cancellation_case():
+    s = 9 * 2**-57
+    p_lo = np.array([s, 0.5, s, s])
+    caps = exp3._simplex_row_caps(p_lo, np.array([0, 4]))
+    assert Fraction(caps[1]) >= Fraction(48038396025285280, 48038396025285289)
+    for edge, cap in enumerate(caps):
+        exact_complement = 1 - sum(Fraction(p) for k, p in enumerate(p_lo) if k != edge)
+        assert Fraction(cap) >= exact_complement
+
+
 def test_exp3_cost_only_upper_and_ordering_against_exact_true_kernel(monkeypatch):
     goal = np.array([False, True, True])
     passive = csr_matrix([[0.2, 0.7, 0.1], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
@@ -182,6 +268,17 @@ def test_exp3_cost_only_upper_and_ordering_against_exact_true_kernel(monkeypatch
     assert audit["oracle_soundness_violations"] == audit["zero_slack_violations"] == 0
     assert audit["relaxation_ordering_diagnostics"] == {"lower_order_holds": False, "upper_order_holds": False}
     assert audit["chain_inequality_holds"] is False
+
+    monkeypatch.setattr(exp3, "certify_true_policy_value_interval", lambda *args, **kwargs: (-math.inf, math.inf))
+    unresolved = exp3.compute_task_gap_attribution(
+        env, planner, exp3._build_exact_true_transition_structures(env), None, None,
+        0, goal, 0.1, 0.0, 0.0, {"Pi_ext_csr": policy, "U": 5.0},
+    )
+    assert unresolved["undecided_checks"] > 0
+    gap_summary = exp3._summarize_gap_attribution([unresolved])
+    assert gap_summary["mean_V_pi"] is None
+    assert gap_summary["upper_cost_share_of_excess"] is None
+    oracle.canonical_json_bytes(oracle.sanitize_for_json(unresolved))
 
 
 def test_exp3_requires_pinned_fresh8_summary(tmp_path, monkeypatch):
@@ -283,6 +380,25 @@ def test_exp2_fulfillment_ssp_full_topology_witnesses_and_smoke_hierarchy():
     assert res2["undecided_checks"] == 0
     assert 0.0 < res2["pooled_ratios"]["track2a_over_tabular_known_coarse"] < 1.0
     assert 0.0 < res2["pooled_ratios"]["track2a_coarse_over_rowkl_option_a"] < 1.0
+    res2["pooled_ratios"]["track2a_over_tabular_known_coarse"] = None
+    res2["pooled_methods"][TRACK2A_KNOWN]["coarse_same_policy_attribution"] = _same_policy_attribution_summary([
+        {"U_tabular_row": math.inf, "U_struct_row": 30.8, "U_global": 28.1},
+    ] * 2)
+    md = format_exp2_markdown(res2)
+    assert "N/A" in md
+    assert "| 2 | 30.800 | 28.100 | **2.700** (8.77%) |" in md
+
+
+def test_exp2_occupancy_gain_uses_finite_pairs_without_tabular_upper():
+    pair = {"U_tabular_row": math.inf, "U_struct_row": 30.8, "U_global": 28.1}
+    verified = dict(pair, U_tabular_row=None, upper_checks={"deployed": {"U_tabular_row": oracle.UNAVAILABLE}})
+    report = _same_policy_attribution_summary([pair, verified])
+    assert report["n_total_tasks"] == report["n_finite_struct_vs_global"] == report["n_inf_tabular_row"] == 2
+    assert report["n_complete_triple"] == report["n_finite_tabular_row"] == 0
+    assert report["mean_U_struct_row"] == 30.8
+    assert report["mean_U_global"] == 28.1
+    assert report["mean_abs_reduction"] == report["mean_global_occupancy_coupling_gain"] == 30.8 - 28.1 > 0
+    assert report["mean_pct_reduction"] == pytest.approx(100 * (30.8 - 28.1) / 30.8)
 
 
 def test_exp3_pareto_counterfactual_chain_and_amortization():
@@ -339,6 +455,53 @@ def test_exp4_prior_misspecification_zero_slack_and_cliff_fallback():
 
     smooth_200 = res4["regimes"]["e2_smooth_seed_5000"]["gamma_sweep"]["2.00"]["regime_b2_track2a"]
     assert smooth_200["W_ratio_coarse_vs_matched_tabular"] < 1.0
+    assert smooth_200["deployed_value_oracle"]["coarse_spql"] == {"PASS": 2, "VIOLATION": 0, "UNDECIDED": 0}
+    assert smooth_200["post_seal_witnesses"]["cost_contract"]["passed"] is True
+    assert "passed" in smooth_200["post_seal_witnesses"]["transition_contract"]
+    smooth_200["W_ratio_coarse_vs_matched_tabular"] = None
+    smooth_200["coarse_spql"]["summary"]["mean_J"] = None
+    report = format_exp4_markdown(res4)
+    for label in ("Cost GoF Fallback", "Transition GoF Fallback", "Cost Witness", "Transition Witness",
+                  "Coarse Deployed `U` Oracle", "Full Deployed `U` Oracle", "N/A"):
+        assert label in report
+
+
+def test_unresolved_exp1_cli_persists_ledger_before_rendering(tmp_path, monkeypatch):
+    certify = oracle.certify_true_policy_value_interval
+    injected = False
+
+    def unresolved_once(*args, **kwargs):
+        nonlocal injected
+        if not injected:
+            injected = True
+            return (-math.inf, math.inf)
+        return certify(*args, **kwargs)
+
+    monkeypatch.setattr(oracle, "certify_true_policy_value_interval", unresolved_once)
+    stem = "exp1_radius_false_positives"
+    ledger_path = tmp_path / f"{stem}.json"
+    formatter = suite.format_exp1_markdown
+
+    def verify_ledger_then_render(result):
+        assert json.loads(ledger_path.read_text(encoding="utf-8")) == result
+        return formatter(result)
+
+    monkeypatch.setattr(suite, "format_exp1_markdown", verify_ledger_then_render)
+    rc = suite_cli_main(["--experiments", "exp1", "--smoke", "--max-workers", "1", "--output-dir", str(tmp_path)])
+    assert rc == 1
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert ledger["zero_slack_violations"] == 0
+    assert ledger["undecided_checks"] > 0
+    first_mode = ledger["pooled_by_radius"]["r_1.05h"]["methods"]["regime_0_tabular_multistep_radius"]["coarse_spql"]
+    assert first_mode["mean_J"] is None
+    first_task = ledger["per_map"][0]["radii"]["r_1.05h"]["methods"]["regime_0_tabular_multistep_radius"]["coarse_spql"]["tasks"][0]
+    assert first_task["J_interval"] == ["-inf", "+inf"]
+    assert "N/A" in (tmp_path / f"{stem}.md").read_text(encoding="utf-8")
+    assert "N/A" in (tmp_path / "REPORT_OR_SUPPLEMENTARY.md").read_text(encoding="utf-8")
+    manifest = json.loads((tmp_path / "sha256_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "FAIL_OR_UNDECIDED"
+    for name, digest in manifest["generated_files_sha256"].items():
+        assert sha256_file(tmp_path / name) == digest
 
 
 def test_unified_cli_runner_and_sha256_manifest(tmp_path: Path):
@@ -362,6 +525,7 @@ def test_unified_cli_runner_and_sha256_manifest(tmp_path: Path):
     assert rc == 0
 
     manifest = json.loads((out_dir / "sha256_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "PASS"
     files_map = manifest["generated_files_sha256"]
     assert set(files_map) == {
         "or_supplementary_summary.json", "REPORT_OR_SUPPLEMENTARY.md",

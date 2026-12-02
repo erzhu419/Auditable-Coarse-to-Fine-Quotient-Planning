@@ -49,9 +49,12 @@ from learned_portal_phase3.kriging_green_certificates.multistep_certificates_and
 from learned_portal_phase3.spql_core import UnknownDiscreteKLEnv
 
 from .oracle_and_utils import (
+    UNAVAILABLE,
+    _fmt,
     evaluate_option_a_row_kl_baseline,
     evaluate_plugin_ce_baseline,
     exact_width_ratio,
+    finite_or_none,
     post_seal_structural_witnesses,
     sanitize_for_json,
     summarize_plugin_ce_records,
@@ -395,26 +398,45 @@ def sample_fulfillment_od_tasks(
 
 
 def _same_policy_attribution_summary(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    """Compute exact same-policy attribution chain `U_tabular_row -> U_struct_row -> U_global`."""
-    valid = [
-        r for r in records
-        if r.get("U_tabular_row") is not None
-        and r.get("U_struct_row") is not None
-        and r.get("U_global") is not None
+    """Compute same-policy gains using the finite pairs for each comparison."""
+    endpoints = [
+        tuple(finite_or_none(r.get(key)) for key in ("U_tabular_row", "U_struct_row", "U_global"))
+        for r in records
     ]
-    if not valid:
-        return {"n_attributed_tasks": 0}
-    u_tab = np.array([float(r["U_tabular_row"]) for r in valid], dtype=float)
-    u_str = np.array([float(r["U_struct_row"]) for r in valid], dtype=float)
-    u_glb = np.array([float(r["U_global"]) for r in valid], dtype=float)
+    finite_tab = [tab for tab, _, _ in endpoints if tab is not None]
+    struct_global = [(struct, glob) for _, struct, glob in endpoints if struct is not None and glob is not None]
+    row_gains = [tab - struct for tab, struct, _ in endpoints if tab is not None and struct is not None]
+    total_gains = [tab - glob for tab, _, glob in endpoints if tab is not None and glob is not None]
+    occupancy_gains = [struct - glob for struct, glob in struct_global]
+
+    def mean(values):
+        return float(np.mean(values)) if values else None
+
+    mean_occupancy_gain = mean(occupancy_gains)
     return {
-        "n_attributed_tasks": len(valid),
-        "mean_U_tabular_row": float(np.mean(u_tab)),
-        "mean_U_struct_row": float(np.mean(u_str)),
-        "mean_U_global": float(np.mean(u_glb)),
-        "mean_row_tightening_gain": float(np.mean(u_tab - u_str)),
-        "mean_global_occupancy_coupling_gain": float(np.mean(u_str - u_glb)),
-        "mean_total_upper_gain": float(np.mean(u_tab - u_glb)),
+        "n_total_tasks": len(records),
+        "n_inf_tabular_row": sum(
+            r.get("U_tabular_row") in (math.inf, "+inf")
+            or r.get("upper_checks", {}).get("deployed", {}).get("U_tabular_row") == UNAVAILABLE
+            for r in records
+        ),
+        "n_finite_tabular_row": len(finite_tab),
+        "n_finite_tabular_vs_struct": len(row_gains),
+        "n_finite_tabular_vs_global": len(total_gains),
+        "n_finite_struct_vs_global": len(struct_global),
+        "n_complete_triple": sum(all(u is not None for u in triple) for triple in endpoints),
+        "n_unavailable_global": sum(bool(r.get("global_upper_fallback")) for r in records),
+        "mean_U_tabular_row": mean(finite_tab),
+        "mean_U_struct_row": mean([struct for struct, _ in struct_global]),
+        "mean_U_global": mean([glob for _, glob in struct_global]),
+        "mean_abs_reduction": mean_occupancy_gain,
+        "mean_pct_reduction": (
+            mean([100.0 * (struct - glob) / struct for struct, glob in struct_global])
+            if all(struct != 0.0 for struct, _ in struct_global) else None
+        ),
+        "mean_row_tightening_gain": mean(row_gains),
+        "mean_global_occupancy_coupling_gain": mean_occupancy_gain,
+        "mean_total_upper_gain": mean(total_gains),
     }
 
 
@@ -651,11 +673,11 @@ def run_exp2_or_fulfillment_network(
 
         witness_cost_pass = sum(
             1 for nr in net_results
-            if (nr["methods"][m_key]["post_seal_witnesses"] or {}).get("cost_contract", {}).get("passed") is True
+            if ((nr["methods"][m_key]["post_seal_witnesses"] or {}).get("cost_contract") or {}).get("passed") is True
         )
         witness_trans_pass = sum(
             1 for nr in net_results
-            if (nr["methods"][m_key]["post_seal_witnesses"] or {}).get("transition_contract", {}).get("passed") is True
+            if ((nr["methods"][m_key]["post_seal_witnesses"] or {}).get("transition_contract") or {}).get("passed") is True
         )
         pooled_methods[m_key] = {
             "mean_offline_init_ms": float(np.mean([nr["methods"][m_key]["offline_init_ms"] for nr in net_results])),
@@ -729,50 +751,48 @@ def format_exp2_markdown(summary: Dict[str, Any]) -> str:
     pr = summary["pooled_ratios"]
     ce = pm[PLUGIN_CE]
     oa = pm[ROWKL_OPTION_A]["summary"]
-    ce_j_str, ce_reg_str = ce["mean_J"], ce["mean_regret"]
-    if ce_j_str is None:
-        ce_j_str = ce_reg_str = "unresolved"
-    elif isinstance(ce_j_str, float):
-        ce_j_str, ce_reg_str = f"{ce_j_str:.3f}", f"{ce_reg_str:.3f}"
     lines = [
         "# Experiment 2 — Multi-Hub Stochastic Fulfillment & Consolidation Routing SSP (`Non-Spatial OR Domain`)",
         "",
-        f"- **Mode**: `{'smoke' if summary['smoke'] else 'full'}` | **Networks**: `{summary['seeds']}` (`mean N = {summary['mean_n_states']:.1f}`, sparse inter-hub dock fraction `{100.0 * summary['mean_portal_fraction']:.2f}%`)",
-        f"- **Sample Budget**: `{summary['steps_per_network']:,}` transitions/network | **Tasks**: `{summary['total_tasks']}` cross-hub OD routing queries (`mean V* = {oa['mean_V_star']:.3f}`)",
+        f"- **Mode**: `{'smoke' if summary['smoke'] else 'full'}` | **Networks**: `{summary['seeds']}` (`mean N = {_fmt(summary['mean_n_states'], 1)}`, sparse inter-hub dock fraction `{_fmt(summary['mean_portal_fraction'], 2, scale=100, suffix='%')}`)",
+        f"- **Sample Budget**: `{summary['steps_per_network']:,}` transitions/network | **Tasks**: `{summary['total_tasks']}` cross-hub OD routing queries (`mean V* = {_fmt(oa['mean_V_star'], 3)}`)",
         f"- **Zero-Slack Oracle**: **`{summary['zero_slack_violations']}`** violations, **`{summary['undecided_checks']}`** undecided (`{summary['oracle_pass_count']}` checks passed)",
-        f"- **Key Width Ratios**: Track 2A Coarse / Tabular Known = **`{pr['track2a_over_tabular_known_coarse']:.4f}`** | Track 2A Coarse / RowKL Option A = **`{pr['track2a_coarse_over_rowkl_option_a']:.4f}`** | Track 2B Coarse / Tabular Radius = **`{pr['track2b_over_tabular_radius_coarse']:.4f}`**",
+        f"- **Key Width Ratios**: Track 2A Coarse / Tabular Known = **`{_fmt(pr['track2a_over_tabular_known_coarse'])}`** | Track 2A Coarse / RowKL Option A = **`{_fmt(pr['track2a_coarse_over_rowkl_option_a'])}`** | Track 2B Coarse / Tabular Radius = **`{_fmt(pr['track2b_over_tabular_radius_coarse'])}`**",
         "",
         "| Method | Mode | Mean `L` | Mean `J` (`Regret`) | Mean `U` (`U_glob`) | Mean `W` | Init (ms) | Query (ms) | Viols |",
         "| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-        f"| `{PLUGIN_CE}` *(uncertified)* | Full | — | {ce_j_str} ({ce_reg_str}) | — | — | {ce['mean_offline_init_ms']:.1f} | {ce['mean_single_query_ms']:.1f} | — |",
-        f"| `{ROWKL_OPTION_A}` *(s-rect)* | Full | {oa['mean_L']:.3f} | {oa['mean_J']:.3f} ({oa['mean_regret']:.3f}) | {oa['mean_U']:.3f} (—) | {oa['mean_W']:.3f} | {pm[ROWKL_OPTION_A]['mean_offline_init_ms']:.1f} | {oa['mean_single_query_ms']:.1f} | {oa['zero_slack_violations']} |",
+        f"| `{PLUGIN_CE}` *(uncertified)* | Full | — | {_fmt(ce['mean_J'], 3)} ({_fmt(ce['mean_regret'], 3)}) | — | — | {_fmt(ce['mean_offline_init_ms'], 1)} | {_fmt(ce['mean_single_query_ms'], 1)} | — |",
+        f"| `{ROWKL_OPTION_A}` *(s-rect)* | Full | {_fmt(oa['mean_L'], 3)} | {_fmt(oa['mean_J'], 3)} ({_fmt(oa['mean_regret'], 3)}) | {_fmt(oa['mean_U'], 3)} (—) | {_fmt(oa['mean_W'], 3)} | {_fmt(pm[ROWKL_OPTION_A]['mean_offline_init_ms'], 1)} | {_fmt(oa['mean_single_query_ms'], 1)} | {oa['zero_slack_violations']} |",
     ]
     for m_key in (TABULAR_KNOWN, TABULAR_RADIUS, TRACK2B_RADIUS, TRACK2A_KNOWN):
         mp = pm[m_key]
         for mode_lbl, mk in (("Coarse-SPQL", "coarse_spql"), ("Full-Res", "full_res")):
             ms = mp[mk]
-            ug = "—" if ms["mean_U_global"] is None else f"{ms['mean_U_global']:.3f}"
             lines.append(
-                f"| `{m_key}` | {mode_lbl} | {ms['mean_L']:.3f} | {ms['mean_J']:.3f} ({ms['mean_regret']:.3f}) | "
-                f"{ms['mean_U']:.3f} ({ug}) | **{ms['mean_W']:.3f}** | {mp['mean_offline_init_ms']:.1f} | "
-                f"{ms['mean_single_query_ms']:.1f} | {ms['zero_slack_violations']} |"
+                f"| `{m_key}` | {mode_lbl} | {_fmt(ms['mean_L'], 3)} | {_fmt(ms['mean_J'], 3)} ({_fmt(ms['mean_regret'], 3)}) | "
+                f"{_fmt(ms['mean_U'], 3)} ({_fmt(ms['mean_U_global'], 3)}) | **{_fmt(ms['mean_W'], 3)}** | {_fmt(mp['mean_offline_init_ms'], 1)} | "
+                f"{_fmt(ms['mean_single_query_ms'], 1)} | {ms['zero_slack_violations']} |"
             )
 
     lines.extend([
         "",
         "## Same-Policy Upper-Bound Attribution (`U_tabular_row -> U_struct_row -> U_global`)",
         "",
-        "| Method | Mode | `U_tabular_row` | `U_struct_row` | `U_global` | Row Tightening Gain | Global Coupling Gain |",
-        "| :--- | :---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Method | Mode | Tasks | Tabular Row Finite / +∞ | Global Unavailable | Complete Triples | Tabular to Struct Gain (Pairs) | Tabular to Global Gain (Pairs) | Struct to Global Pairs | Paired Mean `U_struct_row` | Paired Mean `U_global` | Mean Occupancy Gain (%) |",
+        "| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ])
     for m_key in (TRACK2B_RADIUS, TRACK2A_KNOWN):
         mp = pm[m_key]
         for mode_lbl, ak in (("Coarse-SPQL", "coarse_same_policy_attribution"), ("Full-Res", "full_same_policy_attribution")):
             at = mp[ak]
-            if at.get("n_attributed_tasks", 0) > 0:
-                lines.append(
-                    f"| `{m_key}` | {mode_lbl} | {at['mean_U_tabular_row']:.3f} | {at['mean_U_struct_row']:.3f} | "
-                    f"**{at['mean_U_global']:.3f}** | {at['mean_row_tightening_gain']:.3f} | {at['mean_global_occupancy_coupling_gain']:.3f} |"
-                )
+            lines.append(
+                f"| `{m_key}` | {mode_lbl} | {at['n_total_tasks']} | {at['n_finite_tabular_row']} / {at['n_inf_tabular_row']} | "
+                f"{at['n_unavailable_global']} | {at['n_complete_triple']} | "
+                f"{_fmt(at['mean_row_tightening_gain'], 3)} ({at['n_finite_tabular_vs_struct']}) | "
+                f"{_fmt(at['mean_total_upper_gain'], 3)} ({at['n_finite_tabular_vs_global']}) | "
+                f"{at['n_finite_struct_vs_global']} | {_fmt(at['mean_U_struct_row'], 3)} | "
+                f"{_fmt(at['mean_U_global'], 3)} | **{_fmt(at['mean_abs_reduction'], 3)}** "
+                f"({_fmt(at['mean_pct_reduction'], 2, suffix='%')}) |"
+            )
     lines.append("")
     return "\n".join(lines)

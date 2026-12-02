@@ -42,6 +42,10 @@ from learned_portal_phase3.spql_core import (
 )
 
 from .oracle_and_utils import (
+    PASS,
+    UNDECIDED,
+    VIOLATION,
+    _fmt,
     exact_width_ratio,
     post_seal_structural_witnesses,
     sanitize_for_json,
@@ -146,7 +150,14 @@ def _run_planner_and_verify(
         "trans_gof_reason": str(tc.gof_reason) if tc is not None else "tabular_row_kl_cp",
         "trans_gof_n_row_violations": int(tc.gof_n_row_violations) if tc is not None else 0,
         "trans_gof_max_patch_drift_ratio": float(tc.gof_max_patch_drift_ratio) if tc is not None else 0.0,
-        "post_seal_witnesses": post_seal_structural_witnesses(env, planner) if cc is not None else None,
+        "post_seal_witnesses": post_seal_structural_witnesses(env, planner) if cc is not None or tc is not None else None,
+        "deployed_value_oracle": {
+            mode: {
+                status: sum(rec["upper_checks"]["deployed"]["U"] == status for rec in records)
+                for status in (PASS, VIOLATION, UNDECIDED)
+            }
+            for mode, records in (("coarse_spql", coarse_recs), ("full_res", full_recs))
+        },
         "coarse_spql": {
             "summary": summarize_verified_task_records(coarse_recs),
             "tasks": coarse_recs,
@@ -345,6 +356,14 @@ def run_exp4_prior_misspecification(
 
 
 def format_exp4_markdown(summary: Dict[str, Any]) -> str:
+    def witness_status(witness):
+        if witness.get("passed") is None:
+            return "N/A"
+        return "PASS" if witness["passed"] else "FAIL"
+
+    def oracle_counts(counts):
+        return " / ".join(str(counts[status]) for status in (PASS, VIOLATION, UNDECIDED))
+
     lines = [
         "# Experiment 4 — Structural Prior Complexity Bound `(B_q, B_theta)` Sensitivity & Misspecification Sweep",
         "",
@@ -361,8 +380,8 @@ def format_exp4_markdown(summary: Dict[str, Any]) -> str:
         lines.extend([
             f"## {titles[rk]} (`N = {ro['n_states']}`, `steps = {ro['steps']:,}`, `tasks = {ro['n_tasks']}`)",
             "",
-            "| `gamma` | `(B_q, B_theta)` | Track | GoF Fallback (`q` / `P`) | Witness (`q` / `P`) | Coarse `L` | Coarse `J` (`Reg`) | Coarse `U` | Coarse `W` (`W_ratio`) | Full `W` (`W_ratio`) | Viols |",
-            "| ---: | :---: | :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| `gamma` | `(B_q, B_theta)` | Track | Cost GoF Fallback | Transition GoF Fallback | Cost Witness | Transition Witness | Coarse Deployed `U` Oracle (Pass / Violation / Undecided) | Full Deployed `U` Oracle (Pass / Violation / Undecided) | Coarse `L` | Coarse `J` (`Reg`) | Coarse `U` | Coarse `W` (`W_ratio`) | Full `W` (`W_ratio`) | All Violations |",
+            "| ---: | :---: | :--- | :---: | :---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ])
         for g_str, ge in ro["gamma_sweep"].items():
             bq_s = ge["B_q_scaled"]
@@ -371,18 +390,25 @@ def format_exp4_markdown(summary: Dict[str, Any]) -> str:
                 td = ge[tr_name]
                 cs = td["coarse_spql"]["summary"]
                 fs = td["full_res"]["summary"]
-                gof_s = f"`{td['cost_gof_fallback']}` / `{td['trans_gof_fallback']}`"
                 pw = td["post_seal_witnesses"] or {}
-                cw_ok = (pw.get("cost_contract") or {}).get("passed")
-                tw_ok = (pw.get("transition_contract") or {}).get("passed")
-                wit_s = f"`{cw_ok}` / `{tw_ok}`"
+                cw = pw.get("cost_contract") or {}
+                tw = pw.get("transition_contract") or {}
+                cost_witness = f"{witness_status(cw)} (residual / allowance {_fmt(cw.get('max_tail_ratio'))})"
+                trans_witness = (
+                    f"{witness_status(tw)} (norm {_fmt(tw.get('whitened_norm_hi'))} / {_fmt(tw.get('B_theta'))}, "
+                    f"residual / allowance {_fmt(tw.get('residual_ratio'))})"
+                )
+                deployed = td["deployed_value_oracle"]
                 wrc = td["W_ratio_coarse_vs_matched_tabular"]
                 wrf = td["W_ratio_full_vs_matched_tabular"]
                 viols = cs["zero_slack_violations"] + fs["zero_slack_violations"]
                 lines.append(
-                    f"| `{g_str}` | `({bq_s:.3f}, {bt_s:.3f})` | `{tr_name}` | {gof_s} | {wit_s} | "
-                    f"{cs['mean_L']:.3f} | {cs['mean_J']:.3f} ({cs['mean_regret']:.3f}) | {cs['mean_U']:.3f} | "
-                    f"**{cs['mean_W']:.3f}** (`{wrc:.4f}`) | {fs['mean_W']:.3f} (`{wrf:.4f}`) | `{viols}` |"
+                    f"| `{g_str}` | `({_fmt(bq_s, 3)}, {_fmt(bt_s, 3)})` | `{tr_name}` | "
+                    f"{td['cost_gof_fallback']} | {td['trans_gof_fallback']} | {cost_witness} | {trans_witness} | "
+                    f"{oracle_counts(deployed['coarse_spql'])} | {oracle_counts(deployed['full_res'])} | "
+                    f"{_fmt(cs['mean_L'], 3)} | {_fmt(cs['mean_J'], 3)} ({_fmt(cs['mean_regret'], 3)}) | "
+                    f"{_fmt(cs['mean_U'], 3)} | **{_fmt(cs['mean_W'], 3)}** (`{_fmt(wrc)}`) | "
+                    f"{_fmt(fs['mean_W'], 3)} (`{_fmt(wrf)}`) | `{viols}` |"
                 )
         lines.append("")
     return "\n".join(lines)

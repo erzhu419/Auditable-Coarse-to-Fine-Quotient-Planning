@@ -20,7 +20,7 @@ import hashlib
 from pathlib import Path
 import platform
 import time
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import mpmath
 import numpy as np
@@ -49,6 +49,7 @@ from .exp4_prior_misspecification import (
 )
 from .oracle_and_utils import (
     ROOT,
+    _fmt,
     sanitize_for_json,
     sha256_file,
     verify_frozen_packages_untouched,
@@ -116,40 +117,41 @@ def run_or_supplementary_suite(
         "",
     ]
 
-    def record_experiment(key: str, result: Dict[str, Any], report: str) -> None:
+    def record_experiment(key: str, result: Dict[str, Any], formatter: Callable[[Dict[str, Any]], str]) -> None:
         results[key] = result
-        md_sections.append(report)
         json_path = out_path / f"{result['experiment']}.json"
         md_path = json_path.with_suffix(".md")
         generated_files[json_path.name] = write_strict_json(json_path, result)
+        report = formatter(result)
         generated_files[md_path.name] = write_text_atomic(md_path, report)
+        md_sections.append(report)
 
     if "exp1" in selected:
         s1 = (5000 + offset,) if smoke else tuple(s + offset for s in EXP1_DEFAULT_SEEDS)
         r1 = run_exp1_radius_false_positives(
             smoke=smoke, max_workers=max_workers, seeds=s1
         )
-        record_experiment("exp1", r1, format_exp1_markdown(r1))
+        record_experiment("exp1", r1, format_exp1_markdown)
 
     if "exp2" in selected:
         s2 = (7000 + offset,) if smoke else tuple(s + offset for s in EXP2_DEFAULT_SEEDS)
         r2 = run_exp2_or_fulfillment_network(
             smoke=smoke, max_workers=max_workers, seeds=s2
         )
-        record_experiment("exp2", r2, format_exp2_markdown(r2))
+        record_experiment("exp2", r2, format_exp2_markdown)
 
     if "exp3" in selected:
         s3 = (5000 + offset,) if smoke else tuple(s + offset for s in EXP3_DEFAULT_SEEDS)
         r3 = run_exp3_conservatism_and_gap(
             smoke=smoke, max_workers=max_workers, seeds=s3
         )
-        record_experiment("exp3", r3, format_exp3_markdown(r3))
+        record_experiment("exp3", r3, format_exp3_markdown)
 
     if "exp4" in selected:
         if offset != 0:
             raise ValueError("exp4 uses fixed canonical benchmark seeds (5000 and 9100); require --seed-offset 0.")
         r4 = run_exp4_prior_misspecification(smoke=smoke, max_workers=max_workers)
-        record_experiment("exp4", r4, format_exp4_markdown(r4))
+        record_experiment("exp4", r4, format_exp4_markdown)
 
     post_frozen = verify_frozen_packages_untouched()
     if pre_frozen["option_b_source_sha256"] != post_frozen["option_b_source_sha256"]:
@@ -196,13 +198,14 @@ def run_or_supplementary_suite(
 
     md_sections.insert(
         3,
-        f"- **Aggregate Zero-Slack Oracle**: **`{tot_viols}`** violations, **`{tot_undec}`** undecided (`{tot_passes}` checks passed) in `{elapsed_s:.2f}s`",
+        f"- **Aggregate Zero-Slack Oracle**: **`{tot_viols}`** violations, **`{tot_undec}`** undecided (`{tot_passes}` checks passed) in `{_fmt(elapsed_s, 2, suffix='s')}`",
     )
     generated_files[summary_json_path.name] = write_strict_json(summary_json_path, suite_summary)
     generated_files[report_md_path.name] = write_text_atomic(report_md_path, "\n".join(md_sections))
 
     manifest_payload = {
         "suite": "or_supplementary_experiments_v1",
+        "status": "PASS" if suite_summary["all_zero_slack_verified"] else "FAIL_OR_UNDECIDED",
         "smoke": bool(smoke),
         "experiments_executed": selected,
         "generated_files_sha256": generated_files,
@@ -271,7 +274,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"passes={s['total_oracle_pass_count']} "
         f"violations={s['total_zero_slack_violations']} "
         f"undecided={s['total_undecided_checks']} "
-        f"elapsed={s['wall_clock_s']:.2f}s "
+        f"elapsed={_fmt(s['wall_clock_s'], 2, suffix='s')} "
         f"out={bundle['output_dir']}",
         flush=True,
     )

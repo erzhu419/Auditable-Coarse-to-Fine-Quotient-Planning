@@ -57,7 +57,6 @@ from learned_portal_phase3.kriging_green_certificates.multistep_certificates_and
     _coupled_cost_functional_hi,
     _dataset_sha256,
     _nonnegative_csr_action_bounds,
-    _outward_float_interval,
     _positive_row_mass_bounds,
     _reachable_policy_rows,
 )
@@ -78,10 +77,14 @@ from .oracle_and_utils import (
     ROOT,
     UNDECIDED,
     VIOLATION,
+    _finite_claim,
+    _fmt,
     escalation_endpoints,
+    finite_or_none,
     lower_interval_check,
     midpoint_float,
     post_seal_structural_witnesses,
+    report_value_interval,
     sanitize_for_json,
     summarize_verified_task_records,
     upper_interval_check,
@@ -211,6 +214,23 @@ def _cost_only_policy_upper_bound(
     return float(upper) if math.isfinite(upper) else math.inf
 
 
+def _simplex_row_caps(p_lo: np.ndarray, indptr: np.ndarray) -> np.ndarray:
+    """Enclose each simplex coordinate from above using the other lower bounds."""
+    degree = np.diff(indptr)
+    prefix = np.zeros_like(p_lo)
+    suffix = np.zeros_like(p_lo)
+    # Round each nonnegative addition downward to keep both partial sums
+    # below their exact values, including when an operand is subnormal.
+    for offset in range(1, int(degree.max(initial=0))):
+        active = degree > offset
+        head = indptr[:-1][active] + offset
+        tail = indptr[1:][active] - 1 - offset
+        prefix[head] = np.maximum(0.0, np.nextafter(prefix[head - 1] + p_lo[head - 1], -np.inf))
+        suffix[tail] = np.maximum(0.0, np.nextafter(suffix[tail + 1] + p_lo[tail + 1], -np.inf))
+    other_lo_dn = np.maximum(0.0, np.nextafter(prefix + suffix, -np.inf))
+    return np.minimum(1.0, np.nextafter(np.maximum(0.0, 1.0 - other_lo_dn), np.inf))
+
+
 def _compute_counterfactual_lower_trans_only(
     pl: KrigingGreenSPQLPlanner,
     q_true: np.ndarray,
@@ -246,16 +266,7 @@ def _compute_counterfactual_lower_trans_only(
         rho_unobs_hi=(pl.lower_rho_unobs if use_obs_sup is not None else None),
     )
 
-    s_starts = pl.lower_support_csr.indptr[:-1]
-    s_deg = np.diff(pl.lower_support_csr.indptr)
-    s_rids = np.repeat(np.arange(pl.N, dtype=np.int64), s_deg)
-    lo_d = pl.lower_P_lo_csr.data
-    raw_sum_lo = np.add.reduceat(lo_d, s_starts)
-    other_dn = np.maximum(
-        0.0,
-        (raw_sum_lo[s_rids] - lo_d) * (1.0 - (s_deg[s_rids] + 4.0) * U_MACH_F64) - s_deg[s_rids] * ETA_SUB_F64,
-    )
-    ceil_row = np.minimum(1.0, np.nextafter(np.maximum(0.0, 1.0 - other_dn), float("inf")))
+    ceil_row = _simplex_row_caps(pl.lower_P_lo_csr.data, pl.lower_support_csr.indptr)
     P_hi_row_only = sp.csr_matrix(
         (ceil_row, pl.lower_support_csr.indices.copy(), pl.lower_support_csr.indptr.copy()),
         shape=(pl.N, pl.N),
@@ -300,18 +311,18 @@ def compute_task_gap_attribution(
 ) -> Dict[str, Any]:
     """Compute and zero-slack-verify counterfactual gap attribution for a deployed policy `pi`."""
     S_true, P_star_lo, _ = exact_p_bundle
-    sealed = serialize_policy_csr(deployed_res["Pi_ext_csr"])
-    pi_chk = deserialize_policy_csr(sealed)
-
-    u_joint = float(deployed_res["U"])
-    reached = _reachable_policy_rows(pi_chk, S_true, gm, s0)
+    pi = deployed_res.get("Pi_ext_csr")
+    pi_chk = deserialize_policy_csr(serialize_policy_csr(pi)) if pi is not None else None
+    u_joint = _finite_claim(deployed_res.get("U"))
+    reached = _reachable_policy_rows(pi_chk, S_true, gm, s0) if pi_chk is not None else None
     adm = reached is not None
     u_cost_only = (
         _cost_only_policy_upper_bound(*reached, P_star_lo, pl.cost_cert, pl.q_hi, s0, env.lam)
         if adm else math.inf
     )
-    u_trans_only, info_ut = evaluate_global_coupled_policy_upper_bound(
-        tab_qstar, None, trans_qstar, pi_chk, gm, 0.0, s0, env.lam
+    u_trans_only, info_ut = (
+        evaluate_global_coupled_policy_upper_bound(tab_qstar, None, trans_qstar, pi_chk, gm, 0.0, s0, env.lam)
+        if adm else (math.inf, {})
     )
     u_trans_only = float(u_trans_only)
 
@@ -328,7 +339,10 @@ def compute_task_gap_attribution(
         lower_interval_check(lower, v_star_iv) for lower in (lo_joint_val, lo_cost_only, lo_trans_only)
     )
     if adm:
-        oracle_checks.update(upper_interval_check(v_pi_iv, upper) for upper in (u_cost_only, u_trans_only, u_joint))
+        oracle_checks.update(
+            upper_interval_check(v_pi_iv, upper) if upper is not None else VIOLATION
+            for upper in (u_cost_only, u_trans_only, u_joint)
+        )
 
     counts = oracle_checks.copy()
     counts[PASS if adm else VIOLATION] += 1
@@ -339,20 +353,25 @@ def compute_task_gap_attribution(
             counts[PASS if v_star_iv[0] <= v_pi_iv[1] else VIOLATION] += 1
     ordering = {
         "lower_order_holds": lo_joint_val <= min(lo_cost_only, lo_trans_only),
-        "upper_order_holds": max(u_cost_only, u_trans_only) <= u_joint,
+        "upper_order_holds": u_joint is not None and max(u_cost_only, u_trans_only) <= u_joint,
     }
 
-    v_star_mid = midpoint_float(v_star_iv)
-    v_pi_mid = midpoint_float(v_pi_iv)
-    upper_gap = u_joint - v_pi_mid
-    u_cost_excess = u_cost_only - v_pi_mid
-    u_trans_excess = u_trans_only - v_pi_mid
-    u_interaction = upper_gap - u_cost_excess - u_trans_excess
+    def difference(left, right):
+        if finite_or_none(left) is None or finite_or_none(right) is None:
+            return None
+        return left - right
 
-    lower_gap = v_star_mid - lo_joint_val
-    l_cost_gap = v_star_mid - lo_cost_only
-    l_trans_gap = v_star_mid - lo_trans_only
-    l_interaction = lower_gap - l_cost_gap - l_trans_gap
+    v_star_mid = finite_or_none(midpoint_float(v_star_iv))
+    v_pi_mid = finite_or_none(midpoint_float(v_pi_iv))
+    upper_gap = difference(u_joint, v_pi_mid)
+    u_cost_excess = difference(u_cost_only, v_pi_mid)
+    u_trans_excess = difference(u_trans_only, v_pi_mid)
+    u_interaction = difference(difference(upper_gap, u_cost_excess), u_trans_excess)
+
+    lower_gap = difference(v_star_mid, lo_joint_val)
+    l_cost_gap = difference(v_star_mid, lo_cost_only)
+    l_trans_gap = difference(v_star_mid, lo_trans_only)
+    l_interaction = difference(difference(lower_gap, l_cost_gap), l_trans_gap)
 
     return {
         "s0": int(s0),
@@ -360,16 +379,16 @@ def compute_task_gap_attribution(
         "L_cost_only": lo_cost_only,
         "L_trans_only": lo_trans_only,
         "V_star": v_star_mid,
-        "V_star_interval": list(_outward_float_interval(v_star_iv)),
+        "V_star_interval": report_value_interval(v_star_iv),
         "V_pi": v_pi_mid,
-        "V_pi_interval": list(_outward_float_interval(v_pi_iv)),
+        "V_pi_interval": report_value_interval(v_pi_iv),
         "U_cost_only": u_cost_only,
         "U_cost_only_global": u_cost_only if math.isfinite(u_cost_only) else None,
         "U_trans_only": u_trans_only,
-        "U_trans_only_global": float(info_ut["U_global"]) if math.isfinite(float(info_ut["U_global"])) else None,
+        "U_trans_only_global": finite_or_none(info_ut.get("U_global")),
         "U_joint": u_joint,
-        "W_joint": u_joint - lo_joint_val,
-        "regret_V_pi_minus_V_star": v_pi_mid - v_star_mid,
+        "W_joint": difference(u_joint, lo_joint_val),
+        "regret_V_pi_minus_V_star": difference(v_pi_mid, v_star_mid),
         "upper_excess_U_joint_minus_V_pi": upper_gap,
         "upper_cost_only_excess": u_cost_excess,
         "upper_trans_only_excess": u_trans_excess,
@@ -521,9 +540,19 @@ def _summarize_gap_attribution(records: Sequence[Dict[str, Any]]) -> Dict[str, A
         "lower_gap_V_star_minus_L_joint", "lower_cost_only_gap",
         "lower_trans_only_gap", "lower_joint_interaction",
     )
-    means = {f"mean_{k}": float(np.mean([float(r[k]) for r in records])) for k in fields}
+    means = {}
+    for key in fields:
+        values = [finite_or_none(r[key]) for r in records]
+        means[f"mean_{key}"] = float(np.mean(values)) if None not in values else None
     u_gap = means["mean_upper_excess_U_joint_minus_V_pi"]
     l_gap = means["mean_lower_gap_V_star_minus_L_joint"]
+
+    def share(component, gap):
+        value = means[component]
+        if value is None or gap is None:
+            return None
+        return value / gap if gap > 0 else 0.0
+
     return {
         "n_tasks": n,
         "all_chain_inequalities_hold": all(bool(r["chain_inequality_holds"]) for r in records),
@@ -537,18 +566,10 @@ def _summarize_gap_attribution(records: Sequence[Dict[str, Any]]) -> Dict[str, A
         "zero_slack_violations": int(sum(int(r["zero_slack_violations"]) for r in records)),
         "undecided_checks": int(sum(int(r["undecided_checks"]) for r in records)),
         **means,
-        "upper_cost_share_of_excess": (
-            means["mean_upper_cost_only_excess"] / u_gap if u_gap > 0 else 0.0
-        ),
-        "upper_trans_share_of_excess": (
-            means["mean_upper_trans_only_excess"] / u_gap if u_gap > 0 else 0.0
-        ),
-        "lower_cost_share_of_gap": (
-            means["mean_lower_cost_only_gap"] / l_gap if l_gap > 0 else 0.0
-        ),
-        "lower_trans_share_of_gap": (
-            means["mean_lower_trans_only_gap"] / l_gap if l_gap > 0 else 0.0
-        ),
+        "upper_cost_share_of_excess": share("mean_upper_cost_only_excess", u_gap),
+        "upper_trans_share_of_excess": share("mean_upper_trans_only_excess", u_gap),
+        "lower_cost_share_of_gap": share("mean_lower_cost_only_gap", l_gap),
+        "lower_trans_share_of_gap": share("mean_lower_trans_only_gap", l_gap),
     }
 
 
@@ -779,9 +800,9 @@ def format_exp3_markdown(summary: Dict[str, Any]) -> str:
     ]
     for ak, st in p3a.items():
         lines.append(
-            f"| `{ak}` | {st['mean_L']:.3f} | **{st['mean_J']:.3f}** | **{st['mean_regret']:.3f}** | "
-            f"{st['mean_U']:.3f} | **{st['mean_W']:.3f}** | {100.0 * st['map_selection_rate']:.1f}% | "
-            f"{st['mean_solve_time_s']:.3f} | {st['zero_slack_violations']} |"
+            f"| `{ak}` | {_fmt(st['mean_L'], 3)} | **{_fmt(st['mean_J'], 3)}** | **{_fmt(st['mean_regret'], 3)}** | "
+            f"{_fmt(st['mean_U'], 3)} | **{_fmt(st['mean_W'], 3)}** | {_fmt(st['map_selection_rate'], 1, scale=100, suffix='%')} | "
+            f"{_fmt(st['mean_solve_time_s'], 3)} | {st['zero_slack_violations']} |"
         )
 
     lines.extend([
@@ -794,11 +815,14 @@ def format_exp3_markdown(summary: Dict[str, Any]) -> str:
     for m_lbl, mk in (("Coarse-SPQL", "coarse_spql"), ("Full-Res", "full_res")):
         gb = p3b[mk]
         ordering = gb["relaxation_ordering_diagnostics"]
-        share_str = f"{100.0 * gb['upper_cost_share_of_excess']:.1f}% / {100.0 * gb['upper_trans_share_of_excess']:.1f}%"
+        share_str = (
+            f"{_fmt(gb['upper_cost_share_of_excess'], 1, scale=100, suffix='%')} / "
+            f"{_fmt(gb['upper_trans_share_of_excess'], 1, scale=100, suffix='%')}"
+        )
         lines.append(
-            f"| {m_lbl} | {gb['mean_L_joint']:.3f} | {gb['mean_L_cost_only']:.3f} | {gb['mean_L_trans_only']:.3f} | "
-            f"{gb['mean_V_star']:.3f} | {gb['mean_V_pi']:.3f} | {gb['mean_U_cost_only']:.3f} | "
-            f"{gb['mean_U_trans_only']:.3f} | {gb['mean_U_joint']:.3f} | {share_str} | "
+            f"| {m_lbl} | {_fmt(gb['mean_L_joint'], 3)} | {_fmt(gb['mean_L_cost_only'], 3)} | {_fmt(gb['mean_L_trans_only'], 3)} | "
+            f"{_fmt(gb['mean_V_star'], 3)} | {_fmt(gb['mean_V_pi'], 3)} | {_fmt(gb['mean_U_cost_only'], 3)} | "
+            f"{_fmt(gb['mean_U_trans_only'], 3)} | {_fmt(gb['mean_U_joint'], 3)} | {share_str} | "
             f"{gb['oracle_soundness_violations']} | {ordering['lower_order_violations']} / {ordering['upper_order_violations']} |"
         )
 
@@ -817,9 +841,9 @@ def format_exp3_markdown(summary: Dict[str, Any]) -> str:
         for k in AMORTIZATION_KS:
             ks = str(k)
             lines.append(
-                f"| `{k}` | {c2a[ks]['total_wall_clock_s']:.2f} | **{c2a[ks]['per_query_wall_clock_s']:.2f}** | "
-                f"{f2a[ks]['total_wall_clock_s']:.2f} | {f2a[ks]['per_query_wall_clock_s']:.2f} | "
-                f"`{sp2a[ks]['total_wall_clock_speedup']:.2f}x` | `{sp2a[ks]['policy_only_speedup']:.2f}x` |"
+                f"| `{k}` | {_fmt(c2a[ks]['total_wall_clock_s'], 2)} | **{_fmt(c2a[ks]['per_query_wall_clock_s'], 2)}** | "
+                f"{_fmt(f2a[ks]['total_wall_clock_s'], 2)} | {_fmt(f2a[ks]['per_query_wall_clock_s'], 2)} | "
+                f"`{_fmt(sp2a[ks]['total_wall_clock_speedup'], 2, suffix='x')}` | `{_fmt(sp2a[ks]['policy_only_speedup'], 2, suffix='x')}` |"
             )
     lines.append("")
     return "\n".join(lines)

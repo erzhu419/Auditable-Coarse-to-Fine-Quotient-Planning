@@ -66,6 +66,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PASS = "PASS"
 VIOLATION = "VIOLATION"
 UNDECIDED = "UNDECIDED"
+UNAVAILABLE = "UNAVAILABLE"
 
 
 def verify_frozen_packages_untouched() -> Dict[str, Any]:
@@ -159,7 +160,33 @@ def finite_or_none(value: Any) -> Optional[float]:
 def _finite_claim(value: Any) -> Optional[float]:
     if not isinstance(value, (int, float, np.integer, np.floating)) or isinstance(value, (bool, np.bool_)):
         return None
-    return finite_or_none(value)
+    try:
+        return finite_or_none(value)
+    except OverflowError:
+        return None
+
+
+def _positive_infinity(value: Any) -> bool:
+    return isinstance(value, (float, np.floating)) and value == math.inf
+
+
+def _same_upper(left: Any, right: Any) -> bool:
+    if left is None or right is None:
+        return left is right
+    if _positive_infinity(left) and _positive_infinity(right):
+        return True
+    finite_left = _finite_claim(left)
+    return finite_left is not None and finite_left == _finite_claim(right)
+
+
+def _fmt(val: Any, digits: int = 4, *, scale: float = 1.0, suffix: str = "", grouping: bool = False) -> str:
+    value = _finite_claim(val)
+    if value is None:
+        return "N/A"
+    scaled = value * scale
+    if not math.isfinite(scaled):
+        return "N/A"
+    return f"{scaled:{',' if grouping else ''}.{digits}f}{suffix}"
 
 
 def escalation_endpoints(endpoints: Iterable[float], direction: float) -> set:
@@ -192,6 +219,10 @@ def upper_interval_check(interval: Tuple[Any, Any], upper: float) -> str:
 
 def midpoint_float(interval: Tuple[Any, Any]) -> float:
     return 0.5 * float(interval[0]) + 0.5 * float(interval[1])
+
+
+def report_value_interval(interval: Tuple[Any, Any]) -> List[Optional[float]]:
+    return [None if math.isnan(x) else x for x in _outward_float_interval(interval)]
 
 
 def exact_width_ratio(widths_num: Sequence[float], widths_den: Sequence[float]) -> Optional[float]:
@@ -247,6 +278,8 @@ def verify_planner_mode_result_zero_slack(
 ) -> Dict[str, Any]:
     """Seal candidate policies and run exact zero-slack interval oracle checks on a KrigingGreenSPQLPlanner result."""
     counts: Counter = Counter()
+    integrity_checks: Dict[str, str] = {}
+    goal_at_start = bool(gm[s0])
     lowers = {key: _finite_claim(res.get(key)) for key in ("L", "L_direct", "L_row")}
     esc_lo = escalation_endpoints(lowers.values(), -math.inf)
 
@@ -271,11 +304,17 @@ def verify_planner_mode_result_zero_slack(
             "U_row": res.get("U_row"),
         }),
     ]
-    for role, matrix_key, sha_key, available_key, info_key, upper_key in (
+    candidate_specs = (
         ("row_cand", "Pi_row_cand_csr", "row_cand_policy_sha256", "row_cand_available", "info_row", "U_row_cand"),
         ("map_cand", "Pi_map_csr", "map_policy_sha256", "map_available", "info_map", "U_map_cand"),
-    ):
+    )
+    candidate_info = {}
+    for role, matrix_key, sha_key, available_key, info_key, upper_key in candidate_specs:
         info = res.get(info_key, {})
+        if not isinstance(info, dict):
+            integrity_checks[info_key] = VIOLATION
+            info = {}
+        candidate_info[role] = info
         uppers = {key: info.get(key) for key in ("U_row", "U_global", "U_tabular_row", "U_struct_row")}
         uppers[upper_key] = res.get(upper_key)
         if role == "map_cand":
@@ -284,8 +323,8 @@ def verify_planner_mode_result_zero_slack(
             if all(value is None for value in uppers.values()):
                 continue
             # A missing candidate from the frozen planner has a complete +inf placeholder record.
-            if (uppers[upper_key] == uppers["U_row"] == uppers["U_global"] == math.inf
-                    and all(value in (None, math.inf) for value in uppers.values())):
+            if (all(_positive_infinity(uppers[key]) for key in (upper_key, "U_row", "U_global"))
+                    and all(value is None or _positive_infinity(value) for value in uppers.values())):
                 continue
         role_specs.append((role, res.get(matrix_key), res.get(sha_key), uppers))
 
@@ -294,13 +333,13 @@ def verify_planner_mode_result_zero_slack(
     digest_by_role: Dict[str, str] = {}
     for role, pi_mat, sha, uppers in role_specs:
         if pi_mat is None:
-            if not bool(gm[s0]):
+            if not goal_at_start:
                 counts[VIOLATION] += 1
             continue
         sealed = serialize_policy_csr(pi_mat)
-        if sha and sealed["sha256"] != sha:
-            raise AssertionError("Policy digest mismatch before sealing.")
         digest = sealed["sha256"]
+        if sha:
+            integrity_checks[f"{role}_policy_digest"] = PASS if digest == sha else VIOLATION
         digest_by_role[role] = digest
         sealed_by_sha[digest] = sealed
         fin_u = [value for u in uppers.values() if (value := _finite_claim(u)) is not None]
@@ -319,30 +358,95 @@ def verify_planner_mode_result_zero_slack(
             env, pi_chk, gm, phi_goal, s0, endpoints=esc_hi
         )
 
+    best_upper_key = {"deployed": "U", "row_cand": "U_row_cand", "map_cand": "U_map_cand"}
     upper_checks_by_role: Dict[str, Dict[str, str]] = {}
+    verified_row_uppers_by_sha: Dict[str, set] = {}
+    optional_global_sentinels = []
     for role, _, _, uppers in role_specs:
         digest = digest_by_role.get(role)
-        j_iv = (phi_goal, phi_goal) if bool(gm[s0]) else j_iv_by_sha.get(digest)
+        j_iv = (phi_goal, phi_goal) if goal_at_start else j_iv_by_sha.get(digest)
         resolved = j_iv is not None and all(math.isfinite(x) for x in j_iv)
         if j_iv is not None:
             optimality = PASS if v_iv[0] <= j_iv[1] else VIOLATION
             counts[optimality if resolved else UNDECIDED] += 1
         uchk = upper_checks_by_role[role] = {}
         for uk, uv in uppers.items():
-            if uv is None and (role, uk) not in (("deployed", "U"), ("row", "U_row")):
+            mandatory = (uk == "U" or (uk == "U_row" and role == "row")
+                         or (not goal_at_start and uk in ("U_row", best_upper_key.get(role))))
+            if uv is None and not mandatory:
                 continue
-            # The frozen evaluator uses +inf when the optional tabular-only comparison is unavailable.
-            if uk == "U_tabular_row" and uv == math.inf:
+            if uk == "U_tabular_row" and _positive_infinity(uv):
+                uchk[uk] = UNAVAILABLE
+                continue
+            if uk in ("U_global", "U_map_global") and _positive_infinity(uv):
+                optional_global_sentinels.append((role, uk))
                 continue
             upper = _finite_claim(uv)
             if upper is None or j_iv is None:
                 uchk[uk] = VIOLATION
             else:
                 uchk[uk] = upper_interval_check(j_iv, upper) if resolved else UNDECIDED
-        counts.update(uchk.values())
+            if uk == "U_row" and uchk[uk] == PASS and digest is not None:
+                verified_row_uppers_by_sha.setdefault(digest, set()).add(upper)
+
+    # Optional sentinels can only be decided after checking the row bounds on each sealed policy.
+    for role, key in optional_global_sentinels:
+        checks = upper_checks_by_role[role]
+        backing_rows = verified_row_uppers_by_sha.get(digest_by_role.get(role), ())
+        best_key = best_upper_key[role]
+        best_upper = _finite_claim(res.get(best_key))
+        documented_fallback = role == "deployed" and res.get("global_upper_fallback") is True
+        backed = (checks.get(best_key) == PASS and bool(backing_rows)
+                  and (best_upper in backing_rows or documented_fallback))
+        checks[key] = UNAVAILABLE if backed else VIOLATION
+    for checks in upper_checks_by_role.values():
+        counts.update(checks.values())
 
     dep_sha = digest_by_role.get("deployed")
-    if bool(gm[s0]):
+    row_sha = digest_by_role.get("row_cand")
+    map_sha = digest_by_role.get("map_cand")
+    selected_candidate = str(res.get("selected_candidate", ""))
+    u_row_cand = _finite_claim(res.get("U_row_cand"))
+    u_map_cand = _finite_claim(res.get("U_map_cand"))
+    u_val = _finite_claim(res.get("U"))
+    recomputed_winner = "goal_at_start"
+    selected_info = {}
+    if goal_at_start:
+        integrity_checks["selected_candidate"] = PASS if selected_candidate == recomputed_winner else VIOLATION
+    else:
+        for role, _, _, available_key, _, upper_key in candidate_specs:
+            info = candidate_info[role]
+            upper = _finite_claim(res.get(upper_key))
+            available = role in digest_by_role and upper is not None
+            integrity_checks[available_key] = PASS if res.get(available_key, False) is available else VIOLATION
+            if available:
+                finite_uppers = [
+                    value for key in ("U_row", "U_global")
+                    if (value := _finite_claim(info.get(key))) is not None
+                ]
+                consistent = (bool(finite_uppers) and upper == min(finite_uppers)
+                              and ("U_best" not in info or _same_upper(upper, info["U_best"])))
+                integrity_checks[upper_key] = PASS if consistent else VIOLATION
+
+        map_wins = (res.get("map_available") is True and u_map_cand is not None
+                    and (u_row_cand is None or u_map_cand < u_row_cand))
+        recomputed_winner = "map" if map_wins else "row"
+        winning_sha = map_sha if map_wins else row_sha
+        winning_upper = u_map_cand if map_wins else u_row_cand
+        selected_info = candidate_info["map_cand" if map_wins else "row_cand"]
+        normalized_label = "row" if selected_candidate == "row_robust" else selected_candidate
+        integrity_checks.update({
+            "selected_candidate": PASS if normalized_label == recomputed_winner else VIOLATION,
+            "deployed_policy": PASS if winning_sha is not None and dep_sha == winning_sha else VIOLATION,
+            "deployed_upper": PASS if winning_upper is not None and u_val == winning_upper else VIOLATION,
+            "selected_upper_diagnostics": PASS if all(
+                _same_upper(res.get(key), selected_info.get(key))
+                for key in ("U_global", "U_tabular_row", "U_struct_row")
+            ) else VIOLATION,
+        })
+    counts[VIOLATION] += sum(check == VIOLATION for check in integrity_checks.values())
+
+    if goal_at_start:
         j_dep_iv: Tuple[Any, Any] = (float(phi_goal), float(phi_goal))
     elif dep_sha in j_iv_by_sha:
         j_dep_iv = j_iv_by_sha[dep_sha]
@@ -350,9 +454,8 @@ def verify_planner_mode_result_zero_slack(
         j_dep_iv = (math.inf, math.inf)
         counts[VIOLATION] += 1
 
-    vs_mid = midpoint_float(v_iv)
+    vs_mid = finite_or_none(midpoint_float(v_iv))
     j_mid = midpoint_float(j_dep_iv) if all(math.isfinite(float(x)) for x in j_dep_iv) else float("inf")
-    u_val = _finite_claim(res.get("U"))
     l_val = lowers["L"]
     w_val = float(Fraction(u_val) - Fraction(l_val)) if u_val is not None and l_val is not None else float("inf")
 
@@ -361,14 +464,13 @@ def verify_planner_mode_result_zero_slack(
         iv = j_iv_by_sha.get(digest_by_role.get(role))
         candidate_midpoints[role] = midpoint_float(iv) if iv is not None and all(math.isfinite(x) for x in iv) else None
 
-    selected_info = res["info_map"] if res.get("selected_candidate") == "map" else res.get("info_row", {})
     return {
         "s0": int(s0),
         "V_star": vs_mid,
-        "V_star_interval": list(_outward_float_interval(v_iv)),
+        "V_star_interval": report_value_interval(v_iv),
         "J": j_mid,
-        "J_interval": list(_outward_float_interval(j_dep_iv)) if all(math.isfinite(float(x)) for x in j_dep_iv) else ["+inf", "+inf"],
-        "regret": j_mid - vs_mid if math.isfinite(j_mid) else float("inf"),
+        "J_interval": report_value_interval(j_dep_iv),
+        "regret": j_mid - vs_mid if vs_mid is not None and math.isfinite(j_mid) else None,
         "L": l_val,
         "L_direct": lowers["L_direct"],
         "L_row": lowers["L_row"],
@@ -377,24 +479,30 @@ def verify_planner_mode_result_zero_slack(
         "U_row": _finite_claim(res.get("U_row")),
         "U_tabular_row": _finite_claim(res.get("U_tabular_row")),
         "U_struct_row": _finite_claim(res.get("U_struct_row")),
-        "U_row_cand": _finite_claim(res.get("U_row_cand")),
-        "U_map_cand": _finite_claim(res.get("U_map_cand")),
+        "U_row_cand": u_row_cand,
+        "U_map_cand": u_map_cand,
         "J_row_cand": candidate_midpoints["row_cand"],
         "J_map_cand": candidate_midpoints["map_cand"],
         "U_minus_J": u_val - j_mid if u_val is not None and math.isfinite(j_mid) else float("inf"),
         "W": w_val,
-        "selected_candidate": str(res.get("selected_candidate", "")),
+        "deployed_sha256": dep_sha,
+        "row_sha256": row_sha,
+        "row_only_sha256": digest_by_role.get("row"),
+        "map_sha256": map_sha,
+        "recomputed_winner": recomputed_winner,
+        "selected_candidate": selected_candidate,
         "map_available": bool(res.get("map_available", False)),
         "row_cand_available": bool(res.get("row_cand_available", False)),
         "occupancy_unobs_kl_hi": finite_or_none(selected_info.get("unobs_kl_hi")),
         "one_step_lower_fallback": bool(res.get("solver_status") == "same_event_1step_fallback"),
-        "global_upper_fallback": _finite_claim(res.get("U_global")) is None,
+        "global_upper_fallback": upper_checks_by_role["deployed"].get("U_global") == UNAVAILABLE,
         "lower_bound_ms": float(res.get("lower_bound_ms", 0.0)),
         "policy_solve_ms": float(res.get("policy_solve_ms", 0.0)),
         "single_query_ms": float(res.get("single_query_ms", 0.0)),
         "amortized_query_ms": float(res.get("amortized_query_ms", 0.0)),
         "lower_checks": lower_checks,
         "upper_checks": upper_checks_by_role,
+        "integrity_checks": integrity_checks,
         "oracle_pass_count": int(counts[PASS]),
         "zero_slack_violations": int(counts[VIOLATION]),
         "undecided_checks": int(counts[UNDECIDED]),
@@ -470,8 +578,10 @@ def evaluate_option_a_row_kl_baseline(
             counts[PASS] += 1
             esc_hi = escalation_endpoints([u_claim], math.inf)
             iv_cur = certify_true_policy_value_interval(env, pi_chk, gm, 0.0, s0, endpoints=esc_hi)
-            if iv_cur == (-math.inf, math.inf):
+            if not all(math.isfinite(endpoint) for endpoint in iv_cur):
                 counts[UNDECIDED] += 1
+                if is_dep:
+                    j_iv = iv_cur
                 continue
             counts[PASS if v_iv[0] <= iv_cur[1] else VIOLATION] += 1
             counts[upper_interval_check(iv_cur, u_claim)] += 1
@@ -479,15 +589,15 @@ def evaluate_option_a_row_kl_baseline(
                 j_iv = iv_cur
                 j_mid = midpoint_float(iv_cur)
 
-        vs_mid = midpoint_float(v_iv)
+        vs_mid = finite_or_none(midpoint_float(v_iv))
         w_val = float(Fraction(u_sel) - Fraction(low)) if (math.isfinite(u_sel) and math.isfinite(low)) else float("inf")
         records.append({
             "task_index": int(idx),
             "s0": int(s0),
             "V_star": vs_mid,
             "J": j_mid,
-            "J_interval": list(_outward_float_interval(j_iv)) if all(math.isfinite(float(x)) for x in j_iv) else ["+inf", "+inf"],
-            "regret": j_mid - vs_mid if math.isfinite(j_mid) else float("inf"),
+            "J_interval": report_value_interval(j_iv),
+            "regret": j_mid - vs_mid if vs_mid is not None and math.isfinite(j_mid) else None,
             "L": low,
             "L_row": low,
             "U": u_sel,
@@ -531,11 +641,11 @@ def evaluate_plugin_ce_baseline(
             v_iv = certify_true_optimal_value_interval(env, gm, 0.0, s0)
             if v_star_cache is not None:
                 v_star_cache[idx] = v_iv
-        vs_mid = midpoint_float(v_iv)
+        vs_mid = finite_or_none(midpoint_float(v_iv))
 
         admissible = False
         j_mid = math.inf
-        undecided = 0
+        undecided = int(vs_mid is None)
         if pi_mat is not None:
             sealed = serialize_policy_csr(pi_mat)
             pi_chk = deserialize_policy_csr(sealed)
@@ -546,7 +656,7 @@ def evaluate_plugin_ce_baseline(
                     j_mid = midpoint_float(j_iv)
                 else:
                     j_mid = None
-                    undecided = 1
+                    undecided += 1
 
         q_ms = float(res["query_ms"])
         records.append({
@@ -580,7 +690,10 @@ def summarize_plugin_ce_records(records: Sequence[Dict[str, Any]]) -> Dict[str, 
         "n_proper_deployments": len(resolved),
         "improper_deployments": sum(1 for r in records if not r["admissible_proper"]),
         "undecided_checks": undecided,
-        "mean_V_star": float(np.mean([r["V_star"] for r in records])) if records else None,
+        "mean_V_star": (
+            float(np.mean([r["V_star"] for r in records]))
+            if records and all(r["V_star"] is not None for r in records) else None
+        ),
         "mean_J": mean_j if all_resolved else (None if undecided else "+inf"),
         "mean_regret": mean_regret if all_resolved else (None if undecided else "+inf"),
         "mean_Proper_J": mean_j,
@@ -604,7 +717,7 @@ def summarize_verified_task_records(records: Sequence[Dict[str, Any]]) -> Dict[s
     w_vals = [r["W"] for r in records if isinstance(r.get("W"), (int, float)) and math.isfinite(float(r["W"]))]
     unobs_vals = [float(r["occupancy_unobs_kl_hi"]) for r in records if r.get("occupancy_unobs_kl_hi") is not None]
     map_avail = sum(1 for r in records if r.get("map_available"))
-    map_sel = sum(1 for r in records if r.get("selected_candidate") == "map")
+    map_sel = sum(1 for r in records if r.get("recomputed_winner", r.get("selected_candidate")) == "map")
 
     one_step_fb = sum(1 for r in records if r.get("one_step_lower_fallback"))
     glob_fb = sum(1 for r in records if r.get("global_upper_fallback"))

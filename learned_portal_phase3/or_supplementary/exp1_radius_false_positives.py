@@ -44,6 +44,7 @@ from learned_portal_phase3.spql_core import (
 )
 
 from .oracle_and_utils import (
+    _fmt,
     exact_width_ratio,
     post_seal_structural_witnesses,
     sanitize_for_json,
@@ -341,6 +342,8 @@ def run_exp1_radius_false_positives(
         all_c_tb = [t["W"] for rs in r_slices for t in rs["methods"][TABULAR_RADIUS]["coarse_spql"]["tasks"]]
         all_f_2b = [t["W"] for rs in r_slices for t in rs["methods"][TRACK_2B]["full_res"]["tasks"]]
         all_f_tb = [t["W"] for rs in r_slices for t in rs["methods"][TABULAR_RADIUS]["full_res"]["tasks"]]
+        map_ratios_c = [rs["W_ratio_coarse_track2b_over_tabular_radius"] for rs in r_slices]
+        map_ratios_f = [rs["W_ratio_full_track2b_over_tabular_radius"] for rs in r_slices]
 
         pooled_by_radius[r_key] = {
             "r_max_mult": mult,
@@ -352,8 +355,8 @@ def run_exp1_radius_false_positives(
             "total_o1_false_positive_edges": int(sum(rs["o1_false_positive_edges"] for rs in r_slices)),
             "pooled_W_ratio_coarse": exact_width_ratio(all_c_2b, all_c_tb),
             "pooled_W_ratio_full": exact_width_ratio(all_f_2b, all_f_tb),
-            "mean_map_W_ratio_coarse": float(np.mean([rs["W_ratio_coarse_track2b_over_tabular_radius"] for rs in r_slices])),
-            "mean_map_W_ratio_full": float(np.mean([rs["W_ratio_full_track2b_over_tabular_radius"] for rs in r_slices])),
+            "mean_map_W_ratio_coarse": float(np.mean(map_ratios_c)) if None not in map_ratios_c else None,
+            "mean_map_W_ratio_full": float(np.mean(map_ratios_f)) if None not in map_ratios_f else None,
             "methods": methods_pooled,
         }
 
@@ -398,7 +401,10 @@ def format_exp1_markdown(summary: Dict[str, Any]) -> str:
         "| :--- | ---: | ---: | ---: | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for r_key, rp in summary["pooled_by_radius"].items():
-        fp_str = f"{rp['mean_false_positive_edges']:,.0f} ({100.0 * rp['mean_false_positive_fraction']:.1f}%)"
+        fp_str = (
+            f"{_fmt(rp['mean_false_positive_edges'], 0, grouping=True)} "
+            f"({_fmt(rp['mean_false_positive_fraction'], 1, scale=100, suffix='%')})"
+        )
         for m_name in (TABULAR_RADIUS, TRACK_2B):
             mp = rp["methods"][m_name]
             for mode_lbl, mk, wr_key in (
@@ -406,12 +412,13 @@ def format_exp1_markdown(summary: Dict[str, Any]) -> str:
                 ("Full-Res", "full_res", "pooled_W_ratio_full"),
             ):
                 ms = mp[mk]
-                wr_str = f"{rp[wr_key]:.4f}" if m_name == TRACK_2B and rp[wr_key] is not None else "1.0000"
+                wr_str = _fmt(rp[wr_key]) if m_name == TRACK_2B else "1.0000"
                 lines.append(
-                    f"| `{r_key}` | {rp['mean_true_directed_edges']:,.0f} | {rp['mean_radius_candidate_edges']:,.0f} | "
-                    f"{fp_str} | `{m_name}` | {mode_lbl} | {ms['mean_L']:.3f} | "
-                    f"{ms['mean_J']:.3f} ({ms['mean_regret']:.3f}) | {ms['mean_U']:.3f} | "
-                    f"{ms['mean_W']:.3f} | **{wr_str}** | {mp['gof_fallback_count']} | {ms['zero_slack_violations']} |"
+                    f"| `{r_key}` | {_fmt(rp['mean_true_directed_edges'], 0, grouping=True)} | "
+                    f"{_fmt(rp['mean_radius_candidate_edges'], 0, grouping=True)} | "
+                    f"{fp_str} | `{m_name}` | {mode_lbl} | {_fmt(ms['mean_L'], 3)} | "
+                    f"{_fmt(ms['mean_J'], 3)} ({_fmt(ms['mean_regret'], 3)}) | {_fmt(ms['mean_U'], 3)} | "
+                    f"{_fmt(ms['mean_W'], 3)} | **{wr_str}** | {mp['gof_fallback_count']} | {ms['zero_slack_violations']} |"
                 )
     lines.append("")
     return "\n".join(lines)
