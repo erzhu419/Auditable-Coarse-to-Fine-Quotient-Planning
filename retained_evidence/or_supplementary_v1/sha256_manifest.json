@@ -1,0 +1,24 @@
+{
+  "experiments_executed": [
+    "exp1",
+    "exp2",
+    "exp3",
+    "exp4"
+  ],
+  "generated_files_sha256": {
+    "REPORT_OR_SUPPLEMENTARY.md": "c1aa8196f2a9b5a0f209cc60ec371acf220af60b5e4b679b9f201bcdb9d7f53a",
+    "exp1_radius_false_positives.json": "118e59d0a23d6b707ab36894d24bbc83c5556a96eee8f4f628ebbaa2c4b0d2c4",
+    "exp1_radius_false_positives.md": "2cc4a6927eb75dd28157c7bfdf72eb96e82b2810d40d45db2671b79c1ffce1d1",
+    "exp2_or_fulfillment_network.json": "156af7070d0f57244ce7e5661ebf9d20ce5dd89fe6920212eae7b2c727819edc",
+    "exp2_or_fulfillment_network.md": "45a586c03e9c224149bdcc1939b2c827fb715c477437232444bbdbef32ff7275",
+    "exp3_conservatism_and_gap.json": "c75d00865b3eb3976819af8fd0a43a8984c40c19cfa22f5c7befeb1d5045bcea",
+    "exp3_conservatism_and_gap.md": "31c7740a5fd2facad322e48b691f64e45116fa88fb88edf7f84fbc2b1785770d",
+    "exp4_prior_misspecification.json": "8d7678f67dcd2fced8efa3db0102fe10e415e9ccc367f508ef4d28fe228e4d8b",
+    "exp4_prior_misspecification.md": "487859b334844e5e8564bec5e0a2bdb7c48068b419a4b55b831f960ad58ea6d6",
+    "or_supplementary_summary.json": "d58868a6421f4ab74243de6fb3447cf60eb86f16ff087b6a3ef88288c74d1bd9"
+  },
+  "manifest_digest_sha256": "4057dd76e37345ea08372e7505b51e4134a1e1b2d660bbef8b50968e3fa37ec4",
+  "smoke": false,
+  "status": "PASS",
+  "suite": "or_supplementary_experiments_v1"
+}

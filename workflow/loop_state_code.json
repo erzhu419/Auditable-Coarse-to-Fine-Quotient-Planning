@@ -1,13 +1,13 @@
 {
   "schema_version": 4,
   "loop_id": "loop_72d73cbce9",
-  "state_version": 54,
+  "state_version": 57,
   "project_name": "Auditable Coarse-to-Fine Quotient Planning",
   "wsl_project_root": "/home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning",
   "roadmap_md": "/home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/workflow/ROADMAP.md",
   "status": "active",
-  "current_round": 9,
-  "rounds_since_human_ack": 2,
+  "current_round": 10,
+  "rounds_since_human_ack": 3,
   "open_issues": [],
   "rounds": [
     {
@@ -526,6 +526,54 @@
       "recorded_at": "2026-12-02T08:52:10+0800",
       "p0_escalation_stage": "normal",
       "perf_detour_stage": "normal"
+    },
+    {
+      "round": 10,
+      "batch": "03_diagnosis/batch_011_or_supplementary_full_execution_complete",
+      "verdict": "code_stage_complete",
+      "p0_count": 0,
+      "p1_count": 0,
+      "ledger_p0_count": 0,
+      "ledger_p1_count": 0,
+      "unresolved_prev_count": 0,
+      "resolved_ids": [],
+      "added_issues": [],
+      "new_issues_count": 0,
+      "new_direction_proposed": false,
+      "disagreement_status": "aligned",
+      "goal_achieved": true,
+      "roadmap_updated": false,
+      "strategic_fork": false,
+      "commit_sha": "8c411dc8649a2a5ddcfe190bfa1750cc2564993c",
+      "tests_verified": null,
+      "tier1_verdict": "pass_clean",
+      "tier2_verdict": "approved_for_large_sweep",
+      "evidence_files": [
+        {
+          "path": "/home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/retained_evidence/or_supplementary_v1/or_supplementary_summary.json",
+          "name": "or_supplementary_summary.json",
+          "size_bytes": 5157,
+          "sha256": "d58868a6421f4ab74243de6fb3447cf60eb86f16ff087b6a3ef88288c74d1bd9",
+          "sha256_asserted": false,
+          "in_active_batch": false,
+          "cross_batch_violation": false,
+          "verified": true
+        },
+        {
+          "path": "/home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/retained_evidence/or_supplementary_v1/sha256_manifest.json",
+          "name": "sha256_manifest.json",
+          "size_bytes": 1356,
+          "sha256": "cdcf439095debfcfb09c5b72c93772c84ba3072e14755115d6f65e676fa6235f",
+          "sha256_asserted": false,
+          "in_active_batch": false,
+          "cross_batch_violation": false,
+          "verified": true
+        }
+      ],
+      "summary": "Executed full 4-experiment OR supplementary suite from clean detached worktree at be45331 (4730.97s, 8 workers): 64,192 zero-slack oracle passes, 0 violations, 0 undecided, all 10 SHA-256 artifact hashes and 11 frozen Option B source hashes verified intact. Handing off cleanly to Paper Loop.",
+      "recorded_at": "2026-12-02T10:12:30+0800",
+      "p0_escalation_stage": "normal",
+      "perf_detour_stage": "normal"
     }
   ],
   "loop_type": "code",
@@ -622,7 +670,7 @@
     "roadmap_anchor": "workflow/ROADMAP.md",
     "note": "Antigravity (Gemini) drives breakthroughs & owns final decisions; GPT (Codex Tier-1 + ChatGPT 6 Pro Tier-2) guards rigor against cheating, leakage, and shortcuts. Concrete P0 bugs/leaks/ledger mismatches MUST be fixed; overly conservative scope cuts may be overruled with written rationale. Every round cross-checks workflow/ROADMAP.md and may explicitly propose a ROADMAP_UPDATE if an initial framing proved too vague or flawed."
   },
-  "updated_at": "2026-12-02T08:52:10+0800",
+  "updated_at": "2026-12-02T10:12:30+0800",
   "codex_routing_last": {
     "selected": {
       "alias": "erzhu419-gmail",
@@ -630,9 +678,9 @@
       "codex_home": "/home/erzhu419/.codex-accounts/erzhu419-gmail",
       "tier": 1,
       "tier_label": "OPTIMAL_FREE",
-      "used_pct": 9.0,
-      "reserved_pct": 2.0,
-      "remaining_pct": 89.0,
+      "used_pct": 12.0,
+      "reserved_pct": 15.0,
+      "remaining_pct": 73.0,
       "is_cold": false,
       "bucket_type": "NATURAL_EXPIRY",
       "effective_deadline": 1796768654.0,
@@ -640,22 +688,22 @@
       "resets_at": 1796768654,
       "resets_at_str": "12-09 06:24",
       "wave_index": 5,
-      "rho_natural_per_day": 0.129,
-      "rho_voucher_chain_per_day": 0.0817,
-      "score": 1.2904,
+      "rho_natural_per_day": 0.1067,
+      "rho_voucher_chain_per_day": 0.0673,
+      "score": 1.067,
       "available_vouchers": 2,
       "credits_balance": 36083.636399,
       "alerts": [],
-      "reason": "[MANUAL_OVERRIDE:priority] wave 5 NATURAL_EXPIRY (12-09 06:24), burn_rate=12.9%/d (rem 89%) [reserved=2%]",
+      "reason": "[MANUAL_OVERRIDE:priority] wave 5 NATURAL_EXPIRY (12-09 06:24), burn_rate=10.7%/d (rem 73%) [reserved=15%]",
       "error": null
     },
     "ranked_summary": [
       {
         "alias": "erzhu419-gmail",
         "email": "erzhu419@gmail.com",
-        "used_pct": 9.0,
-        "reserved_pct": 2.0,
-        "remaining_pct": 89.0,
+        "used_pct": 12.0,
+        "reserved_pct": 15.0,
+        "remaining_pct": 73.0,
         "tier_label": "OPTIMAL_FREE",
         "bucket_type": "NATURAL_EXPIRY",
         "effective_deadline_str": "12-09 06:24"
@@ -663,9 +711,9 @@
       {
         "alias": "zl701465",
         "email": "zl701465@gmail.com",
-        "used_pct": 6.0,
-        "reserved_pct": 2.0,
-        "remaining_pct": 92.0,
+        "used_pct": 9.0,
+        "reserved_pct": 0.0,
+        "remaining_pct": 91.0,
         "tier_label": "OPTIMAL_FREE",
         "bucket_type": "NATURAL_EXPIRY",
         "effective_deadline_str": "12-09 06:23"
@@ -673,16 +721,16 @@
       {
         "alias": "erzhu419-me",
         "email": "erzhu419@me.com",
-        "used_pct": 93.0,
-        "reserved_pct": 1.5,
-        "remaining_pct": 5.5,
+        "used_pct": 96.0,
+        "reserved_pct": 0.0,
+        "remaining_pct": 4.0,
         "tier_label": "TIGHT_FREE_FINISH",
         "bucket_type": "NATURAL_EXPIRY",
         "effective_deadline_str": "12-06 18:08"
       }
     ],
-    "expected_demand_windows": 0.9,
-    "auth_epoch": 218,
+    "expected_demand_windows": 0.675,
+    "auth_epoch": 225,
     "backup_auto_redeem_policy": {
       "enabled": true,
       "min_all_natural_reset_hours": 24.0,
@@ -696,10 +744,15 @@
       "last_chance_min_natural_reset_hours": 12.0
     },
     "backup_auto_redeem_event": null,
-    "advisory_alerts": [],
-    "resolved_at": "2026-12-02T08:52:10+0800"
+    "advisory_alerts": [
+      {
+        "alias": "erzhu419-me",
+        "alert": "REDEEM_NOW_FULL: 96% used, voucher expires 12-13 06:43 (10d20h)"
+      }
+    ],
+    "resolved_at": "2026-12-02T10:12:19+0800"
   },
-  "active_batch": "03_diagnosis/batch_010_or_supplementary_r9_final_gate",
+  "active_batch": "03_diagnosis/batch_011_or_supplementary_full_execution_complete",
   "last_stop_reasons": [],
   "p0_escalation": {
     "triggered": false,
