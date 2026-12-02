@@ -51,10 +51,10 @@ The decision maker does not observe $(P^*, q^*)$ directly. Prior to target queri
 
 \begin{assumption}[Predictable Logging Protocol]
 \label{ass:logging}
-Let $(\mathcal{F}_t)_{t \ge 0}$ be the natural filtration of $\mathcal{D}_t$. For every $t \ge 1$, the state $X_t$ is $\mathcal{F}_{t-1}$-measurable, and conditional on $\mathcal{F}_{t-1}$:
+Let $\mathcal{F}_t := \sigma(\mathcal{D}_t)$ denote the history after step $t$ ($\mathcal{F}_0$ trivial), and let $\mathcal{F}_{t-1}^+ := \sigma(\mathcal{D}_{t-1}, X_t)$ denote the pre-observation filtration incorporating any episode-reset or predictable sampling decision that determines the state $X_t$ prior to observing $(Y_t, \tilde{q}_t)$. For every $t \ge 1$, conditional on $\mathcal{F}_{t-1}^+$:
 \begin{enumerate}[label=(\alph*),leftmargin=2em,itemsep=1pt]
   \item the successor $Y_t \in \Sspace$ is drawn independently from $p^*_{X_t, \cdot}$;
-  \item the stage cost $\tilde{q}_t \in [q_{\min}, q_{\max}]$ satisfies $\E[\tilde{q}_t \mid \mathcal{F}_{t-1}] = q^*_{X_t}$ and sub-Gaussian conditional noise $\tilde{q}_t - q^*_{X_t}$ with proxy $\sigma_q \le (q_{\max} - q_{\min})/2$.
+  \item the stage cost $\tilde{q}_t \in [q_{\min}, q_{\max}]$ satisfies $\E[\tilde{q}_t \mid \mathcal{F}_{t-1}^+] = q^*_{X_t}$ and sub-Gaussian conditional noise $\tilde{q}_t - q^*_{X_t}$ with proxy $\sigma_q \le (q_{\max} - q_{\min})/2$.
 \end{enumerate}
 \end{assumption}
 
@@ -78,7 +78,7 @@ Fix any target $G$ and consider an estimator $(\hat{q}, \hat{P})$ of $(q^*, P^*)
   \[
     \E\bigl[V(s_0; \hat{q}, P^*)\bigr] \;\le\; V^*(s_0; G) \;\le\; \E\bigl[J^{\hat{\pi}_{\mathrm{CE}}}(s_0; G)\bigr],
   \]
-  with strict inequality on the left whenever $V(s_0; \cdot, P^*)$ is not affine on the convex hull of the support of $\hat{q}$ (for instance, when optimal policies vary with positive probability under $\hat{q}$).
+  with strict inequality on the left whenever $V(s_0; \cdot, P^*)$ is not affine on the convex hull of the support of $\hat{q}$ (for instance, when optimal policies on the reachable domain from $s_0$ vary with positive probability under $\hat{q}$).
   \item \textbf{Transition Support Omission:} Even with exact costs $q^*$, there exists a three-state parallel-path network containing a branch with rare goal-transition probability $\eta \in (0, 1/2)$ (and self-loop probability $1 - \eta$) such that, on the positive-probability event of observing all $n$ empirical successes at that state (probability $\eta^n > 0$), $\hat{\pi}_{\mathrm{CE}}$ routes positive probability mass through the branch and incurs a true KL penalty growing as $\Omega(\log(1/\eta))$ as $\eta \downarrow 0$ while $V^*(s_0; G)$ and $\hat{V}(s_0; G)$ remain bounded, yielding unbounded relative self-underestimation.
 \end{enumerate}
 \end{proposition}
@@ -94,7 +94,7 @@ Consider any transient state $i \in \Xext$ with strictly positive entrywise tran
 which falls below the unnormalized entrywise lower-envelope penalty $\sum_j \pi_{ij} \log(\pi_{ij}/l_{ij})$ by at most $\pi_{i, k_{\min}} \log(1 + \rho_i / l_{i, k_{\min}})$—uniformly $O(\pi_{i, k_{\min}})$ whenever $\rho_i / l_{i, k_{\min}}$ is bounded.
 \end{proposition}
 
-\Cref{prop:bauer-dumping} explains why adding row-sum simplex normalization to entrywise boxes provides virtually no relief when a goal-directed policy puts small probability on a reverse edge with ample slack: in our prior three-dimensional fixed-data cohort under an observed-support comparator (\Cref{sec:exp-spatial}), simplex normalization reduced per-map mean upper bounds by at most $0.00194\%$ for full-resolution pessimistic policies and $0.00037\%$ for coarse quotient policies (compared with $11.58\%$--$12.28\%$ for uncertified plug-in policies). Even coupled row-wise KL balls (\texttt{Row-KL RDP}) still permit independent state-by-state adversarial perturbations along multi-step paths.
+\Cref{prop:bauer-dumping} provides a theoretical mechanism consistent with our empirical observation that adding row-sum simplex normalization to entrywise boxes provides virtually no relief for pessimistic planners: in our prior three-dimensional fixed-data cohort under an observed-support comparator (\Cref{sec:exp-spatial}), simplex normalization reduced per-map mean upper bounds by below $0.00195\%$ (maximum $0.001944\%$) for full-resolution pessimistic policies and $0.00037\%$ for coarse quotient policies (compared with $11.58\%$--$12.28\%$ for uncertified plug-in policies). Even coupled row-wise KL balls (\texttt{Row-KL RDP}) still permit independent state-by-state adversarial perturbations along multi-step paths.
 
 \begin{proposition}[Rank-One Portal Aliasing and Orthogonal-SVD Positivity Failure]
 \label{prop:portal-failure}
@@ -104,7 +104,7 @@ which falls below the unnormalized entrywise lower-envelope penalty $\sum_j \pi_
   \[
     K \;=\; \begin{pmatrix} 0.6 & 0 & 0.1 \\ 0 & 0.5 & 0.2 \\ 0.3 & 0 & 0 \end{pmatrix} \ge 0 \qquad (\norm{K}_\infty = 0.7 < 1),
   \]
-  the best rank-$2$ orthogonal SVD approximation $K^{(2)}$ has entry $(K^{(2)})_{3,2} = -0.01370 < 0$, violating $K^{(2)} v \ge 0$ for $v = e_2 \ge 0$ and destroying the order-preserving M-matrix comparison required for valid value envelopes.
+  the best rank-$2$ orthogonal SVD approximation $K^{(2)}$ has entry $(K^{(2)})_{3,2} \approx -0.01370 < 0$, violating $K^{(2)} v \ge 0$ for $v = e_2 \ge 0$ and destroying the order-preserving M-matrix comparison required for valid value envelopes.
 \end{enumerate}
 \end{proposition}
 

@@ -118,7 +118,7 @@ def build_figure_1(out_dir: pathlib.Path) -> None:
              fontsize=9.6, fontweight="bold", color=GOLD)
     ax1.text(7.405, 1.15, r"$\mathbf{1}_{B_{\mathrm{par}}} = \mathbf{1}_{B_{\mathrm{ch},1}} + \mathbf{1}_{B_{\mathrm{ch},2}}$",
              ha="center", va="center", fontsize=9.8, color="#111111")
-    ax1.text(7.405, 0.58, "Solve 1 child, subtract for 2nd\n(50% fewer child RHS solves)",
+    ax1.text(7.405, 0.58, "Solve 1 child, subtract for 2nd\n(50% fewer RHS; cached parent)",
              ha="center", va="center", fontsize=8.9, color=SLATE, linespacing=1.18)
 
     ax1.add_patch(FancyArrowPatch((3.26, 2.26), (2.70, 1.88), arrowstyle="-|>", mutation_scale=10,
@@ -161,8 +161,8 @@ def build_figure_1(out_dir: pathlib.Path) -> None:
             ax2.add_patch(FancyArrowPatch((sx + 0.28, 3.12), (xs[idx + 1] - 0.28, 3.12),
                                           arrowstyle="-|>", mutation_scale=10, color=SLATE, lw=1.1, zorder=4))
 
-    ax2.text(7.90, 3.35, r"$\sum_i \nu^\pi_i \|L_P^{-\top}\Delta\phi_i\|_2$",
-             ha="center", va="center", fontsize=9.8, color=VERM, fontweight="bold")
+    ax2.text(7.90, 3.35, r"$R_T \sum_i \nu^\pi_i \|L_P^{-\top}\Delta\phi_i\|_2$",
+             ha="center", va="center", fontsize=9.6, color=VERM, fontweight="bold")
     ax2.text(7.90, 2.94, "Local norms sum linearly", ha="center", va="center", fontsize=9.2, color=SLATE)
     ax2.text(5.00, 2.56, r"Distinct worst-case $\theta_i \in \Theta_T$ at each state $i$  $\Rightarrow$  Mean $U_{\mathrm{struct\text{-}row}} = 69.68$",
              ha="center", va="center", fontsize=9.4, color="#7F1D1D")
