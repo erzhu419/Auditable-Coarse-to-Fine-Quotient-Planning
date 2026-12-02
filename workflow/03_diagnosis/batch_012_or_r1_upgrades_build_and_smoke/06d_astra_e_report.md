@@ -1,0 +1,6 @@
+Closed both Exp 7 findings in the local worktree. Only the two whitelisted files changed.
+
+- **R1-P1-01** — An undecided check with zero violations now yields `oracle_undecided`. A positive violation count takes precedence. The JSON status counts and Markdown report show the new status, and any undecided, invalid, or incomplete arm keeps `all_verified` false. [Classifier](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/learned_portal_phase3/or_r1_upgrades/exp7_nonoracle_calibration.py:916>) · [Regression test](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/tests/test_or_r1_scaling_calib.py:202>)
+- **R1-P1-02** — Full mode uses `15301–15304` for Smooth 3D, `17401–17404` for Fulfillment, and `19201–19204` for Adversarial Cliff. Smoke mode uses the first seed in each range. Tests verify the exact rosters and zero overlap with the specified dev and Exp 5 seeds. [Full-mode test](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/tests/test_or_r1_scaling_calib.py:238>) · [Smoke test](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/tests/test_or_r1_scaling_calib.py:389>)
+
+The required pytest run passed **13/13 tests with 0 warnings** in 101.49 seconds.
