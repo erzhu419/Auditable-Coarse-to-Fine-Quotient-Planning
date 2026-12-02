@@ -91,7 +91,7 @@ def build_figure_4(repo_root: pathlib.Path, out_dir: pathlib.Path) -> None:
     SLATE = "#475569"
 
     fig, (ax1, ax2) = plt.subplots(
-        2, 1, figsize=(7.6, 6.05), gridspec_kw={"height_ratios": [1.05, 1.0]}
+        2, 1, figsize=(7.5, 6.30), gridspec_kw={"height_ratios": [1.05, 1.0]}
     )
     fig.subplots_adjust(left=0.22, right=0.98, top=0.945, bottom=0.085, hspace=0.40)
     # Give ax1 wider left margin? Actually align left edges cleanly or adjust ax1 pos:
@@ -120,26 +120,26 @@ def build_figure_4(repo_root: pathlib.Path, out_dir: pathlib.Path) -> None:
     ax1.scatter([], [], s=50, marker="o", facecolor="white", edgecolor=NAVY, lw=1.4, label="Hollow: GoF fallback triggered")
 
     ax1.annotate("Cost GoF catches under-spec. (0 viols)", xy=(0.50, sm_2a_ratios[1] + 0.02), xytext=(0.64, 0.365),
-                 fontsize=9.0, color=NAVY, ha="center",
+                 fontsize=10.0, color=NAVY, ha="center",
                  arrowprops=dict(arrowstyle="->", color=TEAL, lw=1.0))
     ax1.annotate(rf"Stable tightening at $2.0\times$" + f" (ratio {sm_2a_ratios[-1]:.3f})",
                  xy=(2.00, sm_2a_ratios[-1] + 0.02), xytext=(1.55, 0.365),
-                 fontsize=9.0, color=TEAL, fontweight="bold", ha="center",
+                 fontsize=10.0, color=TEAL, fontweight="bold", ha="center",
                  arrowprops=dict(arrowstyle="->", color=TEAL, lw=1.0))
     ax1.text(1.12, 1.15, "Zero oracle violations across all 25,152 checks",
-             ha="center", va="center", fontsize=9.2, fontweight="bold", color=NAVY,
+             ha="center", va="center", fontsize=10.2, fontweight="bold", color=NAVY,
              bbox=dict(boxstyle="round,pad=0.22", facecolor="#F8FAFC", edgecolor="#CBD5E1", lw=0.85))
 
     ax1.set_xticks(gammas)
-    ax1.set_xticklabels([f"{g:.2f}" for g in gammas], fontsize=9.5)
+    ax1.set_xticklabels([f"{g:.2f}" for g in gammas], fontsize=10.5)
     ax1.set_xlim(0.16, 2.10)
     ax1.set_ylim(0.08, 1.26)
-    ax1.tick_params(axis="y", labelsize=9.5)
-    ax1.set_xlabel(r"Prior Complexity Multiplier $\gamma_{\mathrm{prior}}$ on $(B_q, B_\theta)$", fontsize=9.9)
-    ax1.set_ylabel(r"Width Ratio $W_{\mathrm{KG}} / W_{\mathrm{Tab.}}$", fontsize=9.9)
-    ax1.set_title("(a) Prior-Complexity Misspecification and Goodness-of-Fit Safety", fontsize=10.5, fontweight="bold", color=NAVY, pad=7)
+    ax1.tick_params(axis="y", labelsize=10.5)
+    ax1.set_xlabel(r"Prior Complexity Multiplier $\gamma_{\mathrm{prior}}$ on $(B_q, B_\theta)$", fontsize=10.9)
+    ax1.set_ylabel(r"Width Ratio $W_{\mathrm{KG}} / W_{\mathrm{Tab.}}$", fontsize=10.9)
+    ax1.set_title("(a) Prior-Complexity Misspecification and Goodness-of-Fit Safety", fontsize=11.5, fontweight="bold", color=NAVY, pad=7)
     ax1.legend(loc="center", bbox_to_anchor=(0.52, 0.585), frameon=True, framealpha=0.96,
-               edgecolor="#CBD5E1", fontsize=8.4, ncol=2, columnspacing=1.0, handletextpad=0.5)
+               edgecolor="#CBD5E1", fontsize=9.9, ncol=2, columnspacing=1.0, handletextpad=0.5)
     ax1.grid(True, ls=":", alpha=0.45)
     ax1.spines["top"].set_visible(False)
     ax1.spines["right"].set_visible(False)
@@ -157,26 +157,26 @@ def build_figure_4(repo_root: pathlib.Path, out_dir: pathlib.Path) -> None:
         ax2.barh(idx, uv - lv, left=lv, height=0.48, color=fcol, edgecolor=ecol, lw=1.1, zorder=3)
         ax2.scatter(jv, idx, color=NAVY if idx < 4 else VERM, edgecolor="white", s=66, marker="D", zorder=6,
                     label=r"Deployed cost $J^{\hat{\pi}}$" if idx == 4 else None)
-        ax2.text(uv + 0.9, idx, f"W = {wv:.1f}", ha="left", va="center", fontsize=9.4,
+        ax2.text(uv + 0.9, idx, f"W = {wv:.1f}", ha="left", va="center", fontsize=10.4,
                  fontweight="bold" if idx >= 3 else "normal", color=NAVY if idx == 4 else "#334155")
 
     ax2.text(v_star_e2 - 0.8, 4.74, rf"$V^* = {v_star_e2:.1f}$", ha="right", va="bottom",
-             fontsize=9.3, color=GREEN, fontweight="bold")
+             fontsize=10.3, color=GREEN, fontweight="bold")
     ax2.text(ce_j_e2 + 0.8, 4.74, rf"Plug-In CE $J = {ce_j_e2:.1f}$", ha="left", va="bottom",
-             fontsize=9.3, color=VERM, fontweight="bold")
+             fontsize=10.3, color=VERM, fontweight="bold")
     ax2.annotate(rf"$J = {kg_j_e2:.2f} < \mathrm{{CE}}$" + "\n" + r"($-65.0\%$ width)",
                  xy=(kg_j_e2 + 0.6, 4.18),
-                 xytext=(57.0, 4.02), ha="center", va="center", fontsize=9.3, fontweight="bold", color=TEAL,
+                 xytext=(57.0, 4.02), ha="center", va="center", fontsize=10.3, fontweight="bold", color=TEAL,
                  bbox=dict(boxstyle="round,pad=0.24", facecolor="white", edgecolor="#93C5FD", alpha=0.96, lw=0.8),
                  arrowprops=dict(arrowstyle="->", color=TEAL, lw=1.05, connectionstyle="arc3,rad=0.10"))
 
     ax2.set_yticks(ys)
-    ax2.set_yticklabels([r[0] for r in rows_b], fontsize=9.4)
+    ax2.set_yticklabels([r[0] for r in rows_b], fontsize=10.4)
     ax2.set_xlim(-1.0, 74.5)
     ax2.set_ylim(-0.55, 5.38)
-    ax2.tick_params(axis="x", labelsize=9.5)
-    ax2.set_xlabel(r"Certified Interval $[L, U]$ and Deployed Cost $J^{\hat{\pi}}$", fontsize=9.9)
-    ax2.set_title("(b) Six-Hub Stochastic Fulfillment Routing (64 Queries)", fontsize=10.5, fontweight="bold", color=NAVY, pad=7)
+    ax2.tick_params(axis="x", labelsize=10.5)
+    ax2.set_xlabel(r"Certified Interval $[L, U]$ and Deployed Cost $J^{\hat{\pi}}$", fontsize=10.9)
+    ax2.set_title("(b) Six-Hub Stochastic Fulfillment Routing (64 Queries)", fontsize=11.5, fontweight="bold", color=NAVY, pad=7)
     ax2.grid(axis="x", ls=":", alpha=0.45)
     ax2.spines["top"].set_visible(False)
     ax2.spines["right"].set_visible(False)

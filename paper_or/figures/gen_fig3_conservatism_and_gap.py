@@ -44,9 +44,9 @@ def build_figure_3(repo_root: pathlib.Path, out_dir: pathlib.Path) -> None:
     GREEN = "#2E7D32"
     SLATE = "#475569"
 
-    fig = plt.figure(figsize=(7.6, 6.00))
-    gs = GridSpec(2, 2, figure=fig, height_ratios=[1.12, 0.88], hspace=0.40, wspace=0.28,
-                  left=0.085, right=0.985, top=0.94, bottom=0.085)
+    fig = plt.figure(figsize=(7.25, 6.20))
+    gs = GridSpec(2, 2, figure=fig, height_ratios=[1.12, 0.88], hspace=0.40, wspace=0.33,
+                  left=0.125, right=0.985, top=0.94, bottom=0.085)
     ax1 = fig.add_subplot(gs[0, 0])
     ax2 = fig.add_subplot(gs[0, 1])
     ax3 = fig.add_subplot(gs[1, :])
@@ -63,7 +63,7 @@ def build_figure_3(repo_root: pathlib.Path, out_dir: pathlib.Path) -> None:
     ]
     v_star = float(p3b_pq["mean_V_star"])
     ax1.axhline(v_star, color=SLATE, ls=":", lw=1.2, zorder=1)
-    ax1.text(41.68, v_star + 0.25, rf"True $V^* = {v_star:.2f}$", fontsize=9.2, color=SLATE, ha="left")
+    ax1.text(41.68, v_star + 0.25, rf"True $V^* = {v_star:.2f}$", fontsize=10.2, color=SLATE, ha="left")
 
     ax1.plot(
         [p3a["coarse_spql_polish_0"]["mean_U"], p3a["coarse_spql_polish_1"]["mean_U"]],
@@ -84,43 +84,43 @@ def build_figure_3(repo_root: pathlib.Path, out_dir: pathlib.Path) -> None:
         ax1.scatter(u_val, j_val, color=col, edgecolor=NAVY, s=66 if mk != "P" else 78, marker=mk, zorder=5)
         if lbl == "FS (2 imp.)":
             ax1.annotate(
-                "FS (2 imp.): same U, J\n(+3.1s solve)", xy=(u_val, j_val - 0.14), xytext=(42.55, 23.35),
-                fontsize=8.9, color="#8C4B00", ha="center",
-                bbox=dict(boxstyle="round,pad=0.20", facecolor="white", edgecolor="#F0C674", alpha=0.96, lw=0.75),
+                "FS (2 imp.): same U, J\n(+3.1s solve)", xy=(u_val, j_val - 0.14), xytext=(42.42, 22.85),
+                fontsize=9.9, color="#8C4B00", ha="center",
+                bbox=dict(boxstyle="round,pad=0.18", facecolor="white", edgecolor="#F0C674", alpha=0.96, lw=0.75),
                 arrowprops=dict(arrowstyle="->", color=GOLD, lw=0.95, connectionstyle="arc3,rad=-0.18"),
             )
         elif lbl == "FS (1 imp.)":
             ax1.annotate(
                 f"FS (1 imp.): MAP {msel:.1f}%", xy=(u_val + 0.05, j_val - 0.05), xytext=(42.48, 26.80),
-                fontsize=9.0, color=VERM, fontweight="bold", ha="left", va="center",
+                fontsize=10.0, color=VERM, fontweight="bold", ha="left", va="center",
                 arrowprops=dict(arrowstyle="->", color=VERM, lw=0.9),
             )
         elif lbl == "PQ (1 polish)":
             ax1.annotate(
                 f"PQ (1 pol.): MAP {msel:.1f}%", xy=(u_val + 0.05, j_val + 0.03), xytext=(42.48, 28.45),
-                fontsize=9.0, color=TEAL, fontweight="bold", ha="left", va="center",
+                fontsize=10.0, color=TEAL, fontweight="bold", ha="left", va="center",
                 arrowprops=dict(arrowstyle="->", color=TEAL, lw=0.9),
             )
         elif lbl == "PQ (0 polish)":
             ax1.annotate(
                 f"PQ (0 pol.)\nMAP {msel:.1f}%, {s_val:.1f}s", xy=(u_val, j_val + 0.15),
-                xytext=(44.10, 23.45), fontsize=9.0, color=TEAL, fontweight="bold", ha="center",
-                bbox=dict(boxstyle="round,pad=0.20", facecolor="white", edgecolor="#93C5FD", alpha=0.96, lw=0.75),
+                xytext=(44.22, 24.45), fontsize=9.9, color=TEAL, fontweight="bold", ha="center",
+                bbox=dict(boxstyle="round,pad=0.18", facecolor="white", edgecolor="#93C5FD", alpha=0.96, lw=0.75),
                 arrowprops=dict(arrowstyle="->", color=TEAL, lw=0.95),
             )
         elif lbl == "FS (0 imp.)":
             ax1.annotate(
                 f"FS (0 imp.): {s_val:.1f}s", xy=(u_val, j_val - 0.15),
-                xytext=(43.45, 19.15), fontsize=9.0, color=VERM, ha="center", va="center",
+                xytext=(43.45, 19.15), fontsize=10.0, color=VERM, ha="center", va="center",
                 arrowprops=dict(arrowstyle="->", color=VERM, lw=0.9),
             )
 
     ax1.set_xlim(41.55, 44.95)
     ax1.set_ylim(18.3, 29.6)
-    ax1.set_xlabel(r"Mean Upper Certificate $U$ (Tighter $\leftarrow$)", fontsize=9.8)
-    ax1.set_ylabel(r"Mean Deployed Cost $J^{\hat{\pi}}$ (Better $\downarrow$)", fontsize=9.8)
-    ax1.tick_params(labelsize=9.4)
-    ax1.set_title("(a) Price-of-Conservatism Frontier", fontsize=10.4, fontweight="bold", color=NAVY, pad=7)
+    ax1.set_xlabel(r"Mean Upper Certificate $U$ (Tighter $\leftarrow$)", fontsize=10.8)
+    ax1.set_ylabel(r"Mean Deployed Cost $J^{\hat{\pi}}$ (Better $\downarrow$)", fontsize=10.8)
+    ax1.tick_params(labelsize=10.4)
+    ax1.set_title("(a) Price-of-Conservatism Frontier", fontsize=11.4, fontweight="bold", color=NAVY, pad=7)
     ax1.grid(True, ls=":", alpha=0.45)
     ax1.spines["top"].set_visible(False)
     ax1.spines["right"].set_visible(False)
@@ -144,14 +144,14 @@ def build_figure_3(repo_root: pathlib.Path, out_dir: pathlib.Path) -> None:
     pq_500 = float(p3c["regime_b2_track2a:coarse_spql_tasks"]["by_K"]["500"]["per_query_wall_clock_s"])
     fs_500 = float(p3c["regime_b2_track2a:full_res_tasks"]["by_K"]["500"]["per_query_wall_clock_s"])
     ax2.annotate(
-        f"PQ vs FS:\n{fs_24 / pq_24:.2f}x (K=24)", xy=(24, pq_24 + 0.8), xytext=(7.2, 41.5),
-        ha="center", va="center", fontsize=8.6, fontweight="bold", color=TEAL,
+        f"PQ vs FS:\n{fs_24 / pq_24:.2f}x (K=24)", xy=(24, pq_24 + 0.8), xytext=(5.6, 36.5),
+        ha="center", va="center", fontsize=9.9, fontweight="bold", color=TEAL,
         bbox=dict(boxstyle="round,pad=0.20", facecolor="white", edgecolor="#93C5FD", alpha=0.96, lw=0.75),
         arrowprops=dict(arrowstyle="->", color=TEAL, lw=0.95),
     )
     ax2.annotate(
         f"{fs_500 / pq_500:.2f}x (K=500)", xy=(500, pq_500 + 0.8), xytext=(165, 29.5),
-        ha="center", va="center", fontsize=8.9, fontweight="bold", color=NAVY,
+        ha="center", va="center", fontsize=9.9, fontweight="bold", color=NAVY,
         bbox=dict(boxstyle="round,pad=0.20", facecolor="white", edgecolor="#CBD5E1", alpha=0.96, lw=0.75),
         arrowprops=dict(arrowstyle="->", color=NAVY, lw=0.95),
     )
@@ -160,11 +160,11 @@ def build_figure_3(repo_root: pathlib.Path, out_dir: pathlib.Path) -> None:
     ax2.set_xticks([1, 5, 24, 100, 500])
     ax2.get_xaxis().set_major_formatter(matplotlib.ticker.ScalarFormatter())
     ax2.set_ylim(0, 77)
-    ax2.set_xlabel(r"Unseen Queries $K$ (Log Scale)", fontsize=9.8)
-    ax2.set_ylabel("Projected Serial Time / Query (s)", fontsize=9.8)
-    ax2.tick_params(labelsize=9.4)
-    ax2.set_title("(b) Multi-Query Amortization (Confirmation)", fontsize=10.4, fontweight="bold", color=NAVY, pad=7)
-    ax2.legend(loc="upper right", frameon=True, framealpha=0.95, edgecolor="#CBD5E1", fontsize=8.8)
+    ax2.set_xlabel(r"Unseen Queries $K$ (Log Scale)", fontsize=10.8)
+    ax2.set_ylabel("Projected Serial Time / Query (s)", fontsize=10.8)
+    ax2.tick_params(labelsize=10.4)
+    ax2.set_title("(b) Multi-Query Amortization", fontsize=11.2, fontweight="bold", color=NAVY, pad=7)
+    ax2.legend(loc="upper right", frameon=True, framealpha=0.95, edgecolor="#CBD5E1", fontsize=9.9)
     ax2.grid(True, which="both", ls=":", alpha=0.40)
     ax2.spines["top"].set_visible(False)
     ax2.spines["right"].set_visible(False)
@@ -196,20 +196,20 @@ def build_figure_3(repo_root: pathlib.Path, out_dir: pathlib.Path) -> None:
         ax3.scatter(vp, y_pos, color=VERM, edgecolor="white", s=66, marker="D", zorder=7,
                     label=r"Deployed $J^{\hat{\pi}}$" if y_pos == 1.0 else None)
 
-        ax3.text(l_j - 0.65, y_pos, f"{l_j:.1f}", ha="right", va="center", fontsize=9.3, color=NAVY)
-        ax3.text(u_j + 0.65, y_pos, f"{u_j:.1f}", ha="left", va="center", fontsize=9.5, fontweight="bold", color=NAVY)
-        ax3.text(49.5, y_pos, f"Upper excess: {uc_pct:.1f}% cost / {ut_pct:.1f}% trans.",
-                 ha="left", va="center", fontsize=9.2, color=NAVY)
+        ax3.text(l_j - 0.65, y_pos, f"{l_j:.1f}", ha="right", va="center", fontsize=10.2, color=NAVY)
+        ax3.text(u_j + 0.65, y_pos, f"{u_j:.1f}", ha="left", va="center", fontsize=10.4, fontweight="bold", color=NAVY)
+        ax3.text(51.2, y_pos, f"Excess: {uc_pct:.1f}% cost / {ut_pct:.1f}% trans.",
+                 ha="left", va="center", fontsize=10.0, color=NAVY)
 
     ax3.set_yticks([0.0, 1.0])
-    ax3.set_yticklabels(["FS (1 imp.)", "PQ (0 polish)"], fontsize=9.6)
-    ax3.set_xlim(1.5, 73.5)
-    ax3.set_ylim(-0.48, 1.62)
-    ax3.set_xlabel("Cost / Certified Value Envelope", fontsize=9.8)
-    ax3.tick_params(axis="x", labelsize=9.4)
-    ax3.set_title("(c) Counterfactual Remaining-Gap Attribution (96 Queries)", fontsize=10.4, fontweight="bold", color=NAVY, pad=7)
-    ax3.legend(loc="upper center", bbox_to_anchor=(0.48, 1.02), frameon=True, framealpha=0.95,
-               edgecolor="#CBD5E1", fontsize=8.9, ncol=5, columnspacing=1.0, handletextpad=0.45)
+    ax3.set_yticklabels(["FS (1 imp.)", "PQ (0 polish)"], fontsize=10.5)
+    ax3.set_xlim(1.5, 81.5)
+    ax3.set_ylim(-0.48, 2.10)
+    ax3.set_xlabel("Cost / Certified Value Envelope", fontsize=10.7)
+    ax3.tick_params(axis="x", labelsize=10.3)
+    ax3.set_title("(c) Counterfactual Remaining-Gap Attribution (96 Queries)", fontsize=11.3, fontweight="bold", color=NAVY, pad=7)
+    ax3.legend(loc="upper center", bbox_to_anchor=(0.48, 1.00), frameon=True, framealpha=0.95,
+               edgecolor="#CBD5E1", fontsize=9.9, ncol=3, columnspacing=1.1, handletextpad=0.45)
     ax3.grid(axis="x", ls=":", alpha=0.45)
     ax3.spines["top"].set_visible(False)
     ax3.spines["right"].set_visible(False)

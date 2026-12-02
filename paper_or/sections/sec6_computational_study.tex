@@ -24,36 +24,9 @@ The pre-specified primary endpoint is the per-network mean width ratio
 \]
 computed over the identical $24$ queries on each independent network $m$, requiring zero oracle violations across the full roster and $R_m < 0.50$ on at least $7/8$ networks (exact one-sided sign test under $H_0: \Prob(R_m < 0.50) \le 0.5$).
 
-\begin{table}[t]
-\centering
-\caption{Pooled Out-of-Sample Confirmation Results Across Eight Independent 3D Bottleneck Networks ($192$ Unseen Queries, $V^* = 19.065$, $T = 4.6\times 10^5$, $\delta = 0.05$ per Network). All $43{,}968$ Zero-Slack Oracle Checks Passed.}
-\label{tab:confirm-3d}
-\footnotesize
-\setlength{\tabcolsep}{4.0pt}
-\begin{tabular}{@{}llrrrrrrrr@{}}
-\toprule
-\textbf{Method} & \textbf{Mode} & \textbf{$L$} & \textbf{$J^{\hat{\pi}}$} & \textbf{Regret} & \textbf{$U$} & \textbf{Width $W$} & \textbf{MAP Sel.} & \textbf{Init (s)} & \textbf{Query (s)} \\
-\midrule
-\texttt{Plug-In CE} (uncertified) & \texttt{FS} & --- & 36.556 & 17.491 & --- & --- & --- & 0.16 & 0.03 \\
-\midrule
-\texttt{Tabular-RDP} (1-step $L$) & \texttt{FS} & 0.026 & 49.787 & 30.723 & 181.112 & 181.086 & 0.0\% & 10.17 & 3.93 \\
-\texttt{Tabular-RDP} (1-step $L$) & \texttt{PQ} & 0.026 & 62.876 & 43.812 & 205.354 & 205.328 & 0.0\% & 10.17 & 1.50 \\
-\texttt{Tabular-RDP} (known) & \texttt{FS} & 1.162 & 49.787 & 30.723 & 181.112 & 179.950 & 0.0\% & 10.12 & 6.75 \\
-\texttt{Tabular-RDP} (known) & \texttt{PQ} & 1.162 & 62.876 & 43.812 & 205.354 & 204.192 & 0.0\% & 10.12 & 4.49 \\
-\texttt{Tabular-RDP} (radius $1.05h$) & \texttt{PQ} & 1.161 & 62.913 & 43.848 & 205.966 & 204.805 & 0.0\% & 12.19 & 5.42 \\
-\texttt{Row-KL RDP} ($s$-rect., 2-rd) & \texttt{FS} & 0.026 & 45.255 & 26.190 & 175.674 & 175.648 & --- & 10.12 & 6.68 \\
-\midrule
-\texttt{KG-Radius} ($50/50$, $1.05h$) & \texttt{FS} & 1.740 & 57.397 & 38.333 & 97.474 & 95.734 & 0.0\% & 36.55 & 22.00 \\
-\texttt{KG-Radius} ($50/50$, $1.05h$) & \texttt{PQ} & 1.740 & 52.194 & 33.129 & 113.755 & 112.015 & 0.0\% & 36.55 & 15.53 \\
-\texttt{KG-Known} ($1$ imp.\ rd) & \texttt{FS} & 5.213 & 26.435 & 7.370 & 41.505 & 36.292 & 2.6\% & 51.48 & 18.08 \\
-\textbf{\texttt{KG-Known} ($0$ pol., Prim.)} & \textbf{\texttt{PQ}} & \textbf{5.213} & \textbf{20.241} & \textbf{1.177} & \textbf{43.872} & \textbf{38.659} & \textbf{86.5\%} & \textbf{51.48} & \textbf{12.33} \\
-\bottomrule
-\end{tabular}
-\end{table}
-
 \begin{figure}[tp]
 \centering
-\includegraphics[width=0.95\textwidth]{figures/fig2_confirmation.pdf}
+\includegraphics[width=0.98\textwidth]{figures/fig2_confirmation.pdf}
 \caption{Three-Dimensional Confirmation and Unknown-Adjacency Stress Results. (a) Per-network width ratios across eight independent 3D networks: \texttt{PQ-KG-Known} achieves $R_m \in [0.1823, 0.1925]$ ($8/8 < 0.50$, $p = 1/256$, equal-weight mean $-81.05\%$, pooled $-81.07\%$). (b) Holding deployed \texttt{KG-Known} policies identical across $192$ queries, global occupancy coupling cuts upper bounds from $69.68$ to $43.87$ ($-37.0\%$, \texttt{PQ}) and $54.39$ to $41.50$ ($-23.7\%$, \texttt{FS}), whereas tabular row bounds equal $+\infty$ on $192/192$ queries. (c) At $r_{\max} = 1.50h$ ($61.8\%$ false-positive candidate edges, four-network mean $161{,}605$ added edges), fixed-prefix \texttt{KG-Radius} cuts width by $27.3\%$ (\texttt{PQ}) and $31.2\%$ (\texttt{FS}) over \texttt{Tabular-RDP (radius)} with zero fallbacks and zero violations.}
 \label{fig:confirm-3d}
 \end{figure}
@@ -67,7 +40,7 @@ In realized cost, zero-polishing \texttt{PQ-KG-Known} achieves $J = 20.241$ (reg
 To isolate the pure effect of breaking $s$-rectangularity (\Cref{rem:triangle-cancel}) from structural priors and policy differences, \Cref{fig:confirm-3d}(b) evaluates the \emph{exact same deployed \texttt{KG-Known} policies} ($192$ queries) under three nested upper certifiers: tabular row bounds diverge ($U_{\mathrm{tab\text{-}row}} = +\infty$ on $192/192$ queries due to unobserved support edges); projecting the structural ellipsoid onto independent rows yields $U_{\mathrm{struct\text{-}row}} = 69.683$ (\texttt{PQ}) and $54.391$ (\texttt{FS}); enforcing a single shared parameter $(\theta, w)$ via \Cref{thm:global-occupancy} cuts the pooled upper bound to $\Uglob = 43.872$ (\textbf{$-37.04\%$ pooled upper-bound drop}; $34.02\%$ mean per-query drop; $40.03\%$ width reduction at the same $L$) for \texttt{PQ} and $41.505$ (\textbf{$-23.69\%$ pooled}) for \texttt{FS}.
 
 \paragraph{Complementary Exploration and Known-Model Scalability.}
-On our two-dimensional rotated-room suite ($8$ networks, $240{,}000$ transitions per arm per network, $128$ active versus $128$ passive queries; \texttt{EC.6}), variance-directed active exploration lowers deployed regret on $8/8$ networks by a mean of $2.825$ (95\% paired-$t$ CI $[2.244, 3.406]$). Prior 3D matched-data diagnostics show that switching from empirical \texttt{Plug-In CE} to full-state tabular pessimism adds $+26.28$ deployed cost whereas portal coarsening adds $+0.466$ ($+0.74\%$), and imposing simplex normalization onto entrywise boxes under an observed-support comparator tightened per-map mean upper bounds by below $0.00195\%$ (maximum $0.001944\%$ for Full-PAC) and $0.00037\%$ (Coarse-SPQL), compared with $11.58\%$--$12.28\%$ for \texttt{Plug-In CE} (\Cref{prop:bauer-dumping}). In a clean-isolation replication on $12$ previously used $47^3$ known-model confirmation networks ($576$ method-tagged events, $288$ distinct geometric queries, $288$ policy evaluations; \texttt{EC.6}), the PoU quotient planner reduces net planning time by $28.80\%$ ($11/12$ faster; $28.03\%$ including GP fitting and operator assembly) relative to a matrix-free Schur solver, with zero violations across the full multi-scale $35^3/47^3/59^3$ audit ($2{,}304$ events, $1{,}080$ block/epoch slots, $792$ distinct geometries and policy evaluations).
+On our two-dimensional rotated-room suite ($8$ networks, $240{,}000$ environment steps per arm per network, $128$ active versus $128$ passive queries; \texttt{EC.6}), variance-directed active exploration lowers deployed regret on $8/8$ networks by a mean of $2.825$ (95\% paired-$t$ CI $[2.244, 3.406]$). Prior 3D matched-data diagnostics show that switching from empirical \texttt{Plug-In CE} to full-state tabular pessimism adds $+26.28$ deployed cost whereas portal coarsening adds $+0.466$ ($+0.74\%$), and imposing simplex normalization onto entrywise boxes under an observed-support comparator tightened per-map mean upper bounds by below $0.00195\%$ (maximum $0.001944\%$ for Full-PAC) and $0.00037\%$ (Coarse-SPQL), compared with $11.58\%$--$12.28\%$ for \texttt{Plug-In CE} (\Cref{prop:bauer-dumping}). In a clean-isolation replication on $12$ previously used $47^3$ known-model confirmation networks ($576$ method-tagged events, $288$ distinct geometric queries, $288$ policy evaluations; \texttt{EC.6}), the PoU quotient planner reduces net planning time by $28.80\%$ ($11/12$ faster; $28.03\%$ including GP fitting and operator assembly) relative to a matrix-free Schur solver, with zero violations across the full multi-scale $35^3/47^3/59^3$ audit ($2{,}304$ events, $1{,}080$ block/epoch slots, $792$ distinct geometries and policy evaluations).
 
 \paragraph{Unknown-Adjacency \texttt{KG-Radius} and $1.50h$ False-Positive Edge Stress Test.}
 At $r_{\max} = 1.05h$ on the eight confirmation networks, \texttt{KG-Radius} improves over \texttt{Tabular-RDP (radius)} on $8/8$ networks (pooled width $112.015$ vs.\ $204.805$, ratio $0.5469$ for \texttt{PQ} and $0.5305$ for \texttt{FS}; $0/8 < 0.50$; $J = 52.194$ vs.\ $62.913$; zero fallbacks). Because the $1.05h$ radius on six-neighbor grids matches the true collision-free support ($803{,}673$ directed edges across the eight networks), we test topological ambiguity directly by comparing $r_{\max} = 1.05h$ against $r_{\max} = 1.50h$ across four independently seeded 3D networks ($96$ queries, $V^* = 19.960$, $8{,}064$ oracle checks per radius, $16{,}128$ total; \Cref{fig:confirm-3d}(c)). Increasing the shared public radius to $1.50h$ adds a four-network mean of $161{,}605$ wall-blocked and forbidden diagonal candidate edges per network (range $160{,}708$--$163{,}030$); $61.8\%$ of the resulting four-network mean $261{,}706$ candidate edges (versus $100{,}101$ true edges) are absent from the true graph. Because $O_1(i)$ collects only transitions observed during the fixed prefix, zero false edges enter the conditional-IIA likelihood (suffix escape rates $10.77\%$--$11.17\%$), while the structural arm expands its effective degree cap to $19$ (versus degree cap $8$ retained in the tabular radius arm under the same shared radius). All $16{,}128$ oracle checks passed with zero fallbacks. Even at $61.8\%$ false-positive edges, \texttt{KG-Radius} cuts width from $210.445$ to $153.001$ for \texttt{PQ} (pooled ratio $0.7270$, per-map mean $0.7267$, \textbf{$-27.3\%$}, $J = 52.613$ vs.\ $64.128$) and from $185.281$ to $127.485$ for \texttt{FS} (pooled ratio $0.6881$, per-map mean $0.6880$, \textbf{$-31.2\%$}), compared with $0.5420$ (\texttt{PQ}) and $0.5261$ (\texttt{FS}) at $1.05h$.
@@ -77,32 +50,6 @@ At $r_{\max} = 1.05h$ on the eight confirmation networks, \texttt{KG-Radius} imp
 
 To illustrate behavior on a stylized non-navigation topology, we construct a synthetic \emph{Six-Hub Stochastic Fulfillment and Inter-Hub Consolidation Routing} SSP across four independently seeded networks ($N \in [2{,}573, 2{,}593]$, mean $N = 2{,}578.8$ operational states indexed across six regional processing hubs, backlog congestion levels, and service tiers, coupled exclusively through $54$ sparse inter-hub dock portal states comprising $2.09\%$ of states). Holding/congestion costs $q^*$ and backlog/routing drifts vary smoothly over bounded operational coordinates $\xi(s) \in [0, 1]^3$ representing hub-corridor position, congestion load, and service tier. Operationally, direct KL transition control represents adjusting order-routing, expediting, and consolidation-transfer probabilities across adjacent hub-backlog states relative to a baseline passive dispatch kernel $P^*$, trading lower expected congestion holding cost against a convex operational reallocation penalty $\lambda \DKL(\pi_i \,\|\, p^*_i)$. On each network we log $T = 240{,}000$ passive transitions and evaluate $16$ cross-hub queries ($64$ queries total, mean $V^* = 21.036$; here the public operational radius coincides with true inter-state adjacency, while false-positive radius stress was isolated in \Cref{sec:exp-spatial}).
 
-\begin{table}[t]
-\centering
-\caption{Stylized Six-Hub Stochastic Fulfillment Routing Illustration ($4$ Independent Networks, Mean $N = 2{,}578.8$, $2.09\%$ Dock Portals, $T = 2.4 \times 10^5$, $64$ Cross-Hub Queries, $V^* = 21.036$). All $10{,}816$ Oracle Checks Passed.}
-\label{tab:exp2-fulfillment}
-\footnotesize
-\setlength{\tabcolsep}{4.6pt}
-\begin{tabular}{@{}llrrrrrrr@{}}
-\toprule
-\textbf{Method} & \textbf{Mode} & \textbf{$L$} & \textbf{$J^{\hat{\pi}}$} & \textbf{Regret} & \textbf{$U$} & \textbf{Width $W$} & \textbf{Init (s)} & \textbf{Query (s)} \\
-\midrule
-\texttt{Plug-In CE} (uncertified) & \texttt{FS} & --- & 22.101 & 1.065 & --- & --- & 0.01 & 0.002 \\
-\midrule
-\texttt{Row-KL RDP} ($s$-rect., 2-rd) & \texttt{FS} & 0.139 & 24.371 & 3.335 & 55.801 & 55.662 & 3.64 & 0.76 \\
-\texttt{Tabular-RDP} (known) & \texttt{PQ} & 5.239 & 29.990 & 8.954 & 60.878 & 55.639 & 2.14 & 0.43 \\
-\texttt{Tabular-RDP} (known) & \texttt{FS} & 5.239 & 25.353 & 4.317 & 56.257 & 51.018 & 2.14 & 0.67 \\
-\texttt{Tabular-RDP} (radius) & \texttt{PQ} & 5.230 & 30.004 & 8.968 & 60.986 & 55.756 & 3.92 & 0.43 \\
-\texttt{Tabular-RDP} (radius) & \texttt{FS} & 5.230 & 25.363 & 4.327 & 56.352 & 51.122 & 3.92 & 0.67 \\
-\midrule
-\texttt{KG-Radius} ($50/50$) & \texttt{FS} & 8.191 & 23.778 & 2.743 & 32.988 & 24.797 & 4.86 & 2.00 \\
-\texttt{KG-Radius} ($50/50$) & \texttt{PQ} & 8.191 & 23.902 & 2.866 & 35.043 & 26.852 & 4.86 & 1.35 \\
-\texttt{KG-Known} ($1$ imp.\ rd) & \texttt{FS} & 10.429 & 21.898 & 0.862 & 29.285 & 18.856 & 4.71 & 1.81 \\
-\textbf{\texttt{KG-Known} ($0$ pol., Prim.)} & \textbf{\texttt{PQ}} & \textbf{10.429} & \textbf{21.295} & \textbf{0.259} & \textbf{29.915} & \textbf{19.486} & \textbf{4.71} & \textbf{1.19} \\
-\bottomrule
-\end{tabular}
-\end{table}
-
 \Cref{tab:exp2-fulfillment} and \Cref{fig:misspec-transfer}(b) summarize the fulfillment hierarchy. All $10{,}816$ oracle checks passed with zero GoF fallbacks and verified structural assumptions ($4/4$ cost envelopes with $\norm{w^*}_2 \le 0.50$, max tail ratio $\le 32.1\%$; $8/8$ transition envelopes with whitened norm $\le 0.942 \le 1.30$, max logit residual $\le 0.0112 \le 0.028$; per-network details in \texttt{EC.5}). Relative to matched \texttt{Tabular-RDP (known)}, \texttt{PQ-KG-Known} cuts certified width by \textbf{$65.0\%$} ($19.486$ vs.\ $55.639$, pooled ratio $0.3502$; per-network range $[0.3454, 0.3562]$, and $0.3501$ vs.\ \texttt{Row-KL RDP}), while reducing end-to-end query time by $34.3\%$ relative to \texttt{FS-KG-Known} ($1.19\,\text{s}$ vs.\ $1.81\,\text{s}$, selecting $\hat{\pi}_{\mathrm{MAP}}$ on $54/64 = 84.4\%$ of queries). Notably, \texttt{PQ-KG-Known} achieves realized cost \textbf{$J = 21.295$ ($21.29$ to two decimals, regret $0.259$)}, below uncertified \texttt{Plug-In CE} ($J = 22.101$, regret $1.065$), while \texttt{PQ-KG-Radius} cuts width by $51.8\%$ over \texttt{Tabular-RDP (radius)} ($26.852$ vs.\ $55.756$, ratio $0.4816$). Same-policy upper-bound attribution across all $64/64$ paired queries confirms the occupancy-coupling effect: for \texttt{KG-Radius}, $U_{\mathrm{struct\text{-}row}} \to \Uglob$ falls from $38.923 \to 35.043$ (\texttt{PQ}: $-9.97\%$ ratio of pooled means, $-9.56\%$ mean of paired per-query drops) and $37.030 \to 32.988$ (\texttt{FS}: $-10.92\%$ pooled, $-10.49\%$ query-mean); for \texttt{KG-Known}, tabular row bounds diverge on $64/64$ queries while $U_{\mathrm{struct\text{-}row}} \to \Uglob$ falls from $33.061 \to 29.915$ (\texttt{PQ}: $-9.52\%$ pooled, $-9.05\%$ query-mean) and $32.159 \to 29.285$ (\texttt{FS}: $-8.94\%$ pooled, $-8.55\%$ query-mean).
 
 \subsection{Price of Conservatism, Multi-Query Amortization, and Counterfactual Gap Attribution}
@@ -110,29 +57,9 @@ To illustrate behavior on a stylized non-navigation topology, we construct a syn
 
 Two patterns in \Cref{tab:confirm-3d} require controlled attribution: (i) why zero-polishing \texttt{PQ-KG-Known} achieved lower deployed cost than one-improvement \texttt{FS-KG-Known} ($20.241$ vs.\ $26.435$) alongside a $40.8\%$ synthesis-time drop, and (ii) what drives the remaining certificate width $W = 38.659$ and how the $51.48\,\text{s}$ initialization overhead amortizes over unseen query streams. We use four 3D development networks for the controlled ablations ($96$ queries, $V^* = 19.960$, $12{,}096$ oracle checks, zero violations) and the recorded eight-network confirmation timings for the projected amortization curves (\Cref{fig:conservatism}).
 
-\begin{table}[t]
-\centering
-\caption{Price-of-Conservatism Frontier Under \texttt{KG-Known} ($4$ 3D Networks, $96$ Queries, $V^* = 19.960$). At Matched Zero Refinement Rounds, \texttt{PQ} Cuts Synthesis Time by $16.3\%$ With Virtually Identical Cost; Adding One Pessimistic Round in Either Mode Trims $U$ by $2.15$--$2.18$ While Adding $+5.71$ to $+5.89$ in Deployed Cost $J$.}
-\label{tab:exp3-pareto}
-\footnotesize
-\setlength{\tabcolsep}{5.2pt}
-\begin{tabular}{@{}lrrrrrrr@{}}
-\toprule
-\textbf{Solver Configuration} & \textbf{$L$} & \textbf{$J^{\hat{\pi}}$} & \textbf{Regret} & \textbf{$U$} & \textbf{Width $W$} & \textbf{MAP Sel.} & \textbf{Policy Solve (s)} \\
-\midrule
-\texttt{PQ-KG-Known} ($0$ polish rounds) & 5.395 & \textbf{21.262} & \textbf{1.302} & 44.352 & 38.957 & \textbf{85.4\%} & \textbf{5.66} \\
-\texttt{FS-KG-Known} ($0$ imp.\ rounds) & 5.395 & 21.278 & 1.318 & 44.342 & 38.947 & 84.4\% & 6.76 \\
-\midrule
-\texttt{PQ-KG-Known} ($1$ polish round) & 5.395 & 27.149 & 7.189 & 42.207 & 36.811 & 4.2\% & 9.75 \\
-\texttt{FS-KG-Known} ($1$ imp.\ round) & 5.395 & 26.988 & 7.028 & 42.163 & 36.768 & 5.2\% & 9.65 \\
-\texttt{FS-KG-Known} ($2$ imp.\ rounds) & 5.395 & 26.988 & 7.028 & 42.163 & 36.768 & 5.2\% & 12.70 \\
-\bottomrule
-\end{tabular}
-\end{table}
-
 \begin{figure}[tp]
 \centering
-\includegraphics[width=0.95\textwidth]{figures/fig3_conservatism_and_gap.pdf}
+\includegraphics[width=0.98\textwidth]{figures/fig3_conservatism_and_gap.pdf}
 \caption{Operational Mechanism Analysis. (a) Price-of-conservatism $(U, J)$ frontier for \texttt{KG-Known} ($96$ queries): at matched zero refinement rounds, \texttt{PQ} and \texttt{FS} achieve nearly identical cost ($J = 21.262$ vs.\ $21.278$, $\approx 85\%$ MAP selection) with \texttt{PQ} $16.3\%$ faster; adding one pessimistic refinement round in either mode trims $U$ by $2.15$--$2.18$ at a realized-cost penalty of $+5.71$ to $+5.89$. (b) Projected serial time per query ($T_{\mathrm{init}}/K + t_{\mathrm{query}}$) for the eight confirmation networks across $K \in [1, 500]$ unseen queries (comparing confirmation zero-polish \texttt{PQ} against one-improvement \texttt{FS}). (c) Counterfactual remaining-gap attribution ($96$ paired queries per mode, zero ordering or soundness violations): transition uncertainty accounts for $72.5\%$--$72.9\%$ of upper-bound excess versus $27.1\%$--$27.2\%$ for cost uncertainty.}
 \label{fig:conservatism}
 \end{figure}
@@ -157,33 +84,9 @@ Transition ambiguity accounts for \textbf{$72.5\%$ (\texttt{PQ}) and $72.9\%$ (\
 
 Paralleling \citet[Section~8.4]{NilimElGhaoui2005}, we sweep $(B_q, B_\theta) \leftarrow (\gprior B_q, \gprior B_\theta)$ across $\gprior \in \{0.25, 0.50, 0.75, 1.00, 1.50, 2.00\}$ on (i) one smooth 3D bottleneck network ($N = 15{,}604$, $T = 460{,}000$, $24$ queries, baseline $(B_q, B_\theta) = (0.50, 1.30)$) and (ii) one adversarial piecewise-cliff and shear-vortex network ($N = 576$, $T = 60{,}000$, $24$ queries, baseline $(0.68, 1.40)$), totaling $25{,}152$ oracle checks across both test environments, both adjacency regimes, and both synthesis methods.
 
-\begin{table}[t]
-\centering
-\caption{Prior-Complexity Sensitivity Sweep Across $\gprior \in [0.25, 2.00]$ (\texttt{PQ-KG-Known}, $24$ Queries per Environment). All $25{,}152$ Oracle Checks Passed Across Both Environments, Both Adjacency Regimes, and Both Synthesis Methods.}
-\label{tab:exp4-misspec}
-\footnotesize
-\setlength{\tabcolsep}{3.8pt}
-\begin{tabular}{@{}lccllrrrrr@{}}
-\toprule
-\textbf{Environment} & $\gprior$ & \textbf{Cost / Trans.\ GoF FB} & \textbf{Cost Wit.} & \textbf{Trans.\ Wit.} & \textbf{$L$} & \textbf{$J^{\hat{\pi}}$} & \textbf{$U$} & \textbf{$W$ (Ratio)} & \textbf{Viols} \\
-\midrule
-\multirow{6}{*}{\shortstack[l]{Smooth 3D\\($N{=}15{,}604$)}}
- & 0.25 & Yes / No & Fail & Fail & 4.676 & 29.272 & 47.518 & 42.842 (0.2325) & 0 \\
- & 0.50 & Yes / No & Fail & Pass & 4.656 & 29.289 & 47.547 & 42.891 (0.2327) & 0 \\
- & 0.75 & No / No  & Fail & Pass & 4.655 & 18.571 & 38.703 & 34.049 (0.1847) & 0 \\
- & \textbf{1.00} & \textbf{No / No} & \textbf{Pass} & \textbf{Pass} & \textbf{4.653} & \textbf{18.593} & \textbf{39.091} & \textbf{34.439 (0.1869)} & \textbf{0} \\
- & 1.50 & No / No  & Pass & Pass & 4.648 & 18.621 & 39.858 & 35.210 (0.1911) & 0 \\
- & 2.00 & No / No  & Pass & Pass & 4.641 & 18.632 & 40.615 & 35.975 (0.1952) & 0 \\
-\midrule
-\shortstack[l]{Adv.\ Cliff\\($N{=}576$)}
- & 0.25--2.00 & Yes / Yes (all 6) & Fail & Fail & 7.006 & 17.087 & 32.253 & 25.246 (1.0153) & 0 \\
-\bottomrule
-\end{tabular}
-\end{table}
-
 \begin{figure}[tp]
 \centering
-\includegraphics[width=0.95\textwidth]{figures/fig4_misspecification_and_transfer.pdf}
+\includegraphics[width=0.98\textwidth]{figures/fig4_misspecification_and_transfer.pdf}
 \caption{Prior-Complexity Sensitivity and Stylized Fulfillment Illustration. (a) Width ratios $W_{\mathrm{KG}} / W_{\mathrm{Tabular}}$ across $\gprior \in [0.25, 2.00]$ ($25{,}152$ checks, zero violations): over-specification ($\gprior = 2.00$) retains $-80.5\%$ tightening on the smooth instance, whereas the cliff environment triggers full GoF fallback. Filled markers indicate GoF acceptance (not positive proof of structural validity); hollow markers indicate GoF fallback. (b) Six-hub stochastic fulfillment routing ($64$ queries, $10{,}816$ checks, zero violations): \texttt{PQ-KG-Known} shrinks certified width by $65.0\%$ while achieving deployed cost $J = 21.29$ below uncertified \texttt{Plug-In CE} ($22.10$).}
 \label{fig:misspec-transfer}
 \end{figure}

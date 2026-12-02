@@ -1,6 +1,9 @@
 \section{Problem Formulation and Structural Failure Modes}
 \label{sec:problem}
 
+\paragraph{Notation.}
+For a finite set $\mathcal{A}$, $\Delta(\mathcal{A})$ denotes the probability simplex on $\mathcal{A}$, $\onevec_{\mathcal{A}}$ the all-ones vector, and $e_i$ the $i$-th standard basis vector. Vector and matrix inequalities ($u \le v$, $A \ge 0$) hold componentwise. For a square matrix $M$, $\rho(M)$ denotes its spectral radius and $\norm{M}_\infty = \max_i \sum_j \abs{M_{ij}}$. Positive semidefinite order is written $A \succeq B$, and $\norm{x}_A := \sqrt{x^\top A x}$ for $A \succ 0$. Throughout, $\lambda > 0$ denotes the KL control temperature, $\beta_i := e^{-q_i/\lambda} \in (0,1)$ the survival weight, $\mathcal{U}$ statistical ambiguity sets, and $\nu^\pi$ the transient occupancy vector.
+
 \subsection{Multi-Query KL-Regularized Stochastic Shortest Paths}
 \label{sec:problem-model}
 
@@ -99,7 +102,7 @@ which falls below the unnormalized entrywise lower-envelope penalty $\sum_j \pi_
 \begin{proposition}[Rank-One Portal Aliasing and Orthogonal-SVD Positivity Failure]
 \label{prop:portal-failure}
 \begin{enumerate}[label=(\alph*),leftmargin=2em,itemsep=1pt]
-  \item \textbf{Rank-One Aliasing:} On a symmetric two-room KL-SSP with a two-state portal $\Gamma = \{\gamma_1, \gamma_2\}$ and an interior baffle, within the class of symmetric desirability-tilted policies with fixed post-portal continuation, any rank-one portal aggregation equating $z(\gamma_1) = z(\gamma_2)$ incurs an irreducible $\Omega(1)$ regret strictly bounded away from zero even with exact $(q^*, P^*)$.
+  \item \textbf{Rank-One Aliasing:} On a symmetric two-room KL-SSP with two-state portal $\Gamma = \{\gamma_1, \gamma_2\}$ and an interior baffle, within the class of symmetric desirability-tilted policies with fixed post-portal continuation, any rank-one portal aggregation equating $z(\gamma_1) = z(\gamma_2)$ incurs an irreducible $\Omega(1)$ regret strictly bounded away from zero even with exact $(q^*, P^*)$.
   \item \textbf{Orthogonal-SVD Nonnegativity Failure:} Truncated orthogonal SVD reductions of a nonnegative strictly sub-Markov portal operator $K_{\Gamma\Gamma} \ge 0$ need not preserve cone invariance or nonnegativity. Explicitly, for the realizable three-portal KL-SSP operator
   \[
     K \;=\; \begin{pmatrix} 0.6 & 0 & 0.1 \\ 0 & 0.5 & 0.2 \\ 0.3 & 0 & 0 \end{pmatrix} \ge 0 \qquad (\norm{K}_\infty = 0.7 < 1),

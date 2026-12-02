@@ -1,7 +1,14 @@
 \section{Seam-Free Spectral-Portal Quotient Operators}
 \label{sec:portal}
 
-To answer streams of unseen target queries $(s_0, G)$ on large networks without solving a full $N$-state linear system per query, we develop an exact, cone-preserving operator condensation onto bottleneck vertex separators $\Gamma \subset \Sspace$. Throughout this section, we consider a nonnegative sub-Markov matrix $M = \mathrm{diag}(\beta) P$ with survival weights $\beta_i = e^{-q_i/\lambda} \in (0, 1)$ and stochastic kernel $P$ (instantiated later on nominal, pessimistic, or optimistic envelopes).
+To answer streams of unseen target queries $(s_0, G)$ on large networks without solving a full $N$-state linear system per query, we develop an exact, cone-preserving operator condensation onto bottleneck vertex separators $\Gamma \subset \Sspace$. \Cref{fig:framework} summarizes how this portal quotient synthesis pillar (\Cref{sec:portal}) couples with the shared-parameter occupancy certification pillar developed in \Cref{sec:ambiguity,sec:duality}. Throughout this section, we consider a nonnegative sub-Markov matrix $M = \mathrm{diag}(\beta) P$ with survival weights $\beta_i = e^{-q_i/\lambda} \in (0, 1)$ and stochastic kernel $P$ (instantiated later on nominal, pessimistic, or optimistic envelopes).
+
+\begin{figure}[tp]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/fig1_framework.pdf}
+\caption{Overview of the Two Coupled Methodological Pillars. (a) Seam-free spectral-portal condensation $K_{\Gamma\Gamma} = D^{-1}B \ge 0$ eliminates interior zones onto bottleneck vertex separators $\Gamma$ while binary Partition-of-Unity (PoU) refinement conserves parent boundary data with $50\%$ fewer child interior right-hand-side solves (given cached parent responses) and row-coupled block Bellman operators ensure monotone nested cuts. (b) Unlike $s$-rectangular row projections that grant nature an independent worst-case parameter $\theta_i$ at every state, exact transient occupancy $\nu^\pi$ under direct KL control evaluates a single shared parameter $(\theta, w)$ via a closed-form convex-majorant bound, cutting upper bounds by $37.0\%$ on identical policies.}
+\label{fig:framework}
+\end{figure}
 
 \subsection{Bottleneck Vertex Separators and Killed-Portal Schur Condensation}
 \label{sec:portal-schur}
