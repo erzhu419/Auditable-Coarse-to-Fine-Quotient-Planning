@@ -1,25 +1,27 @@
-\section{Global Occupancy Certification, Polymatroid Lower Bounds, and Quotient Synthesis}
+\section{Global Occupancy Upper Relaxation, Polymatroid Lower Bounds, and Quotient Synthesis}
 \label{sec:duality}
 
-Equipped with the seam-free portal quotient (\Cref{sec:portal}) and the time-uniform non-rectangular ambiguity sets $\Uq(\delta_q) \times \UP(\delta_P)$ (\Cref{sec:ambiguity}), we now solve the core optimization challenge: computing tight, verifiable two-sided certificates $L(s_0; G) \le V^*(s_0; G) \le J^{\hat{\pi}}(s_0; G) \le U(s_0; G)$ without incurring the NP-hardness of general non-rectangular RMDPs \citep{WiesemannKuhnRustem2013}.
+Equipped with the seam-free portal quotient (\Cref{sec:portal}) and the non-rectangular ambiguity sets $\Uq(\delta_q) \times \UP(\delta_P)$ (\Cref{sec:ambiguity}), we now construct tight, verifiable two-sided value certificates~\eqref{eq:intro-sandwich} without incurring the NP-hardness of general non-rectangular robust MDPs \citep{WiesemannKuhnRustem2013}.
 
-\subsection{Breaking Non-Rectangular NP-Hardness via Transient Occupancy Duality}
+\subsection{Closed-Form Global Coupled Occupancy Upper Relaxation}
 \label{sec:duality-upper}
 
-Fix any target query $(s_0, G)$ and any proper candidate policy $\pi$ satisfying $\mathrm{supp}(\pi_i) \subseteq N(i)$ (under \texttt{KG-Known}) or $\mathrm{supp}(\pi_i) \subseteq O_1(i)$ (under \texttt{KG-Radius}) for all reachable $i \in \Xext$. Because the controlled transition kernel $\Pi$ is chosen by the decision maker rather than affected by passive uncertainty, the policy's exact transient occupancy measure
+Fix a target query $(s_0, G)$ and a candidate policy $\pi$ that is proper from $s_0$ and supported within the certified support ($N(i)$ under \texttt{KG-Known}, or $O_1(i)$ on coupled rows and $O_T(i)$ on fallback rows under \texttt{KG-Radius}) across its reachable transient domain $\mathcal{R}^\pi(s_0) \subseteq \Xext$. Because the controlled transition kernel $\Pi$ is chosen directly by the decision maker rather than perturbed by passive uncertainty, the policy's exact transient occupancy measure
 \begin{equation}
   \nu^\pi \;:=\; \bigl(I - \Pi_{\Xext\Xext}^\top\bigr)^{-1} e_{s_0} \;\in\; \R_{\ge 0}^{|\Xext|}
   \label{eq:occupancy-measure}
 \end{equation}
-is \emph{completely invariant to the unknown $(q^*, P^*)$}! Substituting~\eqref{eq:stage-cost} into~\eqref{eq:policy-cost} reveals that $J^\pi(s_0; G)$ is separable in $q^*$ and $P^*$ and convex-linear in the shared structural parameters $(w, \theta)$:
+(understood on $\mathcal{R}^\pi(s_0)$ when properness is local to $\mathcal{R}^\pi(s_0)$) does not depend on the unknown passive kernel or holding costs. Substituting~\eqref{eq:stage-cost} into~\eqref{eq:policy-cost} yields
 \begin{equation}
   J^\pi(s_0; G) \;=\; \underbrace{\sum_{i \in \Xext} \nu^\pi_i\, q^*_i}_{\text{coupled cost functional}}
   \;+\; \lambda \underbrace{\sum_{i \in \Xext} \nu^\pi_i\, \DKL(\pi_i \,\|\, p^*_i)}_{\text{coupled transition functional}}.
   \label{eq:cost-decomp}
 \end{equation}
-Let $p_{\hat{\theta}, i}$ denote the structural MAP transition row on the fitted support ($S^*(i)$ or $O_1(i)$), and define the \emph{occupancy-weighted global drift discrepancy vector}
+Notice an important convexity structure: substituting the exponential-family kernel~\eqref{eq:expfam-kernel} makes $\theta \mapsto \sum_i \nu^\pi_i [\log Z_i(\theta) - \bar{\phi}_{\pi,i}^\top \theta]$ \emph{convex} in $\theta$, so maximizing it exactly over the ellipsoid $\Theta_T$ is a nonconvex maximization of a convex function. Rather than claiming an exact concave reformulation, we exploit parameter-independent occupancy $\nu^\pi$ to derive a \emph{tractable closed-form convex-majorant upper relaxation} that bounds the exact coupled supremum cleanly without state-space lifting.
+
+Partition occupied transient states into the set $\mathcal{M} \subseteq \Xext$ of coupled structural rows (rows where the structural transition ellipsoid is active, $\mathrm{supp}(\pi_i)$ lies in the fitted model support, and nominal probabilities are numerically well-conditioned) and the remaining fallback rows $\Xext \setminus \mathcal{M}$ (each charged its certified tabular row-KL bound $r^{\mathrm{tab}}_i(\pi_i)$). On $\mathcal{M}$, let $p_{\hat{\theta}, i}$ denote the structural MAP transition row and define the \emph{occupancy-weighted global drift discrepancy vector}
 \begin{equation}
-  g^\pi \;:=\; \sum_{i \in \Xext} \nu^\pi_i \bigl(\bar{\phi}_{\hat{\theta}, i} - \bar{\phi}_{\pi, i}\bigr) \;\in\; \R^{d_\theta},
+  g^\pi \;:=\; \sum_{i \in \mathcal{M}} \nu^\pi_i \bigl(\bar{\phi}_{\hat{\theta}, i} - \bar{\phi}_{\pi, i}\bigr) \;\in\; \R^{d_\theta},
   \qquad
   \bar{\phi}_{\hat{\theta}, i} := \sum_j p_{\hat{\theta}, ij}\phi(i, j),
   \quad
@@ -27,119 +29,130 @@ Let $p_{\hat{\theta}, i}$ denote the structural MAP transition row on the fitted
   \label{eq:global-drift-discrepancy}
 \end{equation}
 
-\begin{theorem}[Global Coupled Occupancy Upper Bound $\Uglob(\pi)$]
+\begin{theorem}[Closed-Form Global Coupled Occupancy Upper Relaxation $\Uglob(\pi)$]
 \label{thm:global-occupancy}
-Let $\pi$ be any proper policy supported on the certified model support, with transient occupancy $\nu^\pi$ in~\eqref{eq:occupancy-measure}. On the joint statistical event $\mathcal{E}_{\mathrm{valid}}(\delta)$ of \Cref{thm:cost-band,thm:trans-ellipsoid,thm:prefix-iia}, the true deployed cost $J^\pi(s_0; G)$ satisfies $J^\pi(s_0; G) \le \Uglob(\pi)$, where
+Let $\pi$ be any proper policy from $s_0$ supported on the certified support, with transient occupancy $\nu^\pi$ in~\eqref{eq:occupancy-measure}. On the joint statistical event $\mathcal{E}_{\mathrm{valid}}(\delta)$ of \Cref{thm:cost-band,thm:trans-ellipsoid,thm:prefix-iia}, the true deployed cost $J^\pi(s_0; G)$ satisfies $J^\pi(s_0; G) \le \Uglob(\pi)$, where
 \begin{equation}
   \Uglob(\pi) \;:=\; U^{\mathrm{cost}}_{\mathrm{global}}(\nu^\pi) \;+\; \lambda\, U^{\mathrm{KL}}_{\mathrm{global}}(\nu^\pi, \pi)
   \label{eq:u-global-def}
 \end{equation}
 with:
 \begin{enumerate}[label=(\alph*),leftmargin=2em,itemsep=2pt]
-  \item \textbf{Coupled Cost Term ($O(p_q^2)$):} $U^{\mathrm{cost}}_{\mathrm{global}}(\nu^\pi)$ equals the minimum of the tabular pointwise sum $\sum_i \nu^\pi_i q_{\mathrm{hi}, i}$ and the global ridge-ellipsoid functional bound~\eqref{eq:cost-functional-bound} evaluated at $z_\nu := V_T^{-1}\Psi^\top\nu^\pi$:
-  \begin{align*}
-    &\inner{\nu^\pi}{\onevec} q_{\mathrm{mid}} + z_\nu^\top b_T
+  \item \textbf{Coupled Cost Upper Bound:} Setting $z_\nu := V_T^{-1}\Psi^\top\nu^\pi$, $U^{\mathrm{cost}}_{\mathrm{global}}(\nu^\pi)$ equals the minimum of the tabular pointwise sum $\sum_{i \in \Xext} \nu^\pi_i q_{\mathrm{hi}, i}$ and the coupled ridge-ellipsoid bound
+  \begin{equation}
+    U^{\mathrm{cost}}_{\mathrm{KG}}(\nu^\pi)
+    \;:=\; \inner{\nu^\pi}{\onevec} q_{\mathrm{mid}} + z_\nu^\top b_T
     + \beta_{\mathrm{noise}, T}\norm{z_\nu}_{V_T}
-    + \kappa_q B_q \norm{z_\nu}_2 \\
-    &\qquad + \sum_{j=1}^N n_T(j)\abs{z_\nu^\top \psi(j)}\varepsilon_j
-    + \sum_{i \in \Xext} \nu^\pi_i \varepsilon_i.
-  \end{align*}
-  \item \textbf{Coupled Transition KL Term ($O(d_\theta^2)$):} Writing $\delta\theta = \theta - \hat{\theta}_{\mathrm{MAP}}$ with $\norm{L_P \delta\theta}_2 \le R_T$, self-concordance of each row log-partition function $\log Z_i(\hat{\theta} + \delta\theta) - \log Z_i(\hat{\theta}) \le \bar{\phi}_{\hat{\theta}, i}^\top \delta\theta + \psi_{\mathrm{sc}}(\delta_i)\, \frac{1}{2}\mathrm{Var}_{p_{\hat{\theta}, i}}(\phi_i^\top \delta\theta)$ (where $\delta_i := \max_{j, u}\abs{(\phi(i,j) - \phi(i,u))^\top \delta\theta} \le R_T \norm{L_P^{-\top}\Delta\phi_i}_2$ and $\psi_{\mathrm{sc}}(t) := 2(e^t - t - 1)/t^2$) yields the closed-form non-rectangular upper bound
+    + \kappa_q B_q \norm{z_\nu}_2
+    + \Delta_{\mathrm{trunc}}(\nu^\pi),
+    \label{eq:u-global-cost}
+  \end{equation}
+  where $\Delta_{\mathrm{trunc}}(\nu^\pi)$ is the signed-coefficient truncation bound in~\eqref{eq:cost-trunc-signed} (and $U^{\mathrm{cost}}_{\mathrm{global}}$ reduces to $\sum_i \nu^\pi_i q_{\mathrm{hi}, i}$ if cost GoF fallback is active).
+  \item \textbf{Coupled Transition Convex-Majorant Bound:} Writing $\delta\theta = \theta - \hat{\theta}_{\mathrm{MAP}}$ with $\norm{L_P \delta\theta}_2 \le R_T$, bounding each coupled row's log-partition increment by the minimum of its self-concordant quadratic majorant $\bar{\phi}_{\hat{\theta}, i}^\top \delta\theta + \frac{1}{2}\psi_{\mathrm{sc}}(\bar{\delta}_i)\,\mathrm{Var}_{p_{\hat{\theta}, i}}(\phi_i^\top \delta\theta)$ (where $\bar{\delta}_i := R_T \max_{j,u}\norm{L_P^{-\top}(\phi(i,j)-\phi(i,u))}_2$) and its global B\"ohning quadratic majorant yields the hybrid closed-form upper relaxation
   \begin{align}
     U^{\mathrm{KL}}_{\mathrm{global}}(\nu^\pi, \pi)
-    &\;:=\; \sum_{i \in \Xext} \nu^\pi_i \DKL(\pi_i \,\|\, p_{\hat{\theta}, i})
+    &\;:=\; \sum_{i \in \mathcal{M}} \nu^\pi_i \DKL(\pi_i \,\|\, p_{\hat{\theta}, i})
     \;+\; R_T \norm{L_P^{-\top} g^\pi}_2 \notag\\
     &\qquad +\; \frac{R_T^2}{2}\, \min\Bigl\{\lambda_{\max}\!\bigl(L_P^{-\top} Q^\pi_{\mathrm{sc}} L_P^{-1}\bigr),\; \lambda_{\max}\!\bigl(L_P^{-\top} Q^\pi_{\mathrm{Bohn}} L_P^{-1}\bigr)\Bigr\} \notag\\
-    &\qquad +\; \sum_{i \in \Xext} \nu^\pi_i \Bigl(2\varepsilon_{\mathrm{logit}} + r_{\mathrm{unobs}, i}\Bigr),
+    &\qquad +\; \sum_{i \in \mathcal{M}} \nu^\pi_i \Bigl(2\varepsilon_{\mathrm{logit}} + r_{\mathrm{unobs}, i}\Bigr)
+    \;+\; \sum_{i \in \Xext \setminus \mathcal{M}} \nu^\pi_i\, r^{\mathrm{tab}}_i(\pi_i),
     \label{eq:u-global-kl}
   \end{align}
-  where $Q^\pi_{\mathrm{sc}} := \sum_{i \in \Xext} \nu^\pi_i \psi_{\mathrm{sc}}(\bar{\delta}_i)\, \mathrm{Cov}_{p_{\hat{\theta}, i}}(\phi(i, \cdot)) \succeq 0$, $Q^\pi_{\mathrm{Bohn}} := \frac{1}{2}\sum_{i \in \Xext} \nu^\pi_i \sum_j (\phi(i,j)-\bar{\phi}^{\mathrm{unif}}_i)(\phi(i,j)-\bar{\phi}^{\mathrm{unif}}_i)^\top \succeq 0$, and $r_{\mathrm{unobs}, i} = 0$ under \texttt{KG-Known} or $-\log(1 - \overline{\rho}_{\mathrm{out}}(i))$ under \texttt{KG-Radius}.
+  where $Q^\pi_{\mathrm{sc}} := \sum_{i \in \mathcal{M}} \nu^\pi_i \psi_{\mathrm{sc}}(\bar{\delta}_i)\, \mathrm{Cov}_{p_{\hat{\theta}, i}}(\phi(i, \cdot)) \succeq 0$, $Q^\pi_{\mathrm{Bohn}} := \frac{1}{2}\sum_{i \in \mathcal{M}} \nu^\pi_i \sum_j (\phi(i,j)-\bar{\phi}^{\mathrm{unif}}_i)(\phi(i,j)-\bar{\phi}^{\mathrm{unif}}_i)^\top \succeq 0$, and $r_{\mathrm{unobs}, i} = 0$ under \texttt{KG-Known} or $-\log(1 - \overline{\rho}_{\mathrm{out}}(i))$ under \texttt{KG-Radius}.
 \end{enumerate}
 \end{theorem}
 
-\begin{remark}[Why Non-Rectangular Occupancy Coupling Eliminates Multi-Step Inflation]
+Evaluating $\Uglob(\pi)$ requires one sparse linear solve $(I - \Pi_{\Xext\Xext}^\top)\nu^\pi = e_{s_0}$, edge-wise assembly of the $d_\theta \times d_\theta$ covariance matrices $Q^\pi_{\mathrm{sc}}$ and $Q^\pi_{\mathrm{Bohn}}$, an $O(d_\theta^3)$ symmetric eigensolve for the spectral curvature cap, and an $O(d_\theta^2)$ triangular solve for the first-order term $L_P^{-\top} g^\pi$ (with $d_\theta \ll N$; in our three-dimensional confirmation study, $d_\theta = 49$ versus $N \approx 15{,}600$).
+
+\begin{remark}[Mechanism of Occupancy Coupling Relative to $s$-Rectangular Row Projection]
 \label{rem:triangle-cancel}
-Compare the dominant first-order uncertainty term in~\eqref{eq:u-global-kl} with its $s$-rectangular row-projected counterpart $\Urow(\pi)$ (which maximizes $\theta_i \in \Theta_T$ independently at every state $i$):
+Compare the first-order uncertainty term in~\eqref{eq:u-global-kl} with its $s$-rectangular structural row-projected counterpart $\Urow(\pi)$ (which permits a distinct worst-case $\theta_i \in \Theta_T$ at every state $i \in \mathcal{M}$):
 \begin{equation}
-  R_T \norm{L_P^{-\top} \sum_{i \in \Xext} \nu^\pi_i \bigl(\bar{\phi}_{\hat{\theta}, i} - \bar{\phi}_{\pi, i}\bigr)}_2
+  R_T \norm{L_P^{-\top} \sum_{i \in \mathcal{M}} \nu^\pi_i \bigl(\bar{\phi}_{\hat{\theta}, i} - \bar{\phi}_{\pi, i}\bigr)}_2
   \;\;\le\;\;
-  R_T \sum_{i \in \Xext} \nu^\pi_i \norm{L_P^{-\top}\bigl(\bar{\phi}_{\hat{\theta}, i} - \bar{\phi}_{\pi, i}\bigr)}_2.
+  R_T \sum_{i \in \mathcal{M}} \nu^\pi_i \norm{L_P^{-\top}\bigl(\bar{\phi}_{\hat{\theta}, i} - \bar{\phi}_{\pi, i}\bigr)}_2.
   \label{eq:triangle-gap}
 \end{equation}
-On the right-hand side ($s$-rectangular projection, as in \citet[Section~5.1]{NilimElGhaoui2005}), nature chooses an adversarial drift vector opposing the policy at every state along the route, summing local norms linearly over the $H \sim 100$-step horizon. On the left-hand side ($\Uglob$), nature is restricted to a \emph{single shared parameter} $\theta \in \Theta_T$: opposing drift directions across turns, corridors, and zones cancel inside $g^\pi$, and the linear growth in $H$ collapses. Taking $U(\pi) := \min\{\Uglob(\pi), \Urow(\pi)\}$ guarantees $\Uglob$ never degrades even on degenerate single-direction paths, while in our 3D confirmation cohort (\Cref{sec:computational}) this single inequality cuts upper bounds by $37.04\%$ on identical deployed policies!
+On the right-hand side (the row-wise analogue of \citealt[Section~5.1]{NilimElGhaoui2005}), nature chooses an adversarial drift vector opposing the policy at each visited state independently. On the left-hand side ($\Uglob$), restricting nature to a single shared $\theta \in \Theta_T$ allows opposing local feature discrepancies across turns, corridors, and zones to cancel inside $g^\pi$ (though on aligned single-direction paths the triangle inequality need not be strict). Taking $U(\pi) := \min\{\Uglob(\pi), \Urow(\pi)\}$ ensures that the reported bound is no larger than $\Urow(\pi)$. In the confirmation study (\Cref{sec:computational}), $\Uglob$ was $37.04\%$ smaller than $U_{\mathrm{struct\text{-}row}}$ on the same deployed \texttt{PQ} policies.
 \end{remark}
 
 \subsection{Non-Teleporting Optimistic Lower Bounds via Polymatroid Water-Filling}
 \label{sec:duality-lower}
 
-A two-sided certificate $W = U - L$ is only as tight as both its upper and lower walls. Naive one-step lower bounds (such as $L_1(s_0) = q_{\mathrm{lo}}(s_0)$) collapse near zero ($L \approx 0.026$ vs.\ $V^* \approx 19.1$) because they ignore multi-hop path length; meanwhile, naive multi-step optimistic bounds that allow unobserved escape mass $\overline{\rho}_{\mathrm{out}}(i)$ to jump directly to the goal set $G$ (``goal teleportation'') also collapse multi-hop geometry.
-
-To compute a strictly non-teleporting multi-step optimistic lower bound $L(s_0; G) \le V^*(s_0; G)$, recall from~\eqref{eq:cole-hopf}--\eqref{eq:mmatrix-system} that $V^*(s_0; G) = -\lambda \log z^*_G(s_0)$ where $z^*_G$ solves $(I - M^*_{\Xext\Xext}) z^*_{\Xext} = M^*_{\Xext G} \onevec_G$. For any certified optimistic survival envelope $\overline{\beta}_i := e^{-q_{\mathrm{lo}, i}/\lambda} \ge \beta^*_i$ and any row-wise optimistic transition set $\mathcal{P}_i \ni p^*_i$ supported strictly within the local graph $N(i)$ (under \texttt{KG-Known}) or step-radius graph $C(i)$ (under \texttt{KG-Radius}), any vector $\overline{z} \in (0, 1]^N$ with $\overline{z}_G = \onevec_G$ satisfying the optimistic Bellman supersolution inequality
+Naive one-step lower bounds ($L_1(s_0) = q_{\mathrm{lo}}(s_0)$) collapse near zero on long paths, while naive multi-step optimistic bounds that allow unobserved escape mass to jump directly to $G$ (``goal teleportation'') collapse multi-hop geometry. To compute a strictly non-teleporting lower bound $L(s_0; G) \le V^*(s_0; G)$, recall from~\eqref{eq:cole-hopf}--\eqref{eq:mmatrix-system} that $V^*(s_0; G) = -\lambda \log z^*_G(s_0)$. For any certified optimistic survival envelope $\overline{\beta}_i := e^{-q_{\mathrm{lo}, i}/\lambda} \ge \beta^*_i$ and any row-wise optimistic transition outer set $\mathcal{P}_i \ni p^*_i$ supported strictly within the local graph $N(i)$ or step-radius graph $C(i)$, any vector $\overline{z} \in (0, 1]^N$ with $\overline{z}_G = \onevec_G$ satisfying the optimistic Bellman supersolution inequality
 \begin{equation}
   \overline{z}_i \;\ge\; \overline{\beta}_i \max_{p_i \in \mathcal{P}_i} \sum_{j \in \mathrm{supp}(\mathcal{P}_i)} p_{ij}\, \overline{z}_j
   \qquad \forall\, i \in \Xext
   \label{eq:optimistic-supersol}
 \end{equation}
-immediately certifies $\overline{z} \ge z^*_G$ componentwise (by inverse-positivity of $I - M^*_{\Xext\Xext}$), hence $L(s_0; G) := -\lambda \log \overline{z}(s_0) \le V^*(s_0; G)$.
+certifies $\overline{z} \ge z^*_G$ componentwise by inverse-positivity of $I - M^*_{\Xext\Xext}$, hence $L(s_0; G) := -\lambda \log \overline{z}(s_0) \le V^*(s_0; G)$.
 
-We compute two complementary non-teleporting optimistic lower bounds and take their certified maximum $L := \max(\Lpoly, \Lrow)$:
+We compute two complementary non-teleporting lower bounds and take their certified maximum $L := \max(\Lpoly, \Lrow)$ (with a one-step value-space fallback whenever strict supersolution verification fails):
 \begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
-  \item \textbf{Rado--Edmonds Polymatroid Water-Filling Bound ($\Lpoly$):} Given certified entrywise transition intervals $[p_{\mathrm{lo}, ij}, p_{\mathrm{hi}, ij}]$ on $N(i)$ or $C(i)$ (derived from $\UP(\delta_P)$ via~\eqref{eq:track2b-uncond} with $\sum_{j \in C(i) \setminus O_1(i)} p_{ij} \le \overline{\rho}_{\mathrm{out}}(i)$), the inner maximization $\max_{p_i \in \mathcal{P}^{\mathrm{box}}_i} \sum_j p_{ij} \overline{z}_j$ over the box-constrained simplex with an extra aggregate escape-capacity cap $\overline{\rho}_{\mathrm{out}}(i)$ on $C(i) \setminus O_1(i)$ is a linear optimization problem over a \emph{polymatroid base polytope} \citep{Edmonds1970}. Sorting neighbors in descending order of $\overline{z}_j$ and greedily filling each coordinate from $p_{\mathrm{lo}, ij}$ up to $p_{\mathrm{hi}, ij}$ subject to the shared escape cap and unit total mass solves the inner problem \emph{exactly} in $O(|C(i)|\log|C(i)|)$ time, with an explicit closed-form LP weak-dual certificate verifying zero duality gap even across arbitrarily many unobserved edges.
-  \item \textbf{Multi-Step Row-KL Optimistic Policy Iteration ($\Lrow$):} Using the tighter coupled row-KL ball $\DKL(p_{\hat{\theta}, i} \,\|\, p_i) \le r^{\mathrm{KG}}_i$ intersected with $[p_{\mathrm{lo}, i}, p_{\mathrm{hi}, i}]$ on the local support, we solve the optimistic fixed point via monotone policy iteration over the exact convex dual of the KL-constrained simplex \citep{BenTal2013}, verifying~\eqref{eq:optimistic-supersol} outward at termination.
+  \item \textbf{Rado--Edmonds Polymatroid Water-Filling Bound ($\Lpoly$):} On each state $i$, let $[p_{\mathrm{lo}, ij}, p_{\mathrm{hi}, ij}]$ be certified entrywise transition intervals on the local support $S_i$ ($N(i)$ under \texttt{KG-Known}, or $C(i)$ under \texttt{KG-Radius}), and let $U_i := S_i \setminus O_T(i)$ be the unobserved subset with certified aggregate unobserved-mass cap $\overline{\rho}_{\mathrm{unobs}}(i)$ (bounded by the minimum of the simplex complement, Dirichlet row-KL cap, zero-count Bernoulli martingale, and—when $O_1(i) \subseteq O_T(i)$—the prefix escape bound $\overline{\rho}_{\mathrm{out}}(i)$). Shifting variables by $p_{\mathrm{lo}, ij}$ leaves total residual mass $1 - \sum_{j \in S_i} p_{\mathrm{lo}, ij}$ and residual unobserved cap $\tilde{\rho}_i := \max(0, \overline{\rho}_{\mathrm{unobs}}(i) - \sum_{j \in U_i} p_{\mathrm{lo}, ij})$. Maximizing $\sum_{j \in S_i} p_{ij} \overline{z}_j$ over this box-simplex set with laminar cap on $U_i$ is linear optimization over a truncated polymatroid base polytope \citep{Edmonds1970}. Sorting neighbors in descending order of $\overline{z}_j$ and greedily allocating residual mass up to $p_{\mathrm{hi}, ij} - p_{\mathrm{lo}, ij}$ subject to $\tilde{\rho}_i$ solves the exact inner LP in $O(|S_i|\log|S_i|)$ time; our solver certifies every row's inner value via an explicit outward-evaluated \emph{weak LP dual} upper bound without relying on zero numerical duality gap.
+  \item \textbf{Multi-Step Row-KL Optimistic Policy Iteration ($\Lrow$):} Using the certified structural row-KL radius
+  \begin{equation}
+    r^{\mathrm{KG}}_i \;:=\; \min\!\left\{\frac{1}{2}\psi_{\mathrm{sc}}(\bar{\delta}_i)\, R_T^2\, \lambda_{\max}\!\bigl(L_P^{-\top}\mathrm{Cov}_{p_{\hat{\theta}, i}}(\phi_i) L_P^{-1}\bigr),\; \frac{1}{2}\bar{\delta}_i^2\right\} + 2\varepsilon_{\mathrm{logit}}
+    \label{eq:certified-row-kl-radius}
+  \end{equation}
+  for $\DKL(p_{\hat{\theta}, i} \,\|\, p^*_{\mathrm{cond}, i}) \le r^{\mathrm{KG}}_i$ (derived in \texttt{EC.3}), we run optimistic policy iteration over the convex dual of the KL-constrained simplex \citep{BenTal2013}: on $N(i)$ directly under \texttt{KG-Known}, and on $O_1(i)$ paired with separate escape-mass accounting $\overline{\rho}_{\mathrm{out}}(i)$ on $C(i) \setminus O_1(i)$ and modified ceilings under \texttt{KG-Radius} (or tabular row-KL balls under GoF fallback). At termination, we verify~\eqref{eq:optimistic-supersol} via an outward-evaluated weak dual over mass and KL multipliers and apply an explicit residual-shift adjustment if needed.
 \end{enumerate}
 
 \begin{theorem}[Certified Non-Teleporting Optimistic Lower Bounds]
 \label{thm:lower-bound}
-On the joint statistical event $\mathcal{E}_{\mathrm{valid}}(\delta)$, both the polymatroid water-filling supersolution $\overline{z}^{\mathrm{poly}}$ and the multi-step row-KL supersolution $\overline{z}^{\mathrm{row}}$ satisfy $\overline{z}^{\mathrm{poly}} \ge z^*_G$ and $\overline{z}^{\mathrm{row}} \ge z^*_G$ componentwise. Consequently,
+On the joint statistical event $\mathcal{E}_{\mathrm{valid}}(\delta)$, every state's true transition row $p^*_i$ belongs to both the truncated box-simplex outer set and the certified row-KL outer set (incorporating~\eqref{eq:certified-row-kl-radius} and $\overline{\rho}_{\mathrm{out}}(i)$ when active). Consequently, any supersolutions $\overline{z}^{\mathrm{poly}}$ and $\overline{z}^{\mathrm{row}}$ satisfying~\eqref{eq:optimistic-supersol} (via their certified weak-dual upper envelopes) satisfy $\overline{z}^{\mathrm{poly}} \ge z^*_G$ and $\overline{z}^{\mathrm{row}} \ge z^*_G$ componentwise, so
 \begin{equation}
   L(s_0; G) \;:=\; \max\bigl\{\Lpoly(s_0; G),\; \Lrow(s_0; G)\bigr\} \;\le\; V^*(s_0; G)
   \label{eq:lower-combined}
 \end{equation}
-holds simultaneously for all target queries $(s_0, G)$ without goal teleportation across states outside $C(i)$.
+holds simultaneously for all target queries $(s_0, G)$ without goal teleportation outside $S_i$.
 \end{theorem}
 
-The full proof—including the closed-form LP dual for the shared-capacity polymatroid water-filling step and the M-matrix comparison argument—appears in Electronic Companion~\texttt{EC.3}.
+The full proof—including the truncated polymatroid rank function, weak-dual certification for both $\Lpoly$ and $\Lrow$, and residual-shift fallback—appears in Electronic Companion~\texttt{EC.3}.
 
-\subsection{Coarse-to-Fine Quotient Policy Synthesis and Finite-Precision Verification}
+\subsection{Coarse-to-Fine Quotient Policy Synthesis and Simultaneous Certification}
 \label{sec:duality-synthesis}
 
-Bringing \Cref{sec:portal,sec:ambiguity,sec:duality-upper,sec:duality-lower} together yields our unified \textbf{Portal-Quotient Kriging--Green (\texttt{PQ-KG})} planner (\Cref{alg:pq-kg}). Offline, given $\mathcal{D}_T$, we discover separator portals $\Gamma$, construct the time-uniform ambiguity sets $\Uq(\delta_q)$ and $\UP(\delta_P)$ (applying GoF checks), and pre-factor the room interior M-matrices for the nominal structural MAP kernel and the pessimistic envelope. Online, upon receiving an unseen target query $(s_0, G)$:
+Combining \Cref{sec:portal,sec:ambiguity,sec:duality-upper,sec:duality-lower} yields the \textbf{Portal-Quotient Kriging--Green (\texttt{PQ-KG})} planner (\Cref{alg:pq-kg}). Offline, we discover separator portals $\Gamma$, construct $\Uq(\delta_q)$ and $\UP(\delta_P)$ with componentwise GoF checks, and pre-factor the interior M-matrices. Online, upon receiving $(s_0, G)$:
 \begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
-  \item \textbf{Candidate Policy Generation on the Portal Quotient:} Using the cached room factorizations and the seam-free portal operator $K_{\Gamma\Gamma} = D^{-1}B$ on a compact PoU cut $\mathcal{B}$, synthesize two complementary proper full-state policies: (i) the \emph{structural MAP quotient policy} $\hat{\pi}_{\mathrm{MAP}}$ induced by $(\hat{q}_{\mathrm{KG}}, p_{\hat{\theta}})$, and (ii) the \emph{row-pessimistic quotient policy} $\hat{\pi}_{\mathrm{rob}}$ induced by the pessimistic envelope (with optional row-improvement polishing rounds; in our baseline \texttt{PQ-KG}, zero extra polishing rounds are applied, whereas full-state \texttt{FS-KG} performs one full-state row-improvement round).
-  \item \textbf{Global Coupled Occupancy Certification and $\min$-$U$ Selection:} For each proper candidate $\pi \in \{\hat{\pi}_{\mathrm{MAP}}, \hat{\pi}_{\mathrm{rob}}\}$, solve the sparse linear system $(I - \Pi_{\Xext\Xext}^\top)\nu^\pi = e_{s_0}$ for its exact transient occupancy measure and evaluate $U(\pi) = \min\{\Uglob(\pi), \Urow(\pi)\}$. Deploy $\hat{\pi} := \arg\min_\pi U(\pi)$ with upper certificate $U(s_0; G) = U(\hat{\pi})$. Because the shared event $\mathcal{E}_{\mathrm{valid}}(\delta)$ holds uniformly over all policies simultaneously, selecting $\arg\min_\pi U(\pi)$ incurs \emph{zero post-selection bias}.
-  \item \textbf{Multi-Step Lower Certification:} Compute $L(s_0; G) = \max(\Lpoly, \Lrow)$ via \Cref{thm:lower-bound} and return $(\hat{\pi}, L, U)$.
+  \item \textbf{Certified Reachability and Candidate Generation:} Verify whether $G$ is certifiably reachable from $s_0$ on the active policy-support graph $\mathcal{G}_{\mathrm{cert}}$. If not, compute $L(s_0; G)$ and return $U(s_0; G) = +\infty$ (flagging the query as not certifiable). Otherwise, synthesize available proper candidates on the portal quotient using Howard sweeps on~\eqref{eq:coarse-operators}, full-state residual verification, and a shortest-path properness fallback if needed: (i) the structural MAP candidate $\hat{\pi}_{\mathrm{MAP}}$ (when structural transition GoF passed), and (ii) the row-pessimistic candidate $\hat{\pi}_{\mathrm{rob}}$ (with optional polishing rounds; baseline \texttt{PQ-KG} uses $0$ polishing rounds, whereas confirmation \texttt{FS-KG} uses $1$ full-state row-improvement round—a difference explicitly isolated in \Cref{sec:exp-conservatism}).
+  \item \textbf{Global Occupancy Certification and $\min$-$U$ Selection:} For each available proper candidate $\pi$, solve $(I - \Pi_{\Xext\Xext}^\top)\nu^\pi = e_{s_0}$ and evaluate $U(\pi) = \min\{\Uglob(\pi), \Urow(\pi)\}$. Select $\hat{\pi} := \arg\min_\pi U(\pi)$ (breaking ties in favor of $\hat{\pi}_{\mathrm{rob}}$) and set $U(s_0; G) = U(\hat{\pi})$. Because $\mathcal{E}_{\mathrm{valid}}(\delta)$ holds simultaneously for all policies, $\min$-$U$ selection incurs zero post-selection bias.
+  \item \textbf{Multi-Step Lower Certification:} Compute $L(s_0; G) = \max(\Lpoly, \Lrow)$ via \Cref{thm:lower-bound} (falling back to the certified one-step bound if multi-step verification fails) and return $(\hat{\pi}, L, U)$.
 \end{enumerate}
 
 \begin{algorithm}[t]
 \caption{Portal-Quotient Kriging--Green Planning and Global Occupancy Certification (\texttt{PQ-KG})}
 \label{alg:pq-kg}
 \begin{algorithmic}[1]
-\Require Predictable trajectory log $\mathcal{D}_T$, failure budget $\delta = \delta_q + \delta_P$, support regime (\texttt{KG-Known} or \texttt{KG-Radius}), prior bounds $(B_q, B_\theta)$.
+\Require Predictable trajectory log $\mathcal{D}_T$, failure budget $\delta = \delta_q + \delta_P$, support regime (\texttt{KG-Known} or fixed-prefix \texttt{KG-Radius}), prior bounds $(B_q, B_\theta)$.
 \Statex \textbf{Offline Stage (Once per Network Instance):}
-\State Discover bottleneck vertex separator $\Gamma$ and interior zones $\{\mathcal{R}_c\}_{c=1}^C$ from empirical flux graph.
-\State Construct $\Uq(\delta_q)$ (\Cref{thm:cost-band}) and $\UP(\delta_P)$ (\Cref{thm:trans-ellipsoid} or \Cref{thm:prefix-iia}); apply GoF checks (\Cref{prop:gof-fallback}).
-\State Pre-factor interior M-matrices $A_{\mathcal{R}_c\mathcal{R}_c}$ and build binary PoU sub-portal cut $\mathcal{B}$ using child conservation (\Cref{thm:pou-conservation}).
+\State Discover vertex separator $\Gamma$ and interior zones $\{\mathcal{R}_c\}_{c=1}^C$ from empirical flux graph.
+\State Construct $\Uq(\delta_q)$ (\Cref{thm:cost-band}) and $\UP(\delta_P)$ (\Cref{thm:trans-ellipsoid} or \Cref{thm:prefix-iia}); apply componentwise GoF checks (\Cref{prop:gof-fallback}) and determine active policy-support graph $\mathcal{G}_{\mathrm{cert}}$.
+\State Pre-factor interior M-matrices $A_{\mathcal{R}_c\mathcal{R}_c}$ and build binary PoU cut $\mathcal{B}$ using child conservation (\Cref{thm:pou-conservation}).
 \Statex \textbf{Online Stage (Per Unseen Query $(s_0, G)$):}
-\State Synthesize proper structural MAP policy $\hat{\pi}_{\mathrm{MAP}}$ and row-pessimistic policy $\hat{\pi}_{\mathrm{rob}}$ via $K_{\Gamma\Gamma}$ on $\mathcal{B}$ (\Cref{thm:monotone-cuts}).
-\For{each candidate $\pi \in \{\hat{\pi}_{\mathrm{MAP}}, \hat{\pi}_{\mathrm{rob}}\}$}
+\State Compute $L(s_0; G) \leftarrow \max\{\Lpoly(s_0; G), \Lrow(s_0; G)\}$ via \Cref{thm:lower-bound} (or one-step fallback).
+\If{$G$ is not certifiably reachable from $s_0$ in $\mathcal{G}_{\mathrm{cert}}$}
+  \State \Return $\text{status} = \texttt{not\_certifiable}$, $L(s_0; G)$, $U(s_0; G) = +\infty$.
+\EndIf
+\State Build candidate set $\mathcal{C}$ via Howard sweeps on~\eqref{eq:coarse-operators} with full-state residual check and shortest-path fallback: include $\hat{\pi}_{\mathrm{rob}}$, and include $\hat{\pi}_{\mathrm{MAP}}$ if structural transition GoF passed.
+\For{each proper candidate $\pi \in \mathcal{C}$}
   \State Solve $(I - \Pi_{\Xext\Xext}^\top)\nu^\pi = e_{s_0}$ and compute $U(\pi) = \min\{\Uglob(\pi), \Urow(\pi)\}$ (\Cref{thm:global-occupancy}).
 \EndFor
-\State Select $\hat{\pi} \leftarrow \arg\min_\pi U(\pi)$ and set $U(s_0; G) \leftarrow U(\hat{\pi})$.
-\State Compute $L(s_0; G) \leftarrow \max\{\Lpoly(s_0; G), \Lrow(s_0; G)\}$ via polymatroid water-filling and Row-KL (\Cref{thm:lower-bound}).
+\State Select $\hat{\pi} \leftarrow \arg\min_{\pi \in \mathcal{C}} U(\pi)$ (ties broken to $\hat{\pi}_{\mathrm{rob}}$) and set $U(s_0; G) \leftarrow U(\hat{\pi})$.
 \State \Return Certified proper policy $\hat{\pi}$ and two-sided certificate $[L(s_0; G), U(s_0; G)]$.
 \end{algorithmic}
 \end{algorithm}
 
-\paragraph{Finite-Precision Outward Verification.}
-Because sparse linear solves and Cholesky factorizations execute in IEEE-754 double precision, we do not trust raw floating-point outputs blindly. Following \citet{Higham2002}, every returned bound $(L, U)$ is certified by an explicit a posteriori outward-rounded residual check: (i) for $\nu^\pi$, bounding the residual norm of $(I - \Pi_{\Xext\Xext}^\top)\hat{\nu} - e_{s_0}$ and row-normalization drift; (ii) for the Cholesky whitening factor $L_P$ in~\eqref{eq:u-global-kl}, lower-bounding $\sigma_{\min}(L_P)$ via Weyl singular-value perturbation and propagating forward residual errors $\norm{L_P Y - B} / \sigma_{\min,\mathrm{lo}}(L_P)$; and (iii) for $L$, verifying the supersolution inequality~\eqref{eq:optimistic-supersol} strictly upward and taking the upper endpoint of $\log \overline{z}(s_0)$ so $-\lambda \log_{\mathrm{hi}} \overline{z}(s_0)$ rounds strictly downward.
-
-\begin{corollary}[End-to-End Simultaneous Value Certification]
+\begin{corollary}[Exact Real-Arithmetic Simultaneous Statistical Certification]
 \label{cor:ieee-cert}
-Under \Cref{ass:logging,ass:cost-rkhs,ass:trans-expfam} (or under \Cref{ass:logging} alone when GoF triggers tabular fallback), on the single shared model event $\mathcal{E}_{\mathrm{valid}}(\delta)$ with $\Prob(\mathcal{E}_{\mathrm{valid}}(\delta)) \ge 1 - \delta$, the output $(\hat{\pi}, L, U)$ of \Cref{alg:pq-kg} with outward-rounded residual verification satisfies
+In exact real arithmetic, suppose \Cref{ass:logging,ass:cost-rkhs,ass:trans-expfam} hold (with the fixed-prefix condition of \Cref{thm:prefix-iia} in the radius regime). Then on the single shared model event $\mathcal{E}_{\mathrm{valid}}(\delta)$ with $\Prob(\mathcal{E}_{\mathrm{valid}}(\delta)) \ge 1 - \delta$, simultaneously for all unseen target queries $(s_0, G)$ on the network instance, \Cref{alg:pq-kg} satisfies $L(s_0; G) \le V^*(s_0; G)$ unconditionally, and whenever $(s_0, G)$ is certifiably reachable from $s_0$ in $\mathcal{G}_{\mathrm{cert}}$, it returns a proper policy $\hat{\pi}$ and finite upper bound $U(s_0; G)$ satisfying
 \[
-  L(s_0; G) \;\le\; V^*(s_0; G) \;\le\; J^{\hat{\pi}}(s_0; G) \;\le\; U(s_0; G)
+  L(s_0; G) \;\le\; V^*(s_0; G) \;\le\; J^{\hat{\pi}}(s_0; G) \;\le\; U(s_0; G).
 \]
-simultaneously for all target queries $(s_0, G)$ on the network instance, and all finite-precision linear-algebra and log-partition rounding errors are enclosed strictly outward.
+Furthermore, under \Cref{ass:logging} and the tabular support/degree-bound conditions alone, the joint probability of complete GoF fallback ($F_q = F_P = 1$) and any violation of the inequality above is at most $\delta_{\mathrm{tab}} < \delta$ (\Cref{prop:gof-fallback}(b)).
 \end{corollary}
 
-The complete floating-point error analysis and exact dyadic oracle verification protocol used in our empirical study are detailed in Electronic Companion~\texttt{EC.4}.
+\begin{remark}[Implementation-Level Finite-Precision Residual Guards]
+\label{rem:fp-guards}
+Because sparse solves, Cholesky factorizations, and transcendental evaluations execute in IEEE-754 binary64 arithmetic, our implementation augments \Cref{alg:pq-kg} with a posteriori outward-rounded residual guards following \citet{Higham2002} (checking occupancy residuals, Cholesky Weyl singular-value perturbations, weak-dual supersolution residuals, and outward logarithms, detailed in Electronic Companion~\texttt{EC.4}). We deliberately separate \Cref{cor:ieee-cert} (an exact real-arithmetic theorem) from these engineering guards because two frozen baseline simplex-cap routines use subtraction of a single entry from a rounded row sum (which can lose ulp-level outwardness in adversarial binary64 edge cases, whereas the counterfactual attribution solver in \Cref{sec:exp-conservatism} uses directed prefix/suffix exclusion sums). Across all $108{,}160$ empirical checks in \Cref{sec:computational}, an independent arbitrary-precision interval oracle (\texttt{EC.4}) verified every returned binary64 bound against the true $(q^*, P^*)$ with zero violations.
+\end{remark}

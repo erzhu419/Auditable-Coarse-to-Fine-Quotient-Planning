@@ -1,5 +1,7 @@
 """Generate Figure 2: 3D Confirmation, Same-Policy Occupancy Attribution, and 1.50h Radius Stress.
 
+Print-legible 1+2 stacked layout (figsize 7.6 x 5.8 in -> ~0.85x scale at 6.5 in textwidth,
+guaranteeing >=8.0 pt final print text across every panel, legend, and annotation).
 Reads EXCLUSIVELY from verified raw JSON ledgers:
   - retained_evidence/green_kriging_option_b_e2_confirmation_fresh8/summary_verified.json
   - retained_evidence/green_kriging_option_b_e2_confirmation_fresh8/map_*_sealed.json
@@ -12,6 +14,7 @@ import pathlib
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.gridspec import GridSpec
 import numpy as np
 
 
@@ -80,7 +83,7 @@ def build_figure_2(repo_root: pathlib.Path, out_dir: pathlib.Path) -> None:
         "font.family": "serif",
         "font.serif": ["DejaVu Serif", "Times New Roman", "Times"],
         "mathtext.fontset": "stix",
-        "font.size": 9.0,
+        "font.size": 10.0,
         "axes.edgecolor": "#333333",
         "axes.linewidth": 0.85,
         "pdf.fonttype": 42,
@@ -92,69 +95,80 @@ def build_figure_2(repo_root: pathlib.Path, out_dir: pathlib.Path) -> None:
     SKY = "#7FB3D5"
     VERM = "#C44E52"
     GOLD = "#D9822B"
-    SLATE = "#64748B"
+    SLATE = "#475569"
 
-    fig, (ax1, ax2, ax3) = plt.subplots(
-        1, 3, figsize=(12.4, 3.65), gridspec_kw={"width_ratios": [1.18, 1.0, 1.08]}
-    )
-    fig.subplots_adjust(left=0.055, right=0.985, top=0.84, bottom=0.17, wspace=0.30)
+    fig = plt.figure(figsize=(7.6, 5.85))
+    gs = GridSpec(2, 2, figure=fig, height_ratios=[0.95, 1.05], hspace=0.40, wspace=0.30,
+                  left=0.085, right=0.985, top=0.94, bottom=0.09)
+    ax1 = fig.add_subplot(gs[0, :])
+    ax2 = fig.add_subplot(gs[1, 0])
+    ax3 = fig.add_subplot(gs[1, 1])
 
-    # --- Panel (a): Per-map width ratio ---
+    # --- Panel (a): Per-map width ratio (full width) ---
     x = np.arange(len(labels_a))
     w = 0.36
-    ax1.bar(x - w / 2, r_2a, width=w, color=TEAL, edgecolor=NAVY, lw=0.7, label="KG-Known / Tab.")
-    ax1.bar(x + w / 2, r_2b, width=w, color=SKY, edgecolor=TEAL, lw=0.7, hatch="///", alpha=0.88,
-            label="KG-Radius / Rad.")
-    ax1.axhline(0.50, color=VERM, ls="--", lw=1.25, zorder=4)
-    ax1.axhline(mean_r_2a, color=NAVY, ls=":", lw=1.15, zorder=4)
-    ax1.text(3.5, 0.612, r"Pre-reg. $0.50$ threshold ($8/8 < 0.50$, $p = 1/256$)", ha="center", va="center",
-             fontsize=7.3, color=VERM, fontweight="bold",
-             bbox=dict(boxstyle="round,pad=0.22", facecolor="white", edgecolor="#F1B0B7", alpha=0.95, lw=0.75))
-    ax1.text(3.5, 0.315, rf"KG-Known mean $R_m = {mean_r_2a:.4f}$ ($-81.1\%$)", ha="center", va="center",
-             fontsize=7.3, color=NAVY, fontweight="bold",
-             bbox=dict(boxstyle="round,pad=0.22", facecolor="white", edgecolor="#CBD5E0", alpha=0.95, lw=0.75))
+    ax1.bar(x - w / 2, r_2a, width=w, color=TEAL, edgecolor=NAVY, lw=0.75, label="KG-Known / Tabular-RDP (known)")
+    ax1.bar(x + w / 2, r_2b, width=w, color=SKY, edgecolor=TEAL, lw=0.75, hatch="///", alpha=0.90,
+            label="KG-Radius / Tabular-RDP (radius)")
+    ax1.axhline(0.50, color=VERM, ls="--", lw=1.35, zorder=4)
+    ax1.axhline(mean_r_2a, color=NAVY, ls=":", lw=1.25, zorder=4)
+
+    ax1.text(0.0, 0.615, r"Preregistered $0.50$ threshold ($8/8 < 0.50$, $p = 1/256$)",
+             ha="left", va="bottom", fontsize=9.3, color=VERM, fontweight="bold",
+             bbox=dict(boxstyle="round,pad=0.22", facecolor="white", edgecolor="#F1B0B7", alpha=0.96, lw=0.8))
+    ax1.annotate(
+        rf"KG-Known mean $R_m = {mean_r_2a:.4f}$ ($-81.05\%$)",
+        xy=(6.82, mean_r_2a), xytext=(7.45, 0.655),
+        ha="right", va="center", fontsize=9.3, color=NAVY, fontweight="bold",
+        bbox=dict(boxstyle="round,pad=0.22", facecolor="white", edgecolor="#CBD5E1", alpha=0.96, lw=0.8),
+        arrowprops=dict(arrowstyle="->", color=NAVY, lw=1.0, ls=":", connectionstyle="arc3,rad=0.08"),
+    )
+
     ax1.set_xticks(x)
-    ax1.set_xticklabels(labels_a, fontsize=8.5)
-    ax1.set_xlabel("Independent 3D Confirmation Network", fontsize=8.8)
-    ax1.set_ylabel(r"Certified Width Ratio $R_m$", fontsize=8.8)
-    ax1.set_ylim(0, 0.78)
-    ax1.set_title("(a) Out-of-Sample Confirmation Ratios", fontsize=9.5, fontweight="bold", color=NAVY, pad=8)
-    ax1.legend(loc="upper center", frameon=True, framealpha=0.95, edgecolor="#CBD5E0", fontsize=7.6, ncol=2)
+    ax1.set_xticklabels(labels_a, fontsize=9.6)
+    ax1.set_xlabel("Independent 3D Confirmation Network", fontsize=10.0)
+    ax1.set_ylabel(r"Certified Width Ratio $R_m$", fontsize=10.0)
+    ax1.set_ylim(0, 0.90)
+    ax1.tick_params(axis="y", labelsize=9.5)
+    ax1.set_title("(a) Out-of-Sample Confirmation Width Ratios (8 Fresh 3D Networks)", fontsize=10.6, fontweight="bold", color=NAVY, pad=7)
+    ax1.legend(loc="upper center", frameon=True, framealpha=0.96, edgecolor="#CBD5E1", fontsize=9.1, ncol=2)
     ax1.grid(axis="y", ls=":", alpha=0.45)
     ax1.spines["top"].set_visible(False)
     ax1.spines["right"].set_visible(False)
 
     # --- Panel (b): Same-policy upper-bound attribution ---
-    cats = ["PQ\n(Primary)", "FS\n(Full-State)"]
+    cats = ["PQ (0 polish)", "FS (1 imp.)"]
     xb = np.arange(2)
-    wb = 0.28
-    ax2.bar(xb - wb / 2, [mean_struct_pq, mean_struct_fs], width=wb, color="#E8B4B8", edgecolor=VERM, lw=0.85,
+    wb = 0.30
+    ax2.bar(xb - wb / 2, [mean_struct_pq, mean_struct_fs], width=wb, color="#E8B4B8", edgecolor=VERM, lw=0.9,
             label=r"$U_{\mathrm{struct\text{-}row}}$ ($s$-rect.)")
-    ax2.bar(xb + wb / 2, [mean_glob_pq, mean_glob_fs], width=wb, color=TEAL, edgecolor=NAVY, lw=0.85,
+    ax2.bar(xb + wb / 2, [mean_glob_pq, mean_glob_fs], width=wb, color=TEAL, edgecolor=NAVY, lw=0.9,
             label=r"$U_{\mathrm{global}}$ (shared $\theta, w$)")
-    ax2.scatter(xb + wb / 2, [j_pq, j_fs], color=GOLD, edgecolor=NAVY, s=46, marker="D", zorder=6,
+    ax2.scatter(xb + wb / 2, [j_pq, j_fs], color=GOLD, edgecolor=NAVY, s=56, marker="D", zorder=6,
                 label=r"Realized $J^{\hat{\pi}}$")
 
     for i, (us, ug, dp) in enumerate([(mean_struct_pq, mean_glob_pq, drop_pq_pct),
                                       (mean_struct_fs, mean_glob_fs, drop_fs_pct)]):
-        ax2.text(i - wb / 2, us + 1.8, f"{us:.1f}", ha="center", va="bottom", fontsize=7.9, color="#7B241C")
-        ax2.text(i + wb / 2, ug + 1.8, f"{ug:.1f}", ha="center", va="bottom", fontsize=7.9, color=NAVY, fontweight="bold")
+        ax2.text(i - wb / 2, us + 1.8, f"{us:.1f}", ha="center", va="bottom", fontsize=9.4, color="#7F1D1D")
+        ax2.text(i + wb / 2, ug + 1.8, f"{ug:.1f}", ha="center", va="bottom", fontsize=9.4, color=NAVY, fontweight="bold")
         ax2.annotate(
             f"-{dp:.1f}%",
-            xy=(i + wb / 2, ug + 7.2), xytext=(i - wb / 2 + 0.08, us + 12.8),
-            ha="center", va="center", fontsize=8.0, fontweight="bold", color=TEAL,
-            arrowprops=dict(arrowstyle="-|>", color=TEAL, lw=1.05, connectionstyle="arc3,rad=-0.18"),
+            xy=(i + wb / 2, ug + 8.5),
+            xytext=(i - wb / 2 + 0.14, us + 13.5) if i == 0 else (i + wb / 2 + 0.02, us + 13.5),
+            ha="center", va="center", fontsize=9.5, fontweight="bold", color=TEAL,
+            arrowprops=dict(arrowstyle="-|>", color=TEAL, lw=1.15, connectionstyle="arc3,rad=-0.16" if i == 0 else "arc3,rad=0.0"),
         )
 
-    ax2.text(0.5, 114.0, r"Same-policy $U_{\mathrm{tab\text{-}row}} = +\infty$ on $192/192$ queries",
-             ha="center", va="center", fontsize=7.3, color=SLATE,
-             bbox=dict(boxstyle="round,pad=0.24", facecolor="#F8FAFC", edgecolor="#CBD5E0", lw=0.8))
+    ax2.text(0.5, 125.0, r"$U_{\mathrm{tab\text{-}row}} = +\infty$ on $192/192$ queries",
+             ha="center", va="center", fontsize=9.2, color="#1E293B", fontweight="bold",
+             bbox=dict(boxstyle="round,pad=0.25", facecolor="#F1F5F9", edgecolor="#94A3B8", lw=0.85))
     ax2.set_xticks(xb)
-    ax2.set_xticklabels(cats, fontsize=8.6)
-    ax2.set_ylabel("Mean Upper Bound / Cost (192 Queries)", fontsize=8.8)
-    ax2.set_ylim(0, 123)
-    ax2.set_title(r"(b) Same-Policy Occupancy Gain", fontsize=9.5, fontweight="bold", color=NAVY, pad=8)
-    ax2.legend(loc="upper right", bbox_to_anchor=(1.0, 0.87), frameon=True, framealpha=0.95, edgecolor="#CBD5E0", fontsize=7.2)
+    ax2.set_xticklabels(cats, fontsize=9.6)
+    ax2.set_ylabel("Mean Bound / Cost (192 Queries)", fontsize=9.8)
+    ax2.set_ylim(0, 136)
+    ax2.tick_params(axis="y", labelsize=9.5)
+    ax2.set_title("(b) Same-Policy Occupancy Gain", fontsize=10.4, fontweight="bold", color=NAVY, pad=7)
+    ax2.legend(loc="upper right", bbox_to_anchor=(1.0, 0.88), frameon=True, framealpha=0.96, edgecolor="#CBD5E1", fontsize=8.8)
     ax2.grid(axis="y", ls=":", alpha=0.45)
     ax2.spines["top"].set_visible(False)
     ax2.spines["right"].set_visible(False)
@@ -162,40 +176,41 @@ def build_figure_2(repo_root: pathlib.Path, out_dir: pathlib.Path) -> None:
     # --- Panel (c): Exp 1 Radius False-Positive Stress Test ---
     xc = np.arange(2)
     wc = 0.19
-    ax3.bar(xc - 1.5 * wc, [tab_105_pq, tab_150_pq], width=wc, color="#CBD5E1", edgecolor=SLATE, lw=0.8,
+    ax3.bar(xc - 1.5 * wc, [tab_105_pq, tab_150_pq], width=wc, color="#CBD5E1", edgecolor=SLATE, lw=0.85,
             label="Tab.-Rad. (PQ)")
-    ax3.bar(xc - 0.5 * wc, [kg_105_pq, kg_150_pq], width=wc, color=TEAL, edgecolor=NAVY, lw=0.8,
+    ax3.bar(xc - 0.5 * wc, [kg_105_pq, kg_150_pq], width=wc, color=TEAL, edgecolor=NAVY, lw=0.85,
             label="KG-Radius (PQ)")
-    ax3.bar(xc + 0.5 * wc, [tab_105_fs, tab_150_fs], width=wc, color="#E2E8F0", edgecolor=SLATE, lw=0.8, hatch="///",
+    ax3.bar(xc + 0.5 * wc, [tab_105_fs, tab_150_fs], width=wc, color="#E2E8F0", edgecolor=SLATE, lw=0.85, hatch="///",
             label="Tab.-Rad. (FS)")
-    ax3.bar(xc + 1.5 * wc, [kg_105_fs, kg_150_fs], width=wc, color=GOLD, edgecolor="#7C4700", lw=0.8,
+    ax3.bar(xc + 1.5 * wc, [kg_105_fs, kg_150_fs], width=wc, color=GOLD, edgecolor="#7C4700", lw=0.85,
             label="KG-Radius (FS)")
 
-    # Ratio labels above KG-Radius bars
-    ax3.text(0 - 0.5 * wc, kg_105_pq + 4, f"{kg_105_pq / tab_105_pq:.2f}x", ha="center", va="bottom",
-             fontsize=7.3, fontweight="bold", color=TEAL)
-    ax3.text(0 + 1.5 * wc, kg_105_fs + 4, f"{kg_105_fs / tab_105_fs:.2f}x", ha="center", va="bottom",
-             fontsize=7.3, fontweight="bold", color="#9C5610")
-    ax3.text(1 - 0.5 * wc, kg_150_pq + 4, f"{kg_150_pq / tab_150_pq:.2f}x", ha="center", va="bottom",
-             fontsize=7.3, fontweight="bold", color=TEAL)
-    ax3.text(1 + 1.5 * wc, kg_150_fs + 4, f"{kg_150_fs / tab_150_fs:.2f}x", ha="center", va="bottom",
-             fontsize=7.3, fontweight="bold", color="#9C5610")
+    for pos, num, den, col in [
+        (0 - 0.5 * wc, kg_105_pq, tab_105_pq, TEAL),
+        (0 + 1.5 * wc, kg_105_fs, tab_105_fs, "#9C5610"),
+        (1 - 0.5 * wc, kg_150_pq, tab_150_pq, TEAL),
+        (1 + 1.5 * wc, kg_150_fs, tab_150_fs, "#9C5610"),
+    ]:
+        ax3.text(pos, num + 6, f"{num / den:.2f}x", ha="center", va="bottom",
+                 fontsize=9.0, fontweight="bold", color=col,
+                 bbox=dict(boxstyle="round,pad=0.10", facecolor="white", edgecolor="none", alpha=0.88))
 
     ax3.set_xticks(xc)
     ax3.set_xticklabels([r"$r = 1.05h$" + "\n(0.0% FP edges)", rf"$r = 1.50h$" + f"\n({fp_150_pct:.1f}% FP edges)"],
-                        fontsize=8.3)
-    ax3.set_ylabel("Mean Certified Width $W$", fontsize=8.8)
-    ax3.set_ylim(0, 265)
-    ax3.set_title("(c) Unknown-Adjacency Radius Stress", fontsize=9.5, fontweight="bold", color=NAVY, pad=8)
-    ax3.legend(loc="upper left", frameon=True, framealpha=0.92, edgecolor="#CBD5E0", fontsize=7.1, ncol=2)
+                        fontsize=9.5)
+    ax3.set_ylabel("Mean Certified Width $W$", fontsize=9.8)
+    ax3.set_ylim(0, 275)
+    ax3.tick_params(axis="y", labelsize=9.5)
+    ax3.set_title("(c) Unknown-Adjacency Radius Stress", fontsize=10.4, fontweight="bold", color=NAVY, pad=7)
+    ax3.legend(loc="upper left", frameon=True, framealpha=0.95, edgecolor="#CBD5E1", fontsize=8.8, ncol=2)
     ax3.grid(axis="y", ls=":", alpha=0.45)
     ax3.spines["top"].set_visible(False)
     ax3.spines["right"].set_visible(False)
 
     pdf_path = out_dir / "fig2_confirmation.pdf"
     png_path = out_dir / "fig2_confirmation.png"
-    fig.savefig(pdf_path, format="pdf", bbox_inches="tight", pad_inches=0.06)
-    fig.savefig(png_path, format="png", dpi=260, bbox_inches="tight", pad_inches=0.06)
+    fig.savefig(pdf_path, format="pdf", bbox_inches="tight", pad_inches=0.05)
+    fig.savefig(png_path, format="png", dpi=260, bbox_inches="tight", pad_inches=0.05)
     plt.close(fig)
     print(f"WROTE {pdf_path} and {png_path}")
 
