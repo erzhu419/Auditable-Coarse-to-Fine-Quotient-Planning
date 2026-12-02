@@ -4,16 +4,14 @@ Structural Asymmetry Diagnostics, and Proposition 5 Constrained-Policy Certifica
 
 Mathematical Summary
 --------------------
-1. **Simultaneous Row-Intersection Lower Bound (`L_intersect`)**:
-   On the same joint confidence event `E = E_q cap E_P cap E_row` already certified
-   by `KrigingGreenSPQLPlanner` (ZERO extra failure budget `delta`), the true passive
-   kernel `P^*` satisfies simultaneously at every state `i`:
-       `P^*(i, .) in B_i^{box} cap B_i^{KL}(KG) cap B_i^{KL}(Tab)`.
-   Passing `P_lo_csr`, `P_hi_csr`, and `obs_row_kl_table` simultaneously into the
-   outward-Higham-certified Cole-Hopf supersolution operator tightens every row
-   inside the Bellman backup rather than taking `max(L_box_only, L_row_only)`.
+1. **Pairwise row-intersection lower bounds**
+   `L_intersect = max(L_base, L_box_cap_kg_kl, L_box_cap_tab_kl)`. One solve
+   certifies a Box-and-Tabular-Row-KL lower bound. A separate solve certifies a
+   Box-and-KG-Row-KL lower bound when the KG row table is available. Both use
+   the planner's existing joint confidence event, so the maximum with the
+   baseline costs no extra `delta`.
 
-2. **Exact Subspace-Polytope Non-Rectangular Coupled Lower Bound (`L_poly`)**:
+2. **Subspace-polytope coupled lower bound (`L_poly`)**
    On Track 2A (known support `S(i)` with `r_unobs = 0`), let `u^* = L_P^T (theta^* - theta_hat) / R_ell in B_2^{p}(1)`
    be the whitened transition parameter error on `E_P` (where `P_cert = L_P L_P^T`). By convexity of the row
    log-partition function `A_i(theta) = log sum_j exp(base_{ij} + phi_{ij}^T theta)` at `theta_hat`,
@@ -35,24 +33,30 @@ Mathematical Summary
        `V^*(s_0) >= G_alpha(a^*) >= min_{v in V_k} G_alpha(v) >= min_{v in V_k} L_cert(v)`,
    where every vertex bound `L_cert(v)` is outward IEEE-754 certified via either:
      - the frozen `solve_multistep_optimistic_lower_bound` kernel (when `alpha_i == 1` everywhere), or
-     - exact V-space Holder-contraction supersolution certification (when `min_i alpha_i < 1`).
+     - a Hölder-based subsolution correction for mixed `alpha`. The sum-of-logarithms
+       Bellman operator allows each term its own routing distribution, giving the
+       safe lower relaxation `T_relaxed <= T_shared`. With `q_eff >= q_0 > 0`, the
+       corrected subsolution certifies `L_cert(v) <= G_alpha(v)` without assuming
+       a Banach sup-norm contraction.
 
-3. **Upper-vs-Lower Complexity & Spectral Asymmetry**:
-   - Fixed-policy upper certification (`Theorem 6`) projects `R^p` onto a single 1D occupancy
-     gradient `g_nu` in `O(p^2)` time regardless of `p` or effective rank `d_eff`.
-   - Cooperative lower certification `min_{pi, theta} J(pi; theta)` is non-convex bilinear:
-     when `d_eff <= 4` (`U`-corridor / global-drift regime), `L_poly` has ZERO orthogonal
-     residual (`r_{ij,perp} = 0`) and collapses a large fraction of the rectangular gap;
-     when `d_eff ~ 38-39 / 49` (high-dimensional RKHS fields), any low-`k` polytope leaves
-     `>90%` of spectral energy in the orthogonal complement, reflecting the intrinsic
-     `exp(Omega(d_eff))` complexity barrier of non-rectangular robust MDPs.
+3. **Spectral asymmetry**
+   In the U-corridor the projection spans all three parameter directions. In the
+   evaluated high-dimensional RKHS instances, small projected subspaces capture
+   only a small fraction of the whitened transition feature energy. The large
+   certified orthogonal remainder limits the tightness of this polytope relaxation.
+   Fixed-policy upper evaluation uses a single occupancy-weighted parameter
+   direction. Once the occupancy vector and certificate factors are available,
+   the parameter-space support-function computation costs `O(p^2)`.
 
 4. **Proposition 5 — Constrained-Policy Certification Extension**:
    Theorem 6 (`evaluate_global_coupled_policy_upper_bound`) certifies ANY proper operational
    policy `pi in Pi_ops` (without requiring unconstrained Cole-Hopf optimality), including:
-     - Expediting / capacity-capped routing (`pi(i, j) <= kappa * P_hat(i, j)`),
-     - Blocked-corridor / lane-closure routing (zeroing congested non-essential links),
-     - Conservative operational mixing (`(1 - beta) pi_SPQL + beta P_hat`).
+     - A relative routing-probability restriction (`pi_ij <= kappa * P_hat_ij`)
+       that caps expediting on each link at 1.5 or 2 times its nominal probability,
+     - Blocked-corridor routing that closes eligible links to high-cost destinations
+       while preserving goal reachability,
+     - A conservative mixing rule using `0.65 * pi_SPQL + 0.35 * P_hat`.
+   The reported Tabular `+inf` rates are empirical frequencies on the evaluated instances.
 """
 from __future__ import annotations
 
@@ -244,7 +248,7 @@ def circumscribed_unit_ball_polytope(
 
 
 # ---------------------------------------------------------------------------
-# 2. Simultaneous Row-Intersection Lower Bound (L_intersect)
+# 2. Maximum of pairwise row-intersection bounds and baseline (L_intersect)
 # ---------------------------------------------------------------------------
 
 def certify_intersected_lower_bound(
@@ -255,8 +259,11 @@ def certify_intersected_lower_bound(
     howard_iters: int = 30,
     bellman_polish_iters: int = 16,
 ) -> Dict[str, Any]:
-    """Certifies `L_intersect = max(L_base, L_box_cap_kg_kl, L_box_cap_tab_kl) <= V^*(s0)`
-    on the EXACT same joint confidence event already budgeted inside `planner` (zero extra `delta`).
+    """Certify `L_intersect = max(L_base, L_box_cap_kg_kl, L_box_cap_tab_kl) <= V^*(s0)`.
+
+    Separate solves certify the Box-and-Tabular-Row-KL bound and, when the KG
+    row table is available, the Box-and-KG-Row-KL bound. Taking their maximum
+    with the baseline on the planner's existing joint confidence event uses no extra `delta`.
     """
     t0 = time.perf_counter()
     gm = np.asarray(goal_mask, dtype=bool)
@@ -307,7 +314,7 @@ def certify_intersected_lower_bound(
         bellman_polish_iters=bellman_polish_iters,
     )
 
-    # Simultaneous Box cap KG-Row-KL (when KG GoF passed!)
+    # Pair the same box with the KG row table when it is available.
     L_int_kg = -float("inf")
     diag_kg: Dict[str, Any] = {"status": "no_kg_row_table"}
     if planner.kg_row_table is not None:
@@ -372,15 +379,21 @@ def _certify_holder_blended_vertex_v_space(
     obs_row_kl_table=None,
     n_vi_iters: int = 80,
 ) -> Tuple[float, Dict[str, Any]]:
-    """Outward IEEE-754 V-space certification of the exact Holder-blended Bellman operator:
-        `(B_v^alpha V)_i = q_lo[i] - lam*(1 - alpha_i)*log(s_i^int(e^{-V/lam}))
+    """Certify the mixed-alpha vertex bound using a subsolution in value space.
+
+    The sum-of-logarithms operator optimizes its two terms independently, giving
+    a safe lower relaxation `T_relaxed <= T_shared` of the shared-policy backup.
+        `(T_relaxed V)_i = q_lo[i] - lam*(1 - alpha_i)*log(s_i^int(e^{-V/lam}))
                                    - lam*alpha_i*log(sum_j W_hi[i,j] e^{-V_j/lam})`.
 
-    By Holder's inequality in V-space, for any `gamma = 1 - eps in (0, 1]`:
-        `(B_v^alpha (gamma V))_i >= (1 - gamma) * (q_lo[i] - alpha_i * lam * log Z_hi[i]) + gamma * (B_v^alpha V)_i`.
-    Hence if `V_i - (B_v^alpha V)_i <= eta_max` outward-rounded for all `i notin G`, then
-    setting `eps = up(eta_max / (q_eff_min_lo + eta_max))` guarantees `(B_v^alpha ((1 - eps) V)) >= (1 - eps) V`
-    identically, so `phi_goal + dn((1 - eps) * V[s0]) <= G_alpha(v)`.
+    For `0 < gamma <= 1`, Hölder's inequality gives
+        `T_relaxed(gamma V) >= (1 - gamma) * q_eff + gamma * T_relaxed(V)`.
+    Here `q_eff[i] = q_lo[i] - alpha_i * lam * log Z_hi[i]` on non-goal
+    states, with certified floor `q_eff >= q_0 > 0` (`q_0 = q_eff_min_lo`).
+    Given an outward bound `V - T_relaxed(V) <= eta_max`, rounding
+    `eps = eta_max / (q_0 + eta_max)` upward makes `(1 - eps) V` a
+    subsolution. Its outward-rounded start value including the goal offset
+    certifies `L_cert(v) <= G_alpha(v)` without a Banach sup-norm contraction.
     """
     t0 = time.perf_counter()
     gm = np.asarray(goal_mask, dtype=bool)
@@ -461,7 +474,7 @@ def _certify_holder_blended_vertex_v_space(
         if diff < 1e-8:
             break
 
-    # Exact Box cap Row-KL polish iterations (converges rapidly from warm start; Phase 2 certifies outward!)
+    # Polish the candidate using both box and Row-KL weight bounds.
     n_kl_iters = min(int(n_vi_iters), 18) if use_kl else min(int(n_vi_iters), 40)
     for _ in range(n_kl_iters):
         v_nb = V[cols]
@@ -485,7 +498,7 @@ def _certify_holder_blended_vertex_v_space(
         if diff < 1e-10:
             break
 
-    # Phase 2: Outward-rounded V-space Holder verification!
+    # Phase 2: Certify the scaled subsolution using Hölder's inequality.
     v_nb = V[cols]
     v_min = np.minimum.reduceat(v_nb, starts)
     dv_dn = np.maximum(0.0, np.nextafter(v_nb - v_min[row_ids], -np.inf))
@@ -948,11 +961,11 @@ def build_constrained_operational_policies(
 ) -> Dict[str, Dict[str, Any]]:
     """Constructs realistic constrained operational policies `pi in Pi_ops` strictly from
     empirical/nominal planner quantities (ZERO oracle information):
-      1. `expedite_cap_1p5`: `pi(i, j) <= 1.5 * P_hat(i, j)` (tight expediting / lane-capacity cap),
-      2. `expedite_cap_2p0`: `pi(i, j) <= 2.0 * P_hat(i, j)` (moderate expediting cap),
-      3. `blocked_high_cost_link`: zeroes out highest-nominal-cost non-self non-goal link whenever
-         degree >= 4 and reachability to `G` is strictly preserved (lane-closure / curfew routing),
-      4. `conservative_blend_0p35`: `0.65 * Pi_SPQL + 0.35 * P_hat` (risk-averse operational blend).
+      1. `expedite_cap_1p5` caps each routing probability at 1.5 times its nominal value.
+      2. `expedite_cap_2p0` uses the same relative expediting cap with multiplier 2.0.
+      3. `blocked_corridor_curfew` considers rows with degree >= 4 and closes the eligible
+         link with the highest nominal destination cost while preserving reachability to `G`.
+      4. `conservative_blend_0p35` uses the conservative mixing rule `0.65 * Pi_SPQL + 0.35 * P_hat`.
     """
     gm = np.asarray(goal_mask, dtype=bool)
     ext = np.flatnonzero(~gm)
@@ -993,7 +1006,7 @@ def build_constrained_operational_policies(
 
     policies: Dict[str, Dict[str, Any]] = {}
 
-    # Classes 1 & 2: Expediting / Capacity-Capped Policies (kappa = 1.5, 2.0)
+    # Classes 1 & 2: Relative routing-probability caps (kappa = 1.5, 2.0)
     for key, kappa in (("expedite_cap_1p5", 1.5), ("expedite_cap_2p0", 2.0)):
         dat = np.zeros_like(pi_u_aligned)
         n_bind = 0
@@ -1002,9 +1015,10 @@ def build_constrained_operational_policies(
             st, en = indptr[r], indptr[r + 1]
             p_r = p_nom_norm[st:en]
             pi0 = pi_u_aligned[st:en]
-            # Strict binary64-safe cap: never exceeds kappa * p_r even at subnormal coordinates
+            # Round the cap inward. Since kappa >= 1, p_r itself is feasible
+            # even when the predecessor of ub_raw is zero.
             ub_raw = np.minimum((float(kappa) - 1e-11) * p_r, float(kappa) * p_r)
-            ub = np.where(p_r > 0.0, np.nextafter(ub_raw, 0.0), 0.0)
+            ub = np.where(p_r > 0.0, np.maximum(p_r, np.nextafter(ub_raw, 0.0)), 0.0)
             pos_p = p_r > 0.0
             if np.any(pos_p):
                 max_ratio_uncon = max(max_ratio_uncon, float(np.max(pi0[pos_p] / p_r[pos_p])))
@@ -1400,7 +1414,7 @@ def _eval_rkhs_domain_seed(args: Tuple[str, int, int, int, bool]) -> Dict[str, A
         v_lo, v_hi = certify_true_optimal_value_interval(env, gm, 0.0, s0)
         v_mid = 0.5 * (v_lo + v_hi)
 
-        # Frontier 1A: Simultaneous intersection + subspace-polytope k=2 diagnostic + cost/trans gap attribution
+        # Frontier 1A: Pairwise row bounds, k=2 polytope and cost/transition gap attribution.
         res_lo = certify_subspace_polytope_lower_bound(pl, s0, gm, k_subspace=2, cached_diag=diag)
         L_trueP_qlo, _ = solve_multistep_optimistic_lower_bound(sup_true, env.P_true, env.P_true, pl.q_lo, pl.q_min, pl.lam, gm, s0)
         L_qtrue_uncP, _ = solve_multistep_optimistic_lower_bound(
@@ -1529,6 +1543,21 @@ def _render_report_markdown(summary: Dict[str, Any]) -> str:
         "",
         "## Part A — Frontier 1A: Non-Rectangular Lower Bound (`L_base -> L_intersect -> L_coupled`) & Spectral Asymmetry",
         "",
+        "`L_intersect = max(L_base, L_box_cap_kg_kl, L_box_cap_tab_kl)`. Separate solves certify the "
+        "Box-and-KG-Row-KL and Box-and-Tabular-Row-KL bounds. Their maximum with the baseline "
+        "uses the existing joint confidence event without extra `delta`.",
+        "",
+        "At each mixed-`alpha` vertex, optimizing the two terms of the sum-of-logarithms Bellman operator "
+        "independently gives the safe lower relaxation `T_relaxed <= T_shared`. With `q_eff >= q_0 > 0`, "
+        "a Hölder-based subsolution correction certifies `L_cert(v) <= G_alpha(v)` "
+        "without assuming a Banach sup-norm contraction.",
+        "",
+        "On the evaluated high-dimensional RKHS instances, small projected subspaces capture only a small fraction "
+        "of the whitened transition feature energy. The large certified orthogonal remainder limits the tightness "
+        "of the polytope relaxation. Fixed-policy upper evaluation uses a single occupancy-weighted parameter "
+        "direction. Once the occupancy vector and certificate factors are available, the parameter-space "
+        "support-function computation costs `O(p^2)`.",
+        "",
         "| Regime | `p_theta` | `d_eff(P)` | Top-3 Energy | Queries | Mean `V*` | Mean `L_base` | Mean `L_intersect` | Mean `L_coupled` | Gain vs `L_base` | Trans-Gap Closed |",
         "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ])
@@ -1554,6 +1583,10 @@ def _render_report_markdown(summary: Dict[str, Any]) -> str:
     lines.extend([
         "",
         "## Part B — Frontier 2: Proposition 5 Constrained Operational Policy Certification (`pi in Pi_ops`)",
+        "",
+        "The expediting cap `pi_ij <= kappa * P_hat_ij` limits each routing probability to 1.5 or 2 times "
+        "its nominal value. The conservative mixing rule gives the nominal policy weight 0.35 and the SPQL "
+        "policy weight 0.65. The Tabular `+inf` column reports the observed frequency on the evaluated instances.",
         "",
     ])
     for dom_k, dom_lbl in (("fulfillment", "Six-Hub Fulfillment"), ("cave3d", "3D Multi-Chamber")):

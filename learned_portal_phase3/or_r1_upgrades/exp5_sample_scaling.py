@@ -10,14 +10,15 @@ Charts finite-sample certificate convergence across trajectory budgets `T` on:
        - `--full`: `T in {230k, 460k, 1M, 2.5M}` across `24` unseen goal queries for default (`p_dr=16 eps=0.028`),
          high-resolution (`p_dr=32 eps=0.0125`), and matched `Tabular_Multistep_Known`.
 
-At every `(domain, config, T)`, records:
+Full mode uses two independent logging streams per domain. Each stream supplies nested
+trajectory prefixes and the same query roster at every budget. At each `(domain, logging_seed, config, T)`, records:
   - Certified endpoints `L`, `J`, `U`, `U_global`, `U_struct_row`, `U_tabular_row`, `W`, `W / V*`, `(U - J) / V*`;
   - Threshold crossing rates for `W / V* < {50%, 25%, 15%}` and `(U - J) / V* < {25%, 15%, 10%}`;
   - Certified global upper-bound terms, including the direct logit-misspecification allowance `mis_kl_hi`
     and certified occupancy total `sum_nu`;
   - A matched multi-resolution ladder refining `(p_cost, p_drift, B_theta, eps_logit_inf)` jointly;
   - 100% post-seal zero-slack interval oracle checks (`0` violations, `0` undecided) and true structural witnesses;
-  - Atomic per-job checkpoints under `<out_dir>/checkpoints/` for resumable 128-core cluster execution.
+  - Atomic per-job checkpoints under `<out_dir>/checkpoints_exp5/` for resumable 128-core cluster execution.
 """
 from __future__ import annotations
 
@@ -74,6 +75,8 @@ from learned_portal_phase3.spql_core import (
 FULFILLMENT_DOMAIN = "fulfillment_seed_7000"
 BOTTLENECK_3D_DOMAIN = "bottleneck_3d_seed_5000"
 VALID_DOMAINS: Tuple[str, ...] = (FULFILLMENT_DOMAIN, BOTTLENECK_3D_DOMAIN)
+
+FIRST_LOGGING_SEED = {FULFILLMENT_DOMAIN: 7400, BOTTLENECK_3D_DOMAIN: 5300}
 
 FULL_T_FULFILLMENT: Tuple[int, ...] = (100_000, 240_000, 500_000, 1_000_000, 2_500_000, 5_000_000)
 SMOKE_T_FULFILLMENT: Tuple[int, ...] = (25_000, 60_000)
@@ -184,7 +187,6 @@ def _build_domain_problem(
         n_tasks = 2 if smoke else 16
         goal_rad = 8
         tasks = sample_fulfillment_od_tasks(spec, n_tasks=n_tasks, seed=7800, goal_radius_nodes=goal_rad)
-        traj_seed = 7400
         episode_len = 90
     elif domain_key == BOTTLENECK_3D_DOMAIN:
         gn = 20 if smoke else 38
@@ -194,14 +196,13 @@ def _build_domain_problem(
         tasks = sample_unseen_goal_tasks(
             env, n_tasks=n_tasks, seed=5600, goal_radius_nodes=goal_rad, avoid_states=None
         )
-        traj_seed = 5300
         episode_len = 100
     else:
         raise ValueError(f"Unknown domain_key: {domain_key}")
 
     sup_true = (env.P_true > 0).astype(float).tocsr()
     sup_true.sort_indices()
-    return env, sup_true, tasks, traj_seed, episode_len
+    return env, sup_true, tasks, FIRST_LOGGING_SEED[domain_key], episode_len
 
 
 # Fields returned by the frozen global upper-bound verifier for its selected policy.
@@ -294,6 +295,7 @@ def _summarize_scaling_records(records: Sequence[Dict[str, Any]]) -> Dict[str, A
 def _job_spec_digest(job: Dict[str, Any]) -> str:
     payload = {
         "domain_key": job["domain_key"],
+        "logging_seed": job["logging_seed"],
         "smoke": bool(job["smoke"]),
         "steps": int(job["steps"]),
         "config": job["config"],
@@ -304,12 +306,13 @@ def _job_spec_digest(job: Dict[str, Any]) -> str:
 
 
 def _evaluate_exp5_job(job: Dict[str, Any]) -> Dict[str, Any]:
-    """Execute or resume a single `(domain_key, config_key, T)` scaling slice."""
+    """Execute or resume a single `(domain_key, logging_seed, config_key, T)` scaling slice."""
     enforce_single_thread_env(force=True)
     spec_sha = _job_spec_digest(job)
     ckpt_dir_str = job.get("checkpoint_dir")
     resume = bool(job.get("resume", True))
-    job_id = f"{job['domain_key']}__{job['config']['config_key']}__T{int(job['steps'])}"
+    logging_seed = job["logging_seed"]
+    job_id = f"{job['domain_key']}__logging_{logging_seed}__{job['config']['config_key']}__T{int(job['steps'])}"
     ckpt_path = Path(ckpt_dir_str) / f"{job_id}.json" if ckpt_dir_str else None
 
     t_job = time.perf_counter()
@@ -320,12 +323,14 @@ def _evaluate_exp5_job(job: Dict[str, Any]) -> Dict[str, Any]:
     delta = float(job["delta"])
     eps_tol = float(job["eps_tol"])
 
-    env, sup_true, tasks, traj_seed, episode_len = _build_domain_problem(domain_key, smoke)
+    env, sup_true, tasks, _, episode_len = _build_domain_problem(domain_key, smoke)
     split = collect_chronological_split_passive(
-        env, total_steps=steps, prefix_frac=0.50, episode_len=episode_len, seed=traj_seed
+        env, total_steps=steps, prefix_frac=0.50, episode_len=episode_len, seed=logging_seed
     )
     ds_full = split.full_dataset
     binding = {
+        "job_id": job_id,
+        "logging_seed": logging_seed,
         "source_sha256": sha256_file(Path(__file__).resolve()),
         "full_dataset_sha256": _dataset_sha256(ds_full),
         "job_spec_sha256": spec_sha,
@@ -389,7 +394,6 @@ def _evaluate_exp5_job(job: Dict[str, Any]) -> Dict[str, Any]:
     tot_passes = int(coarse_sum["oracle_pass_count"] + full_sum["oracle_pass_count"])
 
     out = sanitize_for_json({
-        "job_id": job_id,
         **binding,
         "loaded_from_checkpoint": False,
         "domain_key": domain_key,
@@ -446,6 +450,34 @@ def _fit_loglog_slope(t_vals: Sequence[int], y_vals: Sequence[Optional[float]]) 
     return float(np.dot(x_c, ys - float(np.mean(ys))) / denom)
 
 
+def _trace_statistics(by_t: Dict[str, Any], t_grid: Sequence[int]) -> Dict[str, Any]:
+    c_w_series = [by_t[str(t)]["coarse_spql"]["summary"].get("mean_W") for t in t_grid]
+    f_w_series = [by_t[str(t)]["full_res"]["summary"].get("mean_W") for t in t_grid]
+
+    def _first_crossing_t(mode_key: str, field: str, thresh: float) -> Optional[int]:
+        for t in t_grid:
+            val = by_t[str(t)][mode_key]["summary"].get(field)
+            if val is not None and float(val) < thresh:
+                return int(t)
+        return None
+
+    return {
+        "empirical_slopes": {
+            "coarse_W_dlog_dlogT": _fit_loglog_slope(t_grid, c_w_series),
+            "full_W_dlog_dlogT": _fit_loglog_slope(t_grid, f_w_series),
+        },
+        "milestone_crossings_T": {
+            "coarse_pooled_W_over_V_lt_50pct": _first_crossing_t("coarse_spql", "pooled_W_over_V_star", 0.50),
+            "coarse_pooled_W_over_V_lt_25pct": _first_crossing_t("coarse_spql", "pooled_W_over_V_star", 0.25),
+            "coarse_pooled_W_over_V_lt_15pct": _first_crossing_t("coarse_spql", "pooled_W_over_V_star", 0.15),
+            "full_pooled_W_over_V_lt_50pct": _first_crossing_t("full_res", "pooled_W_over_V_star", 0.50),
+            "full_pooled_W_over_V_lt_25pct": _first_crossing_t("full_res", "pooled_W_over_V_star", 0.25),
+            "full_pooled_W_over_V_lt_15pct": _first_crossing_t("full_res", "pooled_W_over_V_star", 0.15),
+            "full_pooled_U_minus_J_over_V_lt_15pct": _first_crossing_t("full_res", "pooled_U_minus_J_over_V_star", 0.15),
+        },
+    }
+
+
 def run_exp5_sample_scaling(
     *,
     smoke: bool = False,
@@ -454,6 +486,7 @@ def run_exp5_sample_scaling(
     domains: Optional[Sequence[str]] = None,
     fulfillment_budgets: Optional[Sequence[int]] = None,
     bottleneck_3d_budgets: Optional[Sequence[int]] = None,
+    logging_seeds_per_domain: Optional[int] = None,
     resume: bool = True,
 ) -> Dict[str, Any]:
     """Execute Frontier 1B Sample-Size Convergence & Certified Upper-Bound Reporting."""
@@ -463,6 +496,9 @@ def run_exp5_sample_scaling(
     source_sha256 = sha256_file(Path(__file__).resolve())
 
     sel_domains = tuple(domains) if domains is not None else VALID_DOMAINS
+    stream_count = (1 if smoke else 2) if logging_seeds_per_domain is None else logging_seeds_per_domain
+    if stream_count < 1 or not sel_domains or len(sel_domains) != len(set(sel_domains)):
+        raise ValueError("Choose distinct domains and at least one logging stream per domain.")
     for d_key in sel_domains:
         if d_key not in VALID_DOMAINS:
             raise ValueError(f"Unknown domain `{d_key}`; expected subset of {VALID_DOMAINS}.")
@@ -474,22 +510,27 @@ def run_exp5_sample_scaling(
     if ckpt_dir is not None:
         ckpt_dir.mkdir(parents=True, exist_ok=True)
 
+    seeds_by_domain = {
+        key: range(FIRST_LOGGING_SEED[key], FIRST_LOGGING_SEED[key] + stream_count) for key in sel_domains
+    }
     jobs: List[Dict[str, Any]] = []
     for d_key in sel_domains:
         cfgs = FULFILLMENT_CONFIGS if d_key == FULFILLMENT_DOMAIN else BOTTLENECK_3D_CONFIGS
         t_grid = t_fulfill if d_key == FULFILLMENT_DOMAIN else t_3d
-        for t_steps in t_grid:
-            for cfg in cfgs:
-                jobs.append({
-                    "domain_key": d_key,
-                    "smoke": bool(smoke),
-                    "steps": int(t_steps),
-                    "config": cfg,
-                    "delta": 0.05,
-                    "eps_tol": 0.15,
-                    "checkpoint_dir": str(ckpt_dir) if ckpt_dir is not None else None,
-                    "resume": bool(resume),
-                })
+        for seed in seeds_by_domain[d_key]:
+            for t_steps in t_grid:
+                for cfg in cfgs:
+                    jobs.append({
+                        "domain_key": d_key,
+                        "logging_seed": seed,
+                        "smoke": bool(smoke),
+                        "steps": int(t_steps),
+                        "config": cfg,
+                        "delta": 0.05,
+                        "eps_tol": 0.15,
+                        "checkpoint_dir": str(ckpt_dir) if ckpt_dir is not None else None,
+                        "resume": bool(resume),
+                    })
 
     # Launch largest-T jobs first to minimize tail latency on multi-core nodes.
     jobs_sorted = sorted(jobs, key=lambda j: (-int(j["steps"]), j["domain_key"], j["config"]["config_key"]))
@@ -507,8 +548,8 @@ def run_exp5_sample_scaling(
     if any(r["source_sha256"] != source_sha256 for r in raw_results):
         raise RuntimeError("Experiment 5 source digest changed during execution.")
 
-    by_key: Dict[Tuple[str, str, int], Dict[str, Any]] = {
-        (r["domain_key"], r["config_key"], int(r["steps"])): r for r in raw_results
+    by_key: Dict[Tuple[str, int, str, int], Dict[str, Any]] = {
+        (r["domain_key"], r["logging_seed"], r["config_key"], int(r["steps"])): r for r in raw_results
     }
 
     domains_out: Dict[str, Any] = {}
@@ -521,77 +562,73 @@ def run_exp5_sample_scaling(
     for d_key in sel_domains:
         cfgs = FULFILLMENT_CONFIGS if d_key == FULFILLMENT_DOMAIN else BOTTLENECK_3D_CONFIGS
         t_grid = t_fulfill if d_key == FULFILLMENT_DOMAIN else t_3d
-        first_rec = by_key[(d_key, cfgs[0]["config_key"], int(t_grid[0]))]
+        seeds = seeds_by_domain[d_key]
+        first_rec = by_key[(d_key, seeds[0], cfgs[0]["config_key"], int(t_grid[0]))]
 
         configs_out: Dict[str, Any] = {}
         for cfg in cfgs:
             ck = cfg["config_key"]
-            by_t: Dict[str, Any] = {}
+            traces = {}
+            for seed in seeds:
+                by_t: Dict[str, Any] = {}
+                for t_steps in t_grid:
+                    rec = by_key[(d_key, seed, ck, int(t_steps))]
+                    total_passes += int(rec["oracle_pass_count"])
+                    total_viols += int(rec["zero_slack_violations"])
+                    total_undec += int(rec["undecided_checks"])
+                    if not str(cfg["regime"]).startswith("regime_0_tabular"):
+                        witnesses = rec.get("post_seal_witnesses") or {}
+                        all_witnesses_passed &= all(
+                            (witnesses.get(contract) or {}).get("passed") is True
+                            for contract in ("cost_contract", "transition_contract")
+                        )
+
+                    if ck != "tabular_known":
+                        tab_rec = by_key[(d_key, seed, "tabular_known", int(t_steps))]
+                        rec["W_ratio_coarse_vs_tabular"] = exact_width_ratio(
+                            [t["W"] for t in rec["coarse_spql"]["tasks"]],
+                            [t["W"] for t in tab_rec["coarse_spql"]["tasks"]],
+                        )
+                        rec["W_ratio_full_vs_tabular"] = exact_width_ratio(
+                            [t["W"] for t in rec["full_res"]["tasks"]],
+                            [t["W"] for t in tab_rec["full_res"]["tasks"]],
+                        )
+                    else:
+                        rec["W_ratio_coarse_vs_tabular"] = 1.0
+                        rec["W_ratio_full_vs_tabular"] = 1.0
+
+                    by_t[str(t_steps)] = rec
+
+                traces[str(seed)] = {"by_T": by_t, **_trace_statistics(by_t, t_grid)}
+
+            stream_means = {}
             for t_steps in t_grid:
-                rec = by_key[(d_key, ck, int(t_steps))]
-                total_passes += int(rec["oracle_pass_count"])
-                total_viols += int(rec["zero_slack_violations"])
-                total_undec += int(rec["undecided_checks"])
-                if not str(cfg["regime"]).startswith("regime_0_tabular"):
-                    witnesses = rec.get("post_seal_witnesses") or {}
-                    all_witnesses_passed &= all(
-                        (witnesses.get(contract) or {}).get("passed") is True
-                        for contract in ("cost_contract", "transition_contract")
-                    )
-
-                if ck != "tabular_known" and (d_key, "tabular_known", int(t_steps)) in by_key:
-                    tab_rec = by_key[(d_key, "tabular_known", int(t_steps))]
-                    rec["W_ratio_coarse_vs_tabular"] = exact_width_ratio(
-                        [t["W"] for t in rec["coarse_spql"]["tasks"]],
-                        [t["W"] for t in tab_rec["coarse_spql"]["tasks"]],
-                    )
-                    rec["W_ratio_full_vs_tabular"] = exact_width_ratio(
-                        [t["W"] for t in rec["full_res"]["tasks"]],
-                        [t["W"] for t in tab_rec["full_res"]["tasks"]],
-                    )
-                else:
-                    rec["W_ratio_coarse_vs_tabular"] = 1.0 if ck == "tabular_known" else None
-                    rec["W_ratio_full_vs_tabular"] = 1.0 if ck == "tabular_known" else None
-
-                by_t[str(t_steps)] = rec
-
-            t_list = list(t_grid)
-            c_w_series = [by_t[str(t)]["coarse_spql"]["summary"].get("mean_W") for t in t_list]
-            f_w_series = [by_t[str(t)]["full_res"]["summary"].get("mean_W") for t in t_list]
-
-            def _first_crossing_t(mode_key: str, field: str, thresh: float) -> Optional[int]:
-                for t in t_list:
-                    val = by_t[str(t)][mode_key]["summary"].get(field)
-                    if val is not None and float(val) < thresh:
-                        return int(t)
-                return None
-
+                per_mode = {}
+                for mode in ("coarse_spql", "full_res"):
+                    summaries = [trace["by_T"][str(t_steps)][mode]["summary"] for trace in traces.values()]
+                    metrics = {}
+                    for key in summaries[0]:
+                        if key.startswith(("mean_", "pooled_", "frac_")):
+                            values = [row[key] for row in summaries]
+                            metrics[key] = float(np.mean(values)) if None not in values else None
+                    per_mode[mode] = {"summary": metrics}
+                stream_means[str(t_steps)] = per_mode
             configs_out[ck] = {
-                "config_key": ck,
-                "label": cfg["label"],
-                "regime": cfg["regime"],
-                "planner_kwargs": cfg["planner_kwargs"],
-                "empirical_slopes": {
-                    "coarse_W_dlog_dlogT": _fit_loglog_slope(t_list, c_w_series),
-                    "full_W_dlog_dlogT": _fit_loglog_slope(t_list, f_w_series),
-                },
-                "milestone_crossings_T": {
-                    "coarse_pooled_W_over_V_lt_50pct": _first_crossing_t("coarse_spql", "pooled_W_over_V_star", 0.50),
-                    "coarse_pooled_W_over_V_lt_25pct": _first_crossing_t("coarse_spql", "pooled_W_over_V_star", 0.25),
-                    "coarse_pooled_W_over_V_lt_15pct": _first_crossing_t("coarse_spql", "pooled_W_over_V_star", 0.15),
-                    "full_pooled_W_over_V_lt_50pct": _first_crossing_t("full_res", "pooled_W_over_V_star", 0.50),
-                    "full_pooled_W_over_V_lt_25pct": _first_crossing_t("full_res", "pooled_W_over_V_star", 0.25),
-                    "full_pooled_W_over_V_lt_15pct": _first_crossing_t("full_res", "pooled_W_over_V_star", 0.15),
-                    "full_pooled_U_minus_J_over_V_lt_15pct": _first_crossing_t("full_res", "pooled_U_minus_J_over_V_star", 0.15),
-                },
-                "by_T": by_t,
+                **cfg,
+                "by_logging_seed": traces,
+                "stream_means_by_T": stream_means,
+                **_trace_statistics(stream_means, t_grid),
             }
+            if len(seeds) == 1:
+                configs_out[ck]["by_T"] = traces[str(seeds[0])]["by_T"]
 
         domains_out[d_key] = {
             "domain_key": d_key,
             "n_states": int(first_rec["n_states"]),
             "n_tasks": int(first_rec["n_tasks"]),
             "T_grid": list(t_grid),
+            "logging_seeds": list(seeds),
+            "n_logging_streams": len(seeds),
             "configs": configs_out,
         }
 
@@ -604,6 +641,7 @@ def run_exp5_sample_scaling(
         "frontier": "1B_sample_size_convergence_and_irreducible_floor",
         "smoke": bool(smoke),
         "domains_executed": list(sel_domains),
+        "n_logging_streams": sum(map(len, seeds_by_domain.values())),
         "total_jobs": len(jobs),
         "resumed_jobs_from_checkpoint": resumed_count,
         "oracle_pass_count": total_passes,
@@ -648,46 +686,60 @@ def format_exp5_markdown(summary: Dict[str, Any]) -> str:
         lines.extend([
             f"## {domain_titles.get(d_key, d_key)} (`N = {dom['n_states']}`, `tasks = {dom['n_tasks']}`, `T in {dom['T_grid']}`)",
             "",
-            "| Config | `T` | Witness (Cost/Trans) | GoF | Mode | `L` | `J` (`Reg`) | `U_struct_row` | `U_glob` | `W` | `W / V*` | `<50%/<25%/<15%` | Viols |",
-            "| :--- | ---: | :---: | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: |",
+            f"Equal-weight means across {dom['n_logging_streams']} logging streams. Each stream uses the same queries at every budget.",
+            "",
+            "| Config | `T` | Mean PQ width | Mean FS width |",
+            "| :--- | ---: | ---: | ---: |",
         ])
-        term_rows = []
-        for ck, c_dat in dom["configs"].items():
-            for t_val in dom["T_grid"]:
-                rec = c_dat["by_T"][str(t_val)]
-                pw = rec.get("post_seal_witnesses") or {}
-                cw_p = (pw.get("cost_contract") or {}).get("passed")
-                tw_p = (pw.get("transition_contract") or {}).get("passed")
-                wit_str = "—" if pw == {} else f"{'P' if cw_p else 'F'}/{'P' if tw_p else 'F'}"
-                gof_str = "—" if rec["cost_gof_passed"] is None else f"{'P' if rec['cost_gof_passed'] else 'F'}/{'P' if rec['trans_gof_passed'] else 'F'}"
-                for m_lbl, m_key in (("PQ", "coarse_spql"), ("FS", "full_res")):
-                    ms = rec[m_key]["summary"]
-                    cross_str = (
-                        f"{ms['count_W_over_V_star_lt_50pct']}/{ms['count_W_over_V_star_lt_25pct']}/{ms['count_W_over_V_star_lt_15pct']}"
-                    )
-                    lines.append(
-                        f"| `{ck}` | `{t_val:,}` | {wit_str} | {gof_str} | {m_lbl} | "
-                        f"{_fmt(ms['mean_L'], 3)} | {_fmt(ms['mean_J'], 3)} ({_fmt(ms['mean_regret'], 3)}) | "
-                        f"{_fmt(ms['mean_U_struct_row'], 3)} | {_fmt(ms['mean_U_global'], 3)} | "
-                        f"**{_fmt(ms['mean_W'], 3)}** | **{_fmt(ms.get('pooled_W_over_V_star'), 2, scale=100, suffix='%')}** | "
-                        f"`{cross_str}` | `{ms['zero_slack_violations']}` |"
-                    )
-                    terms = " | ".join(_fmt(ms.get(f"mean_{key}"), 3) for key in GLOBAL_UPPER_FIELDS)
-                    term_rows.append(f"| `{ck}` | `{t_val:,}` | {m_lbl} | {terms} |")
-            sl = c_dat["empirical_slopes"]
-            lines.append(
-                f"| *`{ck}` slopes* | — | — | — | PQ/FS | — | — | — | — | "
-                f"`dlogW/dlogT={_fmt(sl['full_W_dlog_dlogT'], 3)}` | — | — | — |"
-            )
-        lines.extend([
-            "",
-            "### Mean certified global upper-bound terms",
-            "",
-            "| Config | `T` | Mode | " + " | ".join(f"`{key}`" for key in GLOBAL_UPPER_FIELDS) + " |",
-            "| :--- | ---: | :---: | " + "---: | " * len(GLOBAL_UPPER_FIELDS),
-            *term_rows,
-            "",
-        ])
+        for ck, config in dom["configs"].items():
+            for t, modes in config["stream_means_by_T"].items():
+                pq = modes["coarse_spql"]["summary"]["mean_W"]
+                fs = modes["full_res"]["summary"]["mean_W"]
+                lines.append(f"| `{ck}` | {t} | {_fmt(pq, 3)} | {_fmt(fs, 3)} |")
+        for seed in dom["logging_seeds"]:
+            lines.extend([
+                "", f"### Logging seed {seed}", "",
+                "| Config | `T` | Witness (Cost/Trans) | GoF | Mode | `L` | `J` (`Reg`) | `U_struct_row` | `U_glob` | `W` | `W / V*` | `<50%/<25%/<15%` | Viols |",
+                "| :--- | ---: | :---: | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: |",
+            ])
+            term_rows = []
+            for ck, config in dom["configs"].items():
+                c_dat = config["by_logging_seed"][str(seed)]
+                for t_val in dom["T_grid"]:
+                    rec = c_dat["by_T"][str(t_val)]
+                    pw = rec.get("post_seal_witnesses") or {}
+                    cw_p = (pw.get("cost_contract") or {}).get("passed")
+                    tw_p = (pw.get("transition_contract") or {}).get("passed")
+                    wit_str = "—" if pw == {} else f"{'P' if cw_p else 'F'}/{'P' if tw_p else 'F'}"
+                    gof_str = "—" if rec["cost_gof_passed"] is None else f"{'P' if rec['cost_gof_passed'] else 'F'}/{'P' if rec['trans_gof_passed'] else 'F'}"
+                    for m_lbl, m_key in (("PQ", "coarse_spql"), ("FS", "full_res")):
+                        ms = rec[m_key]["summary"]
+                        cross_str = (
+                            f"{ms['count_W_over_V_star_lt_50pct']}/{ms['count_W_over_V_star_lt_25pct']}/{ms['count_W_over_V_star_lt_15pct']}"
+                        )
+                        lines.append(
+                            f"| `{ck}` | `{t_val:,}` | {wit_str} | {gof_str} | {m_lbl} | "
+                            f"{_fmt(ms['mean_L'], 3)} | {_fmt(ms['mean_J'], 3)} ({_fmt(ms['mean_regret'], 3)}) | "
+                            f"{_fmt(ms['mean_U_struct_row'], 3)} | {_fmt(ms['mean_U_global'], 3)} | "
+                            f"**{_fmt(ms['mean_W'], 3)}** | **{_fmt(ms.get('pooled_W_over_V_star'), 2, scale=100, suffix='%')}** | "
+                            f"`{cross_str}` | `{ms['zero_slack_violations']}` |"
+                        )
+                        terms = " | ".join(_fmt(ms.get(f"mean_{key}"), 3) for key in GLOBAL_UPPER_FIELDS)
+                        term_rows.append(f"| `{ck}` | `{t_val:,}` | {m_lbl} | {terms} |")
+                sl = c_dat["empirical_slopes"]
+                lines.append(
+                    f"| *`{ck}` slopes* | — | — | — | PQ/FS | — | — | — | — | "
+                    f"`dlogW/dlogT={_fmt(sl['full_W_dlog_dlogT'], 3)}` | — | — | — |"
+                )
+            lines.extend([
+                "",
+                "### Mean certified global upper-bound terms",
+                "",
+                "| Config | `T` | Mode | " + " | ".join(f"`{key}`" for key in GLOBAL_UPPER_FIELDS) + " |",
+                "| :--- | ---: | :---: | " + "---: | " * len(GLOBAL_UPPER_FIELDS),
+                *term_rows,
+                "",
+            ])
     return "\n".join(lines)
 
 
@@ -709,6 +761,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=",".join(VALID_DOMAINS),
         help=f"Comma-separated subset of {VALID_DOMAINS}.",
     )
+    parser.add_argument("--logging-seeds-per-domain", type=int, help="Consecutive seeds from each domain's prespecified first seed (smoke 1, full 2).")
     parser.add_argument("--no-resume", "--force-recompute", dest="no_resume", action="store_true", help="Ignore checkpoints.")
     args = parser.parse_args(argv)
 
@@ -724,6 +777,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_workers=int(args.workers),
         output_dir=out_dir,
         domains=doms,
+        logging_seeds_per_domain=args.logging_seeds_per_domain,
         resume=not bool(args.no_resume),
     )
     print(

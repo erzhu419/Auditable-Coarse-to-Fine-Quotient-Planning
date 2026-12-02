@@ -44,7 +44,7 @@ from learned_portal_phase3.spql_core import build_curved_3d_cave_env
 
 
 def test_exp6_crossover_algebra_and_amortization_monotonicity():
-    """Verify exact integer crossover boundaries in all four regimes."""
+    """Verify exact integer crossover boundaries, including ties."""
     # 1) Finite crossover: PQ init excess = 2.5s, per-query saving = 0.3s -> 2.5 / 0.3 = 8.333 -> K* = 9
     c_fin = exp6.compute_exact_crossover_k(
         pq_init_s=3.0, pq_per_query_s=0.4, comp_init_s=0.5, comp_per_query_s=0.7
@@ -84,12 +84,28 @@ def test_exp6_crossover_algebra_and_amortization_monotonicity():
     exact_tie = exp6.compute_crossover_k_star(1.0, 1, 0, 2)
     assert exact_tie["exact_K_star"] == 1
     assert exact_tie["grid_first_K_star"] == 1
-    assert exp6.compute_crossover_k_star(0, 1, 0, 1)["crossover_regime"] == "never_faster"
+    identical = exp6.compute_crossover_k_star(0, 1, 0, 1)
+    assert identical["crossover_regime"] == "identical_costs"
+    assert identical["exact_K_star"] == identical["grid_first_K_star"] == 1
+    assert identical["exact_K_max"] is None
 
     # Amortized time per query strictly decreases in K when init_s > 0.
     curve = exp6._build_amortization_curve(init_s=4.0, query_s=0.5)["by_K"]
     amort = [curve[str(k)]["amortized_per_query_s"] for k in exp6.THROUGHPUT_KS]
     assert all(amort[i] > amort[i + 1] for i in range(len(amort) - 1))
+
+
+def test_exp6_certified_crossover_matches_amortization_with_shared_setup():
+    shared_setup = 100
+    pq = exp6._build_amortization_curve(shared_setup + 10, 1)
+    comp = exp6._build_amortization_curve(shared_setup, 2)
+    crossover = exp6.compute_crossover_k_star(
+        pq["init_s"], pq["per_query_s"], comp["init_s"], comp["per_query_s"]
+    )
+    assert crossover["exact_K_star"] == crossover["grid_first_K_star"] == 10
+    assert round(crossover["speedup_at_K24"], 4) == 1.1045
+    for k, speedup in crossover["speedup_by_K"].items():
+        assert speedup == comp["by_K"][k]["total_s"] / pq["by_K"][k]["total_s"]
 
 
 def test_exp6_krylov_synthesis_uses_zero_splu_and_matches_direct_splu(monkeypatch):
@@ -301,6 +317,41 @@ def test_exp8_arms_start_with_independent_cold_caches():
     assert not kg._lower_cache and not bellman_opt._base._lower_cache and not tabular._lower_cache
 
 
+@pytest.mark.parametrize("cave_result", [
+    {"post_seal_witnesses": {"cost_contract": {"passed": False}, "transition_contract": {"passed": True}}},
+    {"post_seal_witnesses": {"cost_contract": {"passed": True}, "transition_contract": None}},
+    {"post_seal_witnesses": {}},
+    {"seed": 5001},
+], ids=["failed-cost", "unavailable-transition", "missing-contracts", "missing-expected-seed"])
+def test_exp8_requires_both_witnesses_for_every_expected_network(tmp_path, monkeypatch, cave_result):
+    def evaluate(job):
+        methods = (exp8.TABULAR_RDP, exp8.STRUCT_ROW_RDP, exp8.STRUCT_ROW_RDP_POLISHED, exp8.KG_GLOBAL)
+        task = {"W": 1.0, "oracle_pass_count": 1}
+        result = {
+            **job,
+            "n_states": 3,
+            "n_tasks": 1,
+            "post_seal_witnesses": {"cost_contract": {"passed": True}, "transition_contract": {"passed": True}},
+            "methods": {
+                arm: {"offline_init_ms": 0.0, "pq": {"tasks": [task]}, "fs": {"tasks": [task]}}
+                for arm in methods
+            },
+        }
+        if job["cohort"] == "cave3d_dev":
+            result.update(cave_result)
+        return result
+
+    monkeypatch.setattr(exp8, "_evaluate_exp8_instance", evaluate)
+    assert exp8.main(["--smoke", "--workers", "1", "--out-dir", str(tmp_path)]) == 1
+    summary = json.loads((tmp_path / "exp8_struct_row_planner.json").read_text())
+    assert summary["zero_slack_violations"] == summary["undecided_checks"] == 0
+    assert summary["all_zero_slack_verified"] is True
+    assert summary["all_witnesses_passed"] is False
+    assert summary["all_verified"] is False
+    manifest = json.loads((tmp_path / "exp8_sha256_manifest.json").read_text())
+    assert manifest["status"] == "FAIL_OR_UNDECIDED"
+
+
 def test_exp6_and_exp8_cli_smoke_end_to_end_zero_slack(tmp_path: Path, monkeypatch):
     """Run full CLI --smoke for both Exp 6 and Exp 8, verifying <60s runtime, 0 violations, and manifests."""
     out6 = tmp_path / "exp6_smoke"
@@ -324,6 +375,18 @@ def test_exp6_and_exp8_cli_smoke_end_to_end_zero_slack(tmp_path: Path, monkeypat
     for sc in scales:
         assert sc["mean_fs_solver_init_s"] < sc["mean_pq_solver_init_s"]
         assert sc["pooled_arms"][exp6.ARM_FS_KRYLOV_0RD]["synthesis_splu_calls"] == 0
+        for pair, pq_arm, comp_arm in (
+            ("pq0_vs_fs_krylov0", exp6.ARM_PQ_0RD, exp6.ARM_FS_KRYLOV_0RD),
+            ("pq0_vs_direct_splu0", exp6.ARM_PQ_0RD, exp6.ARM_DIRECT_SPLU_0RD),
+            ("pq1_vs_fs1", exp6.ARM_PQ_1RD, exp6.ARM_FS_1RD),
+            ("pq0_vs_fs1_confirmation_pairing", exp6.ARM_PQ_0RD, exp6.ARM_FS_1RD),
+        ):
+            timings = ("full_query",) if pair.endswith("confirmation_pairing") else ("certified_policy", "synth_only")
+            for timing in timings:
+                pq = sc["pooled_arms"][pq_arm][f"amortization_{timing}"]["by_K"]
+                comp = sc["pooled_arms"][comp_arm][f"amortization_{timing}"]["by_K"]
+                ratios = sc["crossovers"][f"{pair}_{timing}"]["speedup_by_K"]
+                assert ratios == pytest.approx({k: comp[k]["total_s"] / pq[k]["total_s"] for k in pq})
         for arm_k in exp6.ALL_SOLVER_ARMS:
             arm = sc["pooled_arms"][arm_k]
             assert arm["summary"]["zero_slack_violations"] == 0
@@ -361,9 +424,12 @@ def test_exp6_and_exp8_cli_smoke_end_to_end_zero_slack(tmp_path: Path, monkeypat
         assert sha256_file(out8 / fname) == sha
     led8 = json.loads((out8 / "exp8_struct_row_planner.json").read_text(encoding="utf-8"))
     report8 = (out8 / "exp8_struct_row_planner.md").read_text(encoding="utf-8")
-    assert "Matched-Pool Attribution" in report8 and "Bellman-Opt Comparison" in report8
+    assert "Matched-Pool Attribution" in report8 and "Bellman-polished" in report8
+    assert "1-round budget" in report8
     assert led8["zero_slack_violations"] == 0
     assert led8["undecided_checks"] == 0
+    assert led8["all_witnesses_passed"] is True
+    assert led8["all_verified"] is True
 
     for c_key in ("fulfillment_6hub", "cave3d_dev"):
         coh = led8["cohorts"][c_key]

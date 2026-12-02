@@ -23,11 +23,11 @@ failure budget `delta = 0.05`, **projected strictly onto `s`-rectangular rows**:
        and active `s`-rectangular structural Bellman policy improvement (`solve_kriging_green_robust_policy`
        seeded from both pessimistic and MAP anchors),
      - Deploys `hat{pi}_SR = argmin_pi U_struct_row(pi)` and reports `U = U_struct_row(hat{pi}_SR)`.
-  3. **Matched-Pool Attribution and Bellman-Opt Comparison**
+  3. **Matched-Pool Attribution and Bellman-Polished Comparison**
      The attribution follows `Tabular-RDP -> Struct-Row-RDP (Matched) -> KG-Global`.
-     Bellman-Opt expands the candidate pool by polishing both anchors with the
-     `s`-rectangular operator. Its comparison with KG-Global incorporates both
-     candidate generation and upper-bound evaluation. Both benchmarks cover
+     The Bellman-polished arm applies the `s`-rectangular operator to both anchors,
+     with a 1-round PQ budget and a 1- or 2-round FS budget. Its comparison with KG-Global
+     incorporates both candidate generation and upper-bound evaluation. Both benchmarks cover
        - Six-Hub Stochastic Fulfillment Suite (`seeds 7000..7003`, `64` queries in `--full`; `seed 7000` in `--smoke`),
        - 3D Multi-Chamber Bottleneck Dev Cohort (`seeds 5000..5003`, `96` queries in `--full`; `seed 5000` in `--smoke`),
      verifying **100% of candidate and deployed policies** via `verify_planner_mode_result_zero_slack`
@@ -40,6 +40,7 @@ import os
 for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
     os.environ[_k] = "1"
 
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from copy import copy
 from dataclasses import replace
@@ -736,7 +737,7 @@ def _evaluate_exp8_instance(job: Dict[str, Any]) -> Dict[str, Any]:
         r_sr_fs = pl_sr.solve_full_resolution_policy(
             s0, gm, precomputed_lower=lo_sr, include_row_kl_lower=True, improvement_rounds=fs_imp_default
         )
-        #    (b) Active s-rectangular Bellman-polished baseline (optimizes BOTH pes and MAP anchors!)
+        #    (b) Bellman-polished baseline with a finite round budget for each anchor.
         r_sr_opt_pq = pl_sr_opt.solve_coarse_spql_policy(
             s0,
             gm,
@@ -941,6 +942,14 @@ def run_exp8_struct_row_planner(
     tot_passes = sum(int(c["oracle_pass_count"]) for c in cohorts.values())
     tot_viols = sum(int(c["zero_slack_violations"]) for c in cohorts.values())
     tot_undec = sum(int(c["undecided_checks"]) for c in cohorts.values())
+    expected_networks = Counter((j["cohort"], j["seed"]) for j in jobs)
+    reported_networks = Counter((r["cohort"], r["seed"]) for r in raw_results)
+    all_witnesses_passed = bool(expected_networks) and reported_networks == expected_networks and all(
+        c["cost_witness_passed_networks"] == c["trans_witness_passed_networks"] == c["n_networks"]
+        for c in cohorts.values()
+    )
+    all_zero_slack_verified = tot_viols == 0 and tot_undec == 0
+    all_verified = bool(all_zero_slack_verified and all_witnesses_passed)
 
     post_manifest = verify_frozen_packages_untouched()
     if pre_manifest["option_b_source_sha256"] != post_manifest["option_b_source_sha256"]:
@@ -952,7 +961,9 @@ def run_exp8_struct_row_planner(
         "oracle_pass_count": tot_passes,
         "zero_slack_violations": tot_viols,
         "undecided_checks": tot_undec,
-        "all_zero_slack_verified": (tot_viols == 0 and tot_undec == 0),
+        "all_zero_slack_verified": all_zero_slack_verified,
+        "all_witnesses_passed": all_witnesses_passed,
+        "all_verified": all_verified,
         "cohorts": cohorts,
         "frozen_immutability_check": post_manifest,
         "wall_clock_s": float(time.perf_counter() - t0),
@@ -966,7 +977,7 @@ def run_exp8_struct_row_planner(
             out_p / "exp8_sha256_manifest.json",
             {
                 "experiment": "exp8_struct_row_planner",
-                "status": "PASS" if summary["all_zero_slack_verified"] else "FAIL_OR_UNDECIDED",
+                "status": "PASS" if summary["all_verified"] else "FAIL_OR_UNDECIDED",
                 "smoke": bool(smoke),
                 "files_sha256": {
                     "exp8_struct_row_planner.json": json_sha,
@@ -984,6 +995,8 @@ def format_exp8_markdown(summary: Dict[str, Any]) -> str:
         "",
         f"- **Mode**: `{'smoke' if summary['smoke'] else 'full'}` | **Elapsed**: `{_fmt(summary['wall_clock_s'], 2, suffix='s')}`",
         f"- **Zero-Slack Interval Oracle**: **`{summary['zero_slack_violations']}`** violations, **`{summary['undecided_checks']}`** undecided (`{summary['oracle_pass_count']}` checks passed)",
+        f"- **Structural witnesses** `{'PASS' if summary['all_witnesses_passed'] else 'FAIL_OR_UNAVAILABLE'}` (cost and transition for every scheduled network)",
+        f"- **Overall verification** `{'PASS' if summary['all_verified'] else 'FAIL_OR_UNDECIDED'}`",
         "",
         "`U_struct_row` is the frozen `s`-rectangular Bellman-KL upper bound. It uses the row-wise minimum of the Box and KL upper operators, which upper-bounds the Bellman operator over their exact row intersection. Each arm starts with a cold portal cache.",
         "",
@@ -1003,7 +1016,7 @@ def format_exp8_markdown(summary: Dict[str, Any]) -> str:
         for m_key, m_lbl in (
             (TABULAR_RDP, "Tabular-RDP"),
             (STRUCT_ROW_RDP, "Struct-Row-RDP (Matched)"),
-            (STRUCT_ROW_RDP_POLISHED, "Struct-Row-RDP (Bellman-Opt)"),
+            (STRUCT_ROW_RDP_POLISHED, "Struct-Row-RDP (Bellman-polished)"),
             (KG_GLOBAL, "KG-Global (Coupled)"),
         ):
             for mode_lbl, mk in (("PQ", "pq"), ("FS", "fs")):
@@ -1019,6 +1032,8 @@ def format_exp8_markdown(summary: Dict[str, Any]) -> str:
         lines.extend([
             "",
             "### Matched-Pool Attribution (`Tabular-RDP -> Struct-Row-RDP (Matched) -> KG-Global`)",
+            "",
+            "The matched Struct-Row-RDP and KG-Global arms evaluate the same candidate policies to isolate the effect of occupancy coupling.",
             "",
             "| Progression Arm | `W(SR)/W(Tab)` | `W(KG)/W(SR)` | `W(KG)/W(Tab)` | Prior Gain (`Share`) | Coupling Gain (`Share`) | Coupling `%` vs SR | Policy Div. Rate | `ΔJ (SR - KG)` |",
             "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -1040,11 +1055,11 @@ def format_exp8_markdown(summary: Dict[str, Any]) -> str:
             )
         lines.extend([
             "",
-            "### Bellman-Opt Comparison (`Struct-Row-RDP (Bellman-Opt)` vs `KG-Global`)",
+            "### Bellman-polished comparison with `KG-Global`",
             "",
-            "Bellman-Opt expands the candidate pool by applying `s`-rectangular polishing to both anchors. Differences reflect candidate generation as well as upper-bound evaluation.",
+            "Both anchors receive a finite polishing budget. PQ has a 1-round budget per anchor. FS has a 2-round budget below 5,000 states and a 1-round budget otherwise. Differences reflect candidate generation as well as upper-bound evaluation.",
             "",
-            "| Synthesis | Mean `W(Bellman-Opt)` | Mean `W(KG)` | `W(KG)/W(Bellman-Opt)` | Policy Divergence | `ΔJ (Bellman-Opt - KG)` |",
+            "| Synthesis | Mean `W(polished)` | Mean `W(KG)` | `W(KG)/W(polished)` | Policy Divergence | `ΔJ (polished - KG)` |",
             "| :--- | ---: | ---: | ---: | ---: | ---: |",
         ])
         for mode in ("pq", "fs"):
@@ -1089,11 +1104,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"passes={res['oracle_pass_count']} "
         f"violations={res['zero_slack_violations']} "
         f"undecided={res['undecided_checks']} "
+        f"all_witnesses_passed={res['all_witnesses_passed']} "
+        f"all_verified={res['all_verified']} "
         f"elapsed={_fmt(res['wall_clock_s'], 2, suffix='s')} "
         f"out={out_dir}",
         flush=True,
     )
-    return 0 if res["all_zero_slack_verified"] else 1
+    return 0 if res["all_verified"] else 1
 
 
 if __name__ == "__main__":

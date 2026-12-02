@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -149,6 +150,37 @@ def test_expedite_projection_respects_tiny_cap() -> None:
     assert np.all(projected >= 0.0)
     assert np.all(projected <= caps)
     assert math.fsum(projected) == 1.0
+
+
+@pytest.mark.parametrize("key,kappa", [("expedite_cap_1p5", 1.5), ("expedite_cap_2p0", 2.0)])
+def test_expedite_projection_preserves_subnormal_goal_exit(key: str, kappa: float) -> None:
+    tiny = 5e-324
+    nominal = sp.csr_matrix([[0., 1., 0.], [0., 1., tiny], [0., 0., 1.]])
+    gm = np.array([False, False, True])
+    costs = np.array([1., tiny, 0.])
+    planner = SimpleNamespace(
+        N=3, cost_cert=None, q_lo=costs, trans_cert=SimpleNamespace(P_hat_kg_full_csr=nominal),
+    )
+    proposed = nominal[~gm].copy()
+    proposed[1, 2] = 3 * tiny  # Exceeds both caps on the sole exit to the goal.
+    result = build_constrained_operational_policies(planner, proposed, gm, 0)[key]
+    assert result["binding_rows"] == 1
+    policy = result["Pi_ext_csr"]
+    assert policy[1, 2] == tiny
+    assert np.all(backward_reachable_mask(sp.vstack([policy, nominal[gm]], format="csr"), gm))
+
+    # Binary64 rounds 1.5 * tiny up to 2 * tiny. Check the real cap exactly.
+    for row, reference in zip(policy.toarray(), nominal[~gm].toarray()):
+        for weight, nominal_weight in zip(row, reference):
+            assert 0 <= Fraction(weight) <= Fraction(kappa) * Fraction(nominal_weight)
+
+    # Both deployed rows equal the passive rows, hence their KL costs are zero.
+    # State 0 visits state 1 once, then state 1 tries the goal until it succeeds.
+    np.testing.assert_array_equal(policy.toarray(), nominal[~gm].toarray())
+    exit_weight = Fraction(policy[1, 2])
+    exit_probability = exit_weight / (Fraction(policy[1, 1]) + exit_weight)
+    exact_cost = Fraction(costs[0]) + Fraction(costs[1]) / exit_probability
+    assert exact_cost == 2 + Fraction(tiny)
 
 
 def test_curfew_protects_only_positive_policy_route_to_goal() -> None:

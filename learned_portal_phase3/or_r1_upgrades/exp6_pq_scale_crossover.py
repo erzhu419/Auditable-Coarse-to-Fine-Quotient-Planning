@@ -18,8 +18,9 @@ crossover frontier across network scale `N` and multi-query throughput
      own spectral decomposition and builds fresh Schur channels. Each FS arm assembles
      its sparse synthesis matrices once and has zero portal setup time. `synthesis_only_s`
      includes proposal generation in the one-round arms. `cert_eval_s` includes the
-     row-certificate comparisons during polishing and the frozen global verifier, which
-     uses a sparse direct transpose solve for all arms, including `FS_Krylov_0rd`.
+     row-certificate comparisons during polishing and the frozen global verifier's time.
+     The verifier uses the same certification routine across all arms, with a sparse-direct transpose solve.
+     FS-Krylov policy synthesis is LU-free.
   3. **Canonical Scales (`--full`) & Fast Multi-Scale Verification (`--smoke` `< 45s`)**:
      - `--full`: `N ~ 2,593` (6-hub fulfillment, `seeds 7000..7001`), `N ~ 15,604` (`38^3` 3D bottleneck,
        `seeds 5000..5001`), and `N ~ 29,994` (`47^3` 3D bottleneck, `seeds 5000..5001`).
@@ -686,7 +687,7 @@ def compute_crossover_k_star(
     """Exact inclusive break-even crossover regime for the represented timing inputs.
 
     `K_star` is the smallest integer `K >= 1` such that `PQ_total(K) <= Comp_total(K)`
-    when `PQ` is faster per query (or equal per query with lower setup). `K_max` is the
+    when `PQ` is faster per query (or equal per query with equal or lower setup). `K_max` is the
     inclusive upper endpoint of a finite window in which `PQ` is at least as fast.
     """
     pq_setup, pq_query, comp_setup, comp_query = map(
@@ -699,9 +700,9 @@ def compute_crossover_k_star(
     if per_query_saving > 0:
         exact_k = max(1, int(math.ceil(init_excess / per_query_saving)))
         regime = "always_faster" if exact_k == 1 else "overtakes_at_K_star"
-    elif per_query_saving == 0 and init_excess < 0:
+    elif per_query_saving == 0 and init_excess <= 0:
         exact_k = 1
-        regime = "always_faster"
+        regime = "identical_costs" if init_excess == 0 else "always_faster"
     elif per_query_saving < 0 and init_excess <= per_query_saving:
         exact_k_max = int(init_excess // per_query_saving)
         regime = "wins_up_to_K_max"
@@ -980,16 +981,16 @@ def _aggregate_scale(scale_key: str, inst_list: Sequence[Dict[str, Any]]) -> Dic
             pq1["solver_init_s"], pq1["mean_policy_synth_s"], fs1["solver_init_s"], fs1["mean_policy_synth_s"]
         ),
         "pq0_vs_fs_krylov0_certified_policy": compute_crossover_k_star(
-            pq0["solver_init_s"], pq0["mean_policy_solve_s"], kr0["solver_init_s"], kr0["mean_policy_solve_s"]
+            pq0["total_init_s"], pq0["mean_policy_solve_s"], kr0["total_init_s"], kr0["mean_policy_solve_s"]
         ),
         "pq0_vs_direct_splu0_certified_policy": compute_crossover_k_star(
-            pq0["solver_init_s"], pq0["mean_policy_solve_s"], lu0["solver_init_s"], lu0["mean_policy_solve_s"]
+            pq0["total_init_s"], pq0["mean_policy_solve_s"], lu0["total_init_s"], lu0["mean_policy_solve_s"]
         ),
         "pq1_vs_fs1_certified_policy": compute_crossover_k_star(
-            pq1["solver_init_s"], pq1["mean_policy_solve_s"], fs1["solver_init_s"], fs1["mean_policy_solve_s"]
+            pq1["total_init_s"], pq1["mean_policy_solve_s"], fs1["total_init_s"], fs1["mean_policy_solve_s"]
         ),
         "pq0_vs_fs1_confirmation_pairing_full_query": compute_crossover_k_star(
-            pq0["solver_init_s"], pq0["mean_single_query_s"], fs1["solver_init_s"], fs1["mean_single_query_s"]
+            pq0["total_init_s"], pq0["mean_single_query_s"], fs1["total_init_s"], fs1["mean_single_query_s"]
         ),
     }
 
@@ -1194,7 +1195,7 @@ def format_exp6_markdown(summary: Dict[str, Any]) -> str:
         "",
         "The shared statistical fit is timed once per instance. Solver setup includes sparse matrix assembly and, for each PQ arm, independent spectral decomposition and Schur setup. FS arms have zero portal setup time.",
         "",
-        "FS-Krylov synthesis uses zero `splu` calls. Certification evaluation includes the frozen global verifier's sparse direct transpose solve for all arms and any certified acceptance checks of the one-round row-Bellman proposals.",
+        "FS-Krylov policy synthesis is LU-free. The frozen verifier uses the same certification routine across all arms, with a shared sparse-direct backend. Certification time includes its transpose solve and any acceptance checks for one-round row-Bellman proposals.",
         "",
     ]
 
@@ -1221,7 +1222,7 @@ def format_exp6_markdown(summary: Dict[str, Any]) -> str:
             "",
             "### Crossover Query Count `K*(N)` & Multi-Query Speedup Ratios",
             "",
-            "`K*` marks the first strict overtake. `K_max` includes a tie at the upper endpoint of a finite winning window.",
+            "`K*` marks the smallest inclusive break-even query count (`PQ_total(K) <= Comp_total(K)`). `K_max` includes a tie at the upper endpoint of a finite winning window.",
             "",
             "| Pairing | Regime | Exact `K*` | Exact `K_max` | Speedup `K=24` | Speedup `K=100` | Speedup `K=500` | Asymptotic |",
             "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |",

@@ -99,90 +99,64 @@ def test_exp7_zero_oracle_and_zero_suffix_leakage_invariance():
     """Verify calibration & planning are bit-identical when `q_true`/`P_true` are poisoned with NaN,
     and calibration is bit-identical when the inference suffix is scrambled (`F_{T_cal}` measurability).
     """
-    env, sup_true, tasks, _, _, ep_len, traj_seed, amb = exp7._build_env_instance(exp7.FULFILLMENT_ENV, smoke=True)
+    env, sup_true, tasks, r_max, _, ep_len, traj_seed, amb = exp7._build_env_instance(exp7.FULFILLMENT_ENV, smoke=True)
     bundle = exp7.collect_calibration_trajectory_bundle(
         env, total_steps=20_000, cal_frac=0.25, episode_len=ep_len, seed=traj_seed, ambient_reset_prob=amb
     )
     bundle.verify_zero_overlap()
 
-    # Baseline calibration + Track 2A planning
-    cal_ref = exp7.calibrate_structural_hyperparameters_from_prefix(
-        bundle.cal_fit_dataset,
-        bundle.cal_val_dataset,
-        bundle.cal_full_dataset,
-        env.coords,
-        support_track="known_local_support",
-        known_support_csr=sup_true,
-    )
-    scaled_ref = exp7.apply_asymmetric_safety_factor(cal_ref, 1.5)
-    s0, gm = tasks[0]
-    pl_ref = KrigingGreenSPQLPlanner(
-        bundle.suffix_full_dataset,
-        regime=exp7.TRACK_2A,
-        coords=env.coords,
-        known_support_csr=sup_true,
-        n_cost_basis=scaled_ref["n_cost_basis"],
-        B_q=scaled_ref["B_q_hat"],
-        eps_trunc_q=scaled_ref["eps_trunc_q_hat"],
-        B_theta=scaled_ref["B_theta_hat"],
-        eps_logit_inf=scaled_ref["eps_logit_hat"],
-    )
-    res_ref = pl_ref.solve_coarse_spql_policy(s0, gm, include_row_kl_lower=True)
+    def calibrate(track):
+        known = track == exp7.TRACK_2A
+        return exp7.calibrate_structural_hyperparameters_from_prefix(
+            bundle.cal_fit_dataset, bundle.cal_val_dataset, bundle.cal_full_dataset, env.coords,
+            support_track="known_local_support" if known else "unknown_support_local_radius",
+            known_support_csr=sup_true if known else None,
+        )
 
-    # 1. Poison `env.q_true` and `env.P_true` with NaNs in-memory and re-run BOTH Track 2A and Track 2B
-    # (Track 2B uses zero support derived from P_true — only public coords + r_max!)
+    def plan(track, hp):
+        split = bundle.suffix_split_2b
+        known = track == exp7.TRACK_2A
+        planner = KrigingGreenSPQLPlanner(
+            bundle.suffix_full_dataset if known else split.inference_dataset,
+            regime=track, coords=env.coords,
+            known_support_csr=sup_true if known else None,
+            **({} if known else {"r_max": r_max, "split_dataset": split}),
+            n_cost_basis=hp["n_cost_basis"], B_q=hp["B_q_hat"], eps_trunc_q=hp["eps_trunc_q_hat"],
+            B_theta=hp["B_theta_hat"], eps_logit_inf=hp["eps_logit_hat"],
+        )
+        return planner.solve_coarse_spql_policy(*tasks[0], include_row_kl_lower=True)
+
+    cal_2a_ref = calibrate(exp7.TRACK_2A)
+    cal_2b_ref = calibrate(exp7.TRACK_2B)
+    scaled_2a_ref = exp7.apply_asymmetric_safety_factor(cal_2a_ref, 1.5)
+    scaled_2b_ref = exp7.apply_asymmetric_safety_factor(cal_2b_ref, 1.5)
+    plan_2a_ref = plan(exp7.TRACK_2A, scaled_2a_ref)
+    plan_2b_ref = plan(exp7.TRACK_2B, scaled_2b_ref)
+
     env.q_true[:] = np.nan
     env.P_true.data[:] = np.nan
-    cal_poisoned = exp7.calibrate_structural_hyperparameters_from_prefix(
-        bundle.cal_fit_dataset,
-        bundle.cal_val_dataset,
-        bundle.cal_full_dataset,
-        env.coords,
-        support_track="known_local_support",
-        known_support_csr=sup_true,
-    )
-    scaled_poisoned = exp7.apply_asymmetric_safety_factor(cal_poisoned, 1.5)
-    assert scaled_poisoned == scaled_ref
+    cal_2a_poisoned = calibrate(exp7.TRACK_2A)
+    cal_2b_poisoned = calibrate(exp7.TRACK_2B)
+    scaled_2a_poisoned = exp7.apply_asymmetric_safety_factor(cal_2a_poisoned, 1.5)
+    scaled_2b_poisoned = exp7.apply_asymmetric_safety_factor(cal_2b_poisoned, 1.5)
+    assert cal_2a_poisoned == cal_2a_ref
+    assert scaled_2a_poisoned == scaled_2a_ref
+    assert cal_2b_poisoned == cal_2b_ref
+    assert scaled_2b_poisoned == scaled_2b_ref
+    for ref, poisoned in (
+        (plan_2a_ref, plan(exp7.TRACK_2A, scaled_2a_poisoned)),
+        (plan_2b_ref, plan(exp7.TRACK_2B, scaled_2b_poisoned)),
+    ):
+        assert ref["policy_sha256"] and poisoned["policy_sha256"] == ref["policy_sha256"]
+        for key in ("U", "L"):
+            assert float(poisoned[key]).hex() == float(ref[key]).hex()
 
-    cal_2b_poisoned = exp7.calibrate_structural_hyperparameters_from_prefix(
-        bundle.cal_fit_dataset,
-        bundle.cal_val_dataset,
-        bundle.cal_full_dataset,
-        env.coords,
-        support_track="unknown_support_local_radius",
-        known_support_csr=None,
-    )
-    assert all(np.isfinite(float(cal_2b_poisoned[k])) for k in ("B_q_raw", "eps_trunc_q_raw", "B_theta_raw", "eps_logit_raw"))
-
-    pl_poisoned = KrigingGreenSPQLPlanner(
-        bundle.suffix_full_dataset,
-        regime=exp7.TRACK_2A,
-        coords=env.coords,
-        known_support_csr=sup_true,
-        n_cost_basis=scaled_poisoned["n_cost_basis"],
-        B_q=scaled_poisoned["B_q_hat"],
-        eps_trunc_q=scaled_poisoned["eps_trunc_q_hat"],
-        B_theta=scaled_poisoned["B_theta_hat"],
-        eps_logit_inf=scaled_poisoned["eps_logit_hat"],
-    )
-    res_poisoned = pl_poisoned.solve_coarse_spql_policy(s0, gm, include_row_kl_lower=True)
-    assert res_poisoned["policy_sha256"] == res_ref["policy_sha256"]
-    assert res_poisoned["L"] == res_ref["L"]
-    assert res_poisoned["U"] == res_ref["U"]
-
-    # 2. Mutate suffix counts arbitrarily and verify prefix calibration outputs remain bit-for-bit identical
-    bundle.suffix_full_dataset.cost_sums[:] = 999.0
-    bundle.suffix_full_dataset.visit_counts[:] = 12345
-    cal_after_suffix_tamper = exp7.calibrate_structural_hyperparameters_from_prefix(
-        bundle.cal_fit_dataset,
-        bundle.cal_val_dataset,
-        bundle.cal_full_dataset,
-        env.coords,
-        support_track="known_local_support",
-        known_support_csr=sup_true,
-    )
-    for k in ("n_cost_basis_selected", "B_q_raw", "eps_trunc_q_raw", "B_theta_raw", "eps_logit_raw", "prefix_roughness_warning"):
-        assert cal_after_suffix_tamper[k] == cal_ref[k]
+    # Both tracks' raw calibration must also be independent of their inference data.
+    for ds in (bundle.suffix_full_dataset, bundle.suffix_split_2b.inference_dataset, bundle.suffix_split_2b.warmup_dataset):
+        ds.cost_sums[:] = 999.0
+        ds.visit_counts[:] = 12345
+    assert calibrate(exp7.TRACK_2A) == cal_2a_ref
+    assert calibrate(exp7.TRACK_2B) == cal_2b_ref
 
 
 def test_exp7_kappa_keys_round_trip_without_collisions():
@@ -190,6 +164,110 @@ def test_exp7_kappa_keys_round_trip_without_collisions():
     keys = [exp7._kappa_key(kappa) for kappa in kappas]
     assert len(set(keys)) == len(kappas)
     assert tuple(float(key.removeprefix("kappa_")) for key in keys) == kappas
+
+
+def test_exp7_post_seal_status_distinguishes_fallback_and_active_premises():
+    counts = {"oracle_pass_count": 1, "zero_slack_violations": 0, "undecided_checks": 0}
+    task = {"L": 1.0, "U": 2.0, "W": 1.0, "deployed_sha256": "a" * 64, **counts}
+    mode = {"tasks": [task], "summary": {"n_tasks": 1, "mean_W": 1.0, **counts}}
+    arm = {
+        **counts, "oracle_pass_count": 2, "coarse_spql": mode, "full_res": mode,
+        "arm_id": "cal_2b_kappa_1.5", "calibrated_hyperparameters": {"kappa_safe": 1.5},
+        "regime": exp7.TRACK_2B, "cost_gof_passed": True, "cost_gof_fallback": False,
+        "trans_gof_passed": True, "trans_gof_fallback": False,
+        "post_seal_witnesses": {"cost_contract": {"passed": True}, "transition_contract": {"passed": True}},
+    }
+    assert exp7._post_seal_status(arm, 1) == "assumption_verified_structural"
+    arm["post_seal_witnesses"]["cost_contract"]["passed"] = False
+    assert exp7._post_seal_status(arm, 1) == "empirical_unverified_premises"
+    arm.update(cost_gof_passed=False, cost_gof_fallback=True)
+    assert exp7._post_seal_status(arm, 1) == "verified_fallback"
+    arm["post_seal_witnesses"]["transition_contract"]["passed"] = False
+    assert exp7._post_seal_status(arm, 1) == "execution_incomplete"
+    arm.update(trans_gof_passed=False, trans_gof_fallback=True)
+    assert exp7._post_seal_status(arm, 1) == "verified_fallback"
+    for key in ("zero_slack_violations", "undecided_checks"):
+        assert exp7._post_seal_status({**arm, key: 1}, 1) == "invalid_bound_detected"
+    assert exp7._post_seal_status({**arm, "regime": exp7.TABULAR_RADIUS}, 1) == "execution_incomplete"
+    assert exp7._post_seal_status({}, 1) == "execution_incomplete"
+    assert exp7._post_seal_status(arm, 2) == "execution_incomplete"
+    assert exp7._post_seal_status({**arm, "full_res": {}}, 1) == "execution_incomplete"
+    assert exp7._post_seal_status({**arm, "post_seal_witnesses": {}}, 1) == "execution_incomplete"
+
+
+def test_exp7_full_roster_counts_missing_outputs(monkeypatch, tmp_path):
+    # Simulate a missing prefix result for every stream, including their dependent arms.
+    monkeypatch.setattr(exp7, "_evaluate_prefix_calibration_job", lambda job: None)
+    assert exp7.main(["--full", "--out-dir", str(tmp_path), "--workers", "1"]) == 1
+    report = json.loads((tmp_path / "exp7_nonoracle_calibration.json").read_text())
+    assert report["n_logging_streams"] == 12
+    for ek, first in ((exp7.SMOOTH_3D_ENV, 5300), (exp7.FULFILLMENT_ENV, 7400), (exp7.CLIFF_ENV, 9200)):
+        assert set(report["environments"][ek]["logging_streams"]) == {str(first + i) for i in range(4)}
+    assert report["status_counts"]["execution_incomplete"] == report["total_arm_jobs"] == 132
+    assert report["all_verified"] is False
+    assert report["calibrated_pass_rates_by_kappa"]["kappa_1.5"]["empirical_witness_pass_rate"] is None
+
+
+def test_exp7_cli_independent_logging_streams(tmp_path):
+    env = exp7.CLIFF_ENV
+    args = ["--smoke", "--out-dir", str(tmp_path), "--envs", env, "--kappas", "1.5",
+            "--logging-seeds-per-env", "2", "--workers", "4"]
+    assert exp7.main(args) == 0
+    report = json.loads((tmp_path / "exp7_nonoracle_calibration.json").read_text())
+    group = report["environments"][env]
+    streams = [group["logging_streams"][str(seed)] for seed in (9200, 9201)]
+    key = exp7._kappa_key(1.5)
+    checkpoints = tmp_path / "checkpoints_exp7"
+    assert len(list(checkpoints.glob("*.json"))) == 16
+    assert streams[0]["dataset_digests"]["total_dataset_sha256"] != streams[1]["dataset_digests"]["total_dataset_sha256"]
+    def records(stream):
+        pair = stream["calibrated_by_kappa"][key]
+        return [stream, *stream["references"].values(), pair[exp7.TRACK_2A], pair[exp7.TRACK_2B]]
+
+    for first, second in zip(records(streams[0]), records(streams[1])):
+        assert first["job_spec_sha256"] != second["job_spec_sha256"]
+        for rec, seed in ((first, 9200), (second, 9201)):
+            assert rec["logging_seed"] == seed
+            assert f"logging_{seed}" in rec["job_id"]
+            checkpoint = json.loads((checkpoints / (rec["job_id"] + ".json")).read_text())
+            assert checkpoint["logging_seed"] == seed and checkpoint["dataset_digests"] == rec["dataset_digests"]
+        other_seed_binding = {k: second[k] for k in ("job_id", "logging_seed", "job_spec_sha256", "dataset_digests")}
+        assert exp7._load_matching_checkpoint(checkpoints / (first["job_id"] + ".json"), other_seed_binding) is None
+    metrics = group["calibrated_pass_rates_by_kappa"][key]
+    assert metrics["n_logging_streams"] == 2
+    widths = [np.mean([row["calibrated_by_kappa"][key][tr]["coarse_spql"]["summary"]["mean_W"]
+                       for tr in (exp7.TRACK_2A, exp7.TRACK_2B)]) for row in streams]
+    assert metrics["mean_coarse_W"] == pytest.approx(np.mean(widths))
+    assert metrics["mean_coarse_W_std"] == pytest.approx(np.std(widths, ddof=1))
+    assert metrics["fallback_rate"] == 1 and metrics["fallback_rate_std"] == 0
+
+
+def test_exp5_cli_independent_logging_streams(tmp_path, monkeypatch):
+    # Retain nested budgets and a matched pair of arms on two actual streams.
+    monkeypatch.setattr(exp5, "FULFILLMENT_CONFIGS", exp5.FULFILLMENT_CONFIGS[:2])
+    monkeypatch.setattr(exp5, "SMOKE_T_FULFILLMENT", (12_000, 16_000))
+    args = ["--smoke", "--out-dir", str(tmp_path), "--domains", exp5.FULFILLMENT_DOMAIN,
+            "--logging-seeds-per-domain", "2", "--workers", "4"]
+    assert exp5.main(args) == 0
+    report = json.loads((tmp_path / "exp5_sample_scaling.json").read_text())
+    domain = report["domains"][exp5.FULFILLMENT_DOMAIN]
+    assert domain["logging_seeds"] == [7400, 7401]
+    assert report["n_logging_streams"] == domain["n_logging_streams"] == 2
+    checkpoints = tmp_path / "checkpoints_exp5"
+    assert len(list(checkpoints.glob("*.json"))) == report["total_jobs"] == 8
+    for cfg in domain["configs"].values():
+        for t in ("12000", "16000"):
+            traces = cfg["by_logging_seed"]
+            rows = [traces[str(seed)]["by_T"][t] for seed in domain["logging_seeds"]]
+            assert rows[0]["full_dataset_sha256"] != rows[1]["full_dataset_sha256"]
+            assert rows[0]["job_spec_sha256"] != rows[1]["job_spec_sha256"]
+            for rec, seed in zip(rows, domain["logging_seeds"]):
+                assert rec["logging_seed"] == seed
+                assert f"logging_{seed}" in rec["job_id"] and (checkpoints / (rec["job_id"] + ".json")).is_file()
+            for mode in ("coarse_spql", "full_res"):
+                assert cfg["stream_means_by_T"][t][mode]["summary"]["mean_W"] == np.mean(
+                    [rec[mode]["summary"]["mean_W"] for rec in rows]
+                )
 
 
 def test_exp5_smoke_cli_zero_slack_and_checkpoint_resume(tmp_path: Path):
@@ -259,6 +337,10 @@ def test_exp7_smoke_cli_witnesses_cliff_fallback_and_resume(tmp_path: Path):
     assert summary["zero_slack_violations"] == 0
     assert summary["undecided_checks"] == 0
     assert summary["all_zero_slack_verified"] is True
+    assert summary["all_verified"] is True
+    assert summary["n_logging_streams"] == 3
+    assert sum(summary["status_counts"].values()) == summary["total_arm_jobs"]
+    assert all(key in md_path.read_text() for key in exp7.ARM_STATUSES)
     assert tuple(summary["kappas"]) == exp7.DEFAULT_KAPPAS == (1.25, 1.50, 2.00)
     assert summary["calibration_guarantee_scope"] == (
         "empirical_prefix_heuristic_conditional_on_calibrated_prior_plus_gof_guard"
@@ -272,6 +354,7 @@ def test_exp7_smoke_cli_witnesses_cliff_fallback_and_resume(tmp_path: Path):
         for kappa in exp7.DEFAULT_KAPPAS:
             arms = ed["calibrated_by_kappa"][exp7._kappa_key(kappa)]
             t2a = arms[exp7.TRACK_2A]
+            assert all(arms[track]["status"] == "assumption_verified_structural" for track in (exp7.TRACK_2A, exp7.TRACK_2B))
             assert t2a["cost_gof_fallback"] is False
             assert t2a["trans_gof_fallback"] is False
             assert t2a["post_seal_witnesses"]["cost_contract"]["passed"] is True
@@ -296,6 +379,7 @@ def test_exp7_smoke_cli_witnesses_cliff_fallback_and_resume(tmp_path: Path):
         assert arms["pass_rates"]["zero_slack_oracle_pass_rate"] == 1.0
         for tr_key in (exp7.TRACK_2A, exp7.TRACK_2B):
             td = arms[tr_key]
+            assert td["status"] == "verified_fallback"
             assert td["cost_gof_fallback"] is True
             assert td["trans_gof_fallback"] is True
             assert td["coarse_spql"]["summary"]["zero_slack_violations"] == 0
@@ -303,7 +387,7 @@ def test_exp7_smoke_cli_witnesses_cliff_fallback_and_resume(tmp_path: Path):
 
     # Tamper with both checkpoint phases and each kind of arm provenance.
     checkpoint_dir = out_dir / "checkpoints_exp7"
-    prefix_file = checkpoint_dir / f"prefix__{exp7.CLIFF_ENV}.json"
+    prefix_file = checkpoint_dir / f"prefix__{exp7.CLIFF_ENV}__logging_9200.json"
     prefix_checkpoint = json.loads(prefix_file.read_text(encoding="utf-8"))
     changed_prefix_checkpoint = {**prefix_checkpoint, "source_sha256": "stale"}
     prefix_file.write_text(json.dumps(changed_prefix_checkpoint), encoding="utf-8")
@@ -320,9 +404,18 @@ def test_exp7_smoke_cli_witnesses_cliff_fallback_and_resume(tmp_path: Path):
         fields[field_path[-1]] = "stale"
         path.write_text(json.dumps(cached), encoding="utf-8")
 
+    # Keep the same clean oracle counts. A failed positive-target witness must change the exit.
+    for kap in (1.25, 1.50):
+        path = checkpoint_dir / f"arm__{exp7.SMOOTH_3D_ENV}__logging_5300__cal_2b_{exp7._kappa_key(kap)}.json"
+        cached = json.loads(path.read_text())
+        cached["post_seal_witnesses"]["transition_contract"]["passed"] = False
+        path.write_text(json.dumps(cached))
     rc2 = exp7.main(["--smoke", "--out-dir", str(out_dir), "--workers", "8"])
-    assert rc2 == 0
+    assert rc2 == 1
     summary2 = json.loads(json_path.read_text(encoding="utf-8"))
+    assert summary2["all_zero_slack_verified"] and not summary2["all_verified"]
+    assert summary2["status_counts"]["empirical_unverified_premises"] >= 2
+    assert summary2["calibration_target_failures"] == [f"arm__{exp7.SMOOTH_3D_ENV}__logging_5300__cal_2b_kappa_1.5"]
     assert summary2["total_arm_jobs"] == 33
     assert summary2["resumed_arm_jobs_from_checkpoint"] == summary2["total_arm_jobs"] - len(digest_paths)
     assert summary2["environments"][exp7.CLIFF_ENV]["loaded_from_checkpoint"] is False
