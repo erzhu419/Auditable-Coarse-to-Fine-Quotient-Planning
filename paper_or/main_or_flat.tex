@@ -1,0 +1,1081 @@
+\documentclass[11pt,letterpaper]{article}
+
+% =============================================================================
+% INFORMS Operations Research Style Preamble (11pt Times, 1-in margins, 1.5x)
+% =============================================================================
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amsthm}
+\usepackage{newtxtext,newtxmath}
+\usepackage{microtype}
+\usepackage{setspace}
+\onehalfspacing
+
+\usepackage{mathtools}
+\usepackage{bm}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,calc,backgrounds}
+
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[authoryear,round,semicolon]{natbib}
+\usepackage[colorlinks=true,linkcolor=blue!55!black,citecolor=blue!55!black,urlcolor=blue!55!black]{hyperref}
+\usepackage[nameinlink,noabbrev]{cleveref}
+\usepackage{enumitem}
+
+% Clean INFORMS-style headers & theorem environments
+\theoremstyle{plain}
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+\newtheorem{corollary}{Corollary}
+
+\theoremstyle{definition}
+\newtheorem{assumption}{Assumption}
+\newtheorem{definition}{Definition}
+\newtheorem{example}{Example}
+
+\crefname{assumption}{Assumption}{Assumptions}
+\Crefname{assumption}{Assumption}{Assumptions}
+\crefname{remark}{Remark}{Remarks}
+\Crefname{remark}{Remark}{Remarks}
+
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}
+
+% Canonical single-meaning macros
+\newcommand{\Sspace}{\mathcal{S}}
+\newcommand{\Xext}{\mathcal{X}_G}
+\newcommand{\Eport}{E_\Gamma}
+\newcommand{\DKL}{D_{\mathrm{KL}}}
+\newcommand{\Uq}{\mathcal{U}_{q,T}}
+\newcommand{\UP}{\mathcal{U}_{P,T}}
+\newcommand{\Uglob}{U_{\mathrm{global}}}
+\newcommand{\Urow}{U_{\mathrm{row}}}
+\newcommand{\Lpoly}{L_{\mathrm{poly}}}
+\newcommand{\Lrow}{L_{\mathrm{row}}}
+\newcommand{\gprior}{\gamma_{\mathrm{prior}}}
+\newcommand{\onevec}{\mathbf{1}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\Prob}{\mathbb{P}}
+\newcommand{\norm}[1]{\left\|#1\right\|}
+\newcommand{\abs}[1]{\left|#1\right|}
+\newcommand{\inner}[2]{\left\langle #1, #2 \right\rangle}
+
+% Compact math/table spacing and clean float placement (prevents end-of-doc float queuing)
+\setlength{\parskip}{1.5pt}
+\renewcommand{\topfraction}{0.88}
+\renewcommand{\bottomfraction}{0.85}
+\renewcommand{\textfraction}{0.10}
+\renewcommand{\floatpagefraction}{0.65}
+\allowdisplaybreaks
+
+\title{\textbf{Non-Rectangular Statistical Certification and Spectral-Portal Quotient Planning for KL-Regularized Stochastic Shortest Paths}}
+
+\author{Anonymous Authors}
+
+\date{\today}
+
+\begin{document}
+\maketitle
+\thispagestyle{empty}
+
+\begin{abstract}
+\noindent
+We study data-driven multi-query planning in large directly controlled Kullback--Leibler (KL)-regularized stochastic shortest paths, answering unseen target queries from finite trajectory logs with certified two-sided value bounds. Existing methods face a rectangularity--scalability trade-off: certainty equivalence underestimates deployed cost, row-rectangular robust dynamic programming compounds per-state ambiguity, general non-rectangular evaluation is strongly NP-hard, and orthogonal low-rank abstractions break positivity. We propose two coupled constructions: (i) a cone-positive spectral-portal quotient operator with binary Partition-of-Unity conservation and monotone envelopes; and (ii) non-rectangular Kriging--Green ambiguity sets combining kernel cost bands, B\"ohning--Ville transition ellipsoids, fixed-prefix conditional independence of irrelevant alternatives, and goodness-of-fit fallback. Exploiting parameter-independent transient occupancy under direct KL control, we derive closed-form global upper certificates for unconstrained and constrained operational policies alongside polymatroid and active-subspace coupled lower bounds. Across eight three-dimensional bottleneck networks ($192$ queries), our portal-quotient planner cuts certified width by $81.05\%$ equal-weight ($81.07\%$ pooled) over tabular robust dynamic programming, while same-policy occupancy coupling cuts upper bounds by $37.04\%$ versus structural row projection. Extensions across six-hub fulfillment ($65.0\%$ tighter), public Sioux Falls routing ($51.3\%$ tighter), multi-resolution sample scaling ($23.4\text{--}23.5\%$ of optimal cost), crossover through $30{,}000$ states, and zero-oracle calibration achieve zero violations across $333{,}184$ oracle checks.
+\end{abstract}
+
+\medskip
+\noindent\textbf{Manuscript Category:} Lengthy Manuscript (within the 40-page limit excluding References).
+
+\smallskip
+\noindent\textbf{Area of Review:} Optimization / Stochastic Models.
+
+\smallskip
+\noindent\textbf{Subject Classifications:} Dynamic programming/optimal control: Markov, finite state; Programming: robust optimization; Probability: stochastic model applications.
+
+\smallskip
+\noindent\textbf{Keywords:} robust Markov decision processes; non-rectangular ambiguity sets; stochastic shortest paths; KL-regularized control; Schur complement; time-uniform confidence sequences; occupancy duality.
+
+\smallskip
+\noindent\textbf{Electronic Companion:} Proofs, finite-precision verification protocol, experimental specification, and extended tables appear in \texttt{EC.1}--\texttt{EC.6}.
+
+\newpage
+
+% =============================================================================
+% Main Text Sections (Target: <= 30 pages excluding References)
+% =============================================================================
+% --- BEGIN sections/sec1_introduction.tex ---
+\section{Introduction}
+\label{sec:intro}
+
+Sequential stochastic control problems arising in multi-hub order fulfillment, congested service networks, and autonomous navigation share two demanding operational requirements. First, the decision maker rarely solves a single static routing problem; instead, the system must answer streams of previously unseen origin--destination or target-set queries over a shared underlying stochastic network containing tens of thousands of states. Second, transition dynamics and state-holding costs are estimated from a finite historical trajectory log rather than known exactly, so deploying an uncertified policy exposes the operator to severe cost overruns. For every queried start state and target set, the planner should synthesize a proper control policy together with a rigorous two-sided finite-sample value certificate bracketing both the unknown true optimal cost-to-go and the true expected cost of the deployed policy, while keeping the certified interval width as narrow as the available data allow.
+
+\subsection{The Rectangularity--Scalability Dilemma}
+\label{sec:intro-dilemma}
+
+Delivering tight, auditable value certificates at scale exposes a sharp structural tension across robust dynamic programming, finite-sample statistical inference, and state aggregation.
+
+On the statistical side, ignoring estimation error via plug-in certainty equivalence (\texttt{Plug-In CE}) is systematically unsafe. Because optimal value functions are concave in holding costs, Jensen's inequality induces a downward bias in plug-in cost estimates, while transition estimation errors and missed support edges on multi-path stochastic shortest path (SSP) networks can cause plug-in policies to underestimate their own realized cost severely. Conversely, the classical remedy in operations research—robust Markov decision processes (RMDPs) with state-action-rectangular or state-rectangular ambiguity sets \citep{NilimElGhaoui2005,Iyengar2005,WiesemannKuhnRustem2013}—suffers from acute multi-step over-conservatism when calibrated from finite trajectory data. In their foundational analysis of log-likelihood uncertainty, \citet[Section~5.1 and Appendix~D]{NilimElGhaoui2005} began from a joint log-likelihood constraint coupled across rows for a fixed control matrix, projected it onto independent state-action rows (the row-wise analogue in one-row-per-state control models) to preserve dynamic programming tractability, and calibrated radii via asymptotic chi-square approximations. On sparse multi-chamber SSPs with roughly fifteen thousand states and under half a million logged transitions (for instance, a median of twenty-nine visits per visited state and median Krichevsky--Trofimov row radii near 0.76--0.77 nats in our three-dimensional diagnostic cohort in \Cref{sec:exp-spatial}), treating each state as an independent statistical urn allows a row-rectangular adversary to perturb the environment independently at every visited state, inflating certified upper bounds nearly tenfold above true optimal costs. Moreover, imposing row-sum simplex normalization onto entrywise tabular intervals brought negligible relief (below 0.00195\% for full-resolution and 0.00037\% for coarse-resolution pessimistic planners under an observed-support comparator in that cohort), consistent with the theoretical mechanism that goal-directed policies assign small probability to reverse edges that can absorb nearly all probability slack with little divergence penalty.
+
+Breaking rectangularity directly is difficult: \citet[Section~2.3, Theorem~2.6]{WiesemannKuhnRustem2013} proved that even policy evaluation in general non-rectangular RMDPs is strongly NP-hard, while also analyzing data-driven confidence regions and conservative tractable relaxations. Tractable non-rectangular formulations—such as \emph{k}-rectangular uncertainty, which bounds the number of distinct conditional projections and achieves tractability in an augmented-state representation \citep{MannorMebelXu2016}, or \emph{r}-rectangular factor models with fixed loadings over simplex factor sets \citep{GoyalGrandClement2023}—address distinct structural classes and do not directly evaluate smooth log-linear parameter ellipsoids estimated from sequential trajectories with unknown local adjacency.
+
+On the computational side, repeatedly solving full-state robust Bellman equations across streams of unseen targets becomes costly as network size grows. Yet generic state aggregation introduces its own failure modes: collapsing multi-channel bottleneck interfaces into rank-one options causes nonvanishing aliasing regret, whereas sign-changing orthogonal spectral reductions (such as truncated singular value decompositions) can produce negative matrix entries, breaking cone positivity and destroying monotone value envelopes.
+
+\subsection{Scope, Architecture, and Main Contributions}
+\label{sec:intro-contributions}
+
+We resolve this rectangularity--scalability trade-off for \emph{directly controlled Kullback--Leibler (KL)-regularized stochastic shortest path} (KL-SSP) problems \citep{Todorov2006,Todorov2009PNAS}, rooted in continuous path-integral control \citep{Kappen2005}. In this model class, the decision maker directly selects a controlled transition distribution at each transient state, paying a positive state-holding cost plus a KL divergence penalty relative to an unknown passive Markov kernel. Two structural properties of directly controlled KL-SSPs—the Cole--Hopf M-matrix linearization of optimal control and the invariance of any fixed policy's transient occupancy measure to the unknown passive kernel—enable a unified two-stage architecture: \emph{cone-positive portal quotients generate candidate policies rapidly, while shared-parameter uncertainty sets and occupancy-based relaxations certify them}.
+
+Our contributions organize around three methodological components and a comprehensive computational evaluation:
+
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Cone-Positive Spectral-Portal Quotient Construction (\Cref{sec:portal}).}
+  Eliminating interior zones separated by a vertex separator via portal-block preconditioning yields a seam-free, entrywise nonnegative, strictly sub-Markov portal operator that preserves cone positivity across all nonempty target sets (including targets intersecting the separator). Pairing it with binary Fiedler Partition-of-Unity refinement halves child interior right-hand-side solves when parent responses are cached (\Cref{thm:pou-conservation}), while row-coupled block Bellman operators with one-step smoothing guarantee monotone nested-cut tightening and proper full-state policy lifting (\Cref{thm:monotone-cuts}).
+
+  \item \textbf{Non-Rectangular Kriging--Green Ambiguity Sets and Fallback Safeguards (\Cref{sec:ambiguity}).}
+  Under predictable sequential logging, we construct time-uniform coupled cost and transition confidence sets without asymptotic chi-square or Laplace approximations: a self-normalized kernel/Nystr\"om ridge cost band intersected with continuous Krichevsky--Trofimov betting intervals (\Cref{thm:cost-band}), and a log-linear transition ellipsoid certified via Ville's inequality on a Gaussian Bayes-mixture supermartingale dominated by \citet{Bohning1992}'s global Hessian bound (\Cref{thm:trans-ellipsoid}). Under unknown local adjacency, a predeclared fixed-prefix split freezes prefix neighborhoods and exploits conditional independence of irrelevant alternatives alongside a summable-budget binomial escape sequence (\Cref{thm:prefix-iia}). Componentwise goodness-of-fit diagnostics guard against structural misspecification via certified tabular fallback (\Cref{prop:gof-fallback}), and a zero-oracle prefix/suffix calibration prescription operationalizes prior selection without ground-truth tuning.
+
+  \item \textbf{Global Occupancy Upper Certificates, Constrained-Policy Evaluation, and Coupled Lower Bounds (\Cref{sec:duality}).}
+  Exploiting parameter-independent transient occupancy under direct KL control, we derive a closed-form convex-majorant global upper relaxation over shared parameters (\Cref{thm:global-occupancy}) that certifies both unconstrained candidates and arbitrary feasible constrained operational policies without re-solving a constrained robust DP (\Cref{prop:constrained-ops}). On the optimistic side, we combine Rado--Edmonds polymatroid water-filling with multi-step row-KL policy iteration (\Cref{thm:lower-bound}), and further establish pairwise row-intersection and active-subspace polytope lower certification (\Cref{prop:coupled-lower}), exposing the computational and spectral asymmetry between fixed-policy upper evaluation and policy-universal lower bounds (\Cref{alg:pq-kg}, \Cref{cor:ieee-cert}).
+
+  \item \textbf{Controlled Computational Validation Across Scale, Topology, and Calibration (\Cref{sec:computational}).}
+  Across eight independent three-dimensional bottleneck networks (roughly fifteen thousand states, 192 unseen queries), our primary known-adjacency portal-quotient planner reduces certified width by 81.05\% equal-weight (81.07\% pooled) over matched tabular robust dynamic programming (all eight networks below 0.50, exact sign-test probability 1/256), while same-policy global occupancy coupling alone cuts upper bounds by 37.04\% relative to structural row projection; standalone structural row-rectangular planning confirms that coupling delivers an additional 13.5\%--25.9\% width reduction and substantial deployed-cost savings on matched candidate pools. Beyond synthetic 3D and stylized six-hub fulfillment networks (65.0\% width reduction), we demonstrate constrained operational policy certification (22.4\%--47.1\% overestimation reduction where tabular bounds diverge), transfer to the public twenty-four-node Sioux Falls transportation network lifted to 2,498 stochastic congestion states (51.3\% width reduction), multi-resolution sample-size scaling up to five million transitions (shrinking fulfillment widths to 23.4\%--23.5\% of optimal cost with realized regret near 0.002), exact single-threaded multi-query crossover frontiers up to thirty thousand states (documenting 27.8\% sparse-factor memory savings, break-even against fresh direct sparse-LU, and upper certification as the dominant remaining runtime share), and zero-oracle calibration across twelve fresh confirmation streams—all verified with zero violations.
+\end{enumerate}
+
+\Cref{tab:positioning} (collected after References) positions our framework against representative robust MDP and offline SSP literature, and \Cref{fig:framework} in \Cref{sec:portal} summarizes the two coupled methodological stages. The remainder of the paper formulates the problem and three structural failure modes (\Cref{sec:problem}), develops the portal quotient (\Cref{sec:portal}), Kriging--Green ambiguity sets (\Cref{sec:ambiguity}), and certification duality (\Cref{sec:duality}), presents the computational study (\Cref{sec:computational}), and concludes with operational insights and scope boundaries (\Cref{sec:conclusion}); Electronic Companion~\texttt{EC.1}--\texttt{EC.6} (prefaced by symbol quick-reference Table~\texttt{EC.0}) provides complete proofs, finite-precision verification details, experimental specifications, and extended tables.
+
+\subsection{Related Literature}
+\label{sec:intro-lit}
+
+Our work connects four active research streams in operations research and stochastic control.
+
+\paragraph{Non-Rectangular and Data-Driven Robust MDPs.}
+Following early imprecise-probability models \citep{SatiaLave1973,WhiteEldeib1994}, modern robust dynamic programming was established by \citet{NilimElGhaoui2005} and \citet{Iyengar2005} under state-action-rectangular uncertainty and extended to state-rectangular sets by \citet{WiesemannKuhnRustem2013}, who proved strong NP-hardness of general non-rectangular policy evaluation while studying observation-based confidence sets and conservative relaxations. \citet{DelageMannor2010} studied percentile criteria under parameter uncertainty, and \citet{BertsimasSim2004} articulated the price of robustness under budgeted uncertainty. To curb independent-row conservatism, \citet{MannorMebelXu2016} introduced \emph{k}-rectangularity—bounding the number of distinct conditional projections, with budgeted sets as a canonical example—and established tractability in an augmented state space, while \citet{GoyalGrandClement2023} studied \emph{r}-rectangular models with fixed loadings and a product of factor uncertainty sets contained in simplices. Recent work explores average and Blackwell criteria \citep{GrandClementPetrikVieille2026}, scalable first-order primal-dual solvers \citep{GrandClementKroer2021}, frequency-regularized reward-robust MDPs \citep{GadotDerman2024}, entropy-regularized non-rectangular duals \citep{Satheesh2026NonRect}, and parametric MDPs with coupled confidence regions \citep{Schnitzer2026Parametric}. Our work targets a complementary niche: log-linear exponential-family passive kernels coupled across all states by a shared drift parameter (including unknown local adjacency via fixed-prefix conditional independence of irrelevant alternatives), where direct KL transition control makes the policy occupancy measure parameter-independent and enables closed-form convex-majorant global upper certification without state-space lifting.
+
+\paragraph{Time-Uniform Statistical Certification and Offline SSPs.}
+Finite-sample learning guarantees for finite state-action SSPs have been established in online regret \citep{Cohen2020SSP} and offline pessimistic value iteration \citep{Yin2022OfflineSSP}, alongside generative-model robust-MDP sample complexity \citep{YangZhangZhang2022,Shi2023CuriousPrice}, robust offline reinforcement learning under partial coverage \citep{Blanchet2023DoublePessimism}, and pessimistic offline reinforcement learning with linear-MDP minimax guarantees \citep{JinYangWang2025}. Whereas fixed-sample inequalities fail under arbitrary stopping or adaptive sampling outside their sampling assumptions, martingale confidence sequences \citep{HowardRamdas2021,WaudbySmithRamdas2024,OrabonaJun2024} and self-normalized kernel/linear ellipsoids \citep{AbbasiYadkori2011,ChowdhuryGopalan2017} remain valid uniformly across stopping times. For multinomial log-likelihoods, classical calibration relies on asymptotic chi-square approximations \citep{NilimElGhaoui2005}. Combining \citet{Bohning1992}'s exact global Hessian upper bound with Ville's inequality over a Gaussian prior mixture yields strictly nonasymptotic, time-uniform confidence ellipsoids, paired with a summable-budget spending rule over exact binomial inversions \citep{ClopperPearson1934} to bound unobserved escape mass.
+
+\paragraph{State Aggregation, Domain Decomposition, and Quotient Bounds.}
+Classical SSP properness \citep{BertsekasTsitsiklis1991,Puterman1994} and nonnegative M-matrix theory \citep{BermanPlemmons1994} underpin state-aggregation bounds in approximate dynamic programming \citep{TsitsiklisVanRoy1996,GivanDeanGreig2003,VanRoy2006,LiBertsekas2025}. Within linearly-solvable MDPs, \citet{Todorov2009Compositionality} established compositionality across terminal costs and \citet{InfanteJonssonGomez2022} developed hierarchical exit-state decomposition and learning. We bridge these ideas with numerical Schur-complement condensation: portal-block preconditioning yields a sub-Markov, order-preserving portal operator whose binary Partition-of-Unity tree and row-coupled block Bellman operators deliver monotone two-sided bounds under unknown dynamics.
+
+\paragraph{KL-Regularized Control, Divergence Duals, and Polymatroid Optimization.}
+Continuous path-integral control \citep{Kappen2005} and discrete KL-regularized control \citep{Todorov2006,Todorov2009PNAS,GeistScherrerPietquin2019} connect naturally to divergence-based robust optimization \citep{BenTal2013}. Our two-sided certification exposes an asymmetric structure in directly controlled KL-SSPs: parameter-independent occupancy enables a closed-form convex-majorant global upper relaxation over shared parameters, whereas box-simplex constraints with an aggregate escape cap induce a submodular polymatroid inner problem on the optimistic lower side, solved via \citet{Edmonds1970}'s greedy water-filling algorithm and checked against rounding error via outward residual enclosures \citep{Higham2002}.
+
+% --- END sections/sec1_introduction.tex ---
+
+% --- BEGIN sections/sec2_problem_and_failures.tex ---
+\section{Problem Formulation and Structural Failure Modes}
+\label{sec:problem}
+
+\paragraph{Notation.}
+For a finite set $\mathcal{A}$, $\Delta(\mathcal{A})$ denotes the probability simplex on $\mathcal{A}$, $\onevec_{\mathcal{A}}$ the all-ones vector, and $e_i$ the $i$-th standard basis vector. Vector and matrix inequalities ($u \le v$, $A \ge 0$) hold componentwise. For a square matrix $M$, $\rho(M)$ denotes its spectral radius and $\norm{M}_\infty = \max_i \sum_j \abs{M_{ij}}$. Positive semidefinite order is written $A \succeq B$, and $\norm{x}_A := \sqrt{x^\top A x}$ for $A \succ 0$. Throughout, $\lambda > 0$ denotes the KL control temperature, $\beta_i := e^{-q_i/\lambda} \in (0,1)$ the survival weight, $\mathcal{U}$ statistical ambiguity sets, and $\nu^\pi$ the transient occupancy vector.
+
+\subsection{Multi-Query KL-Regularized Stochastic Shortest Paths}
+\label{sec:problem-model}
+
+Consider a finite state space $\Sspace = \{1, \dots, N\}$ equipped with an unknown passive Markov transition kernel $P^* = (p^*_{ij})_{i,j \in \Sspace}$ ($P^* \onevec = \onevec$, $p^*_{ij} \ge 0$) with per-state support $S^*(i) := \{j \in \Sspace : p^*_{ij} > 0\}$, and an unknown strictly positive state-cost vector $q^* \in [q_{\min}, q_{\max}]^N$ with known bounds $0 < q_{\min} \le q_{\max} < \infty$. A decision maker faces a sequence of unseen \emph{target queries}, each specified by an initial state $s_0 \in \Sspace$ and a non-empty absorbing target set $G \subset \Sspace$ carrying terminal cost $\phi_{\mathrm{goal}} \in \R$ (without loss of generality, $\phi_{\mathrm{goal}} = 0$ by shifting costs). Let $\Xext := \Sspace \setminus G$ denote the transient exterior (if $s_0 \in G$ or $\Xext = \emptyset$, the value is identically zero).
+
+Following \citet{Todorov2006,Todorov2009PNAS} (with continuous-control antecedents in \citealt{Kappen2005}), we study the \emph{directly controlled} KL-regularized SSP: at each transient state $i \in \Xext$, a stationary Markov policy $\pi$ selects a controlled transition distribution $\pi_i \in \Delta(\Sspace)$ absolutely continuous with respect to $p^*_i$ ($\mathrm{supp}(\pi_i) \subseteq S^*(i)$), incurring the single-stage KL-regularized cost
+\begin{equation}
+  c_i(\pi_i; p^*_i, q^*_i) \;:=\; q^*_i \;+\; \lambda\,\DKL(\pi_i \,\|\, p^*_i),
+  \qquad
+  \DKL(\pi_i \,\|\, p^*_i) \;:=\; \sum_{j \in S^*(i)} \pi_{ij} \log \frac{\pi_{ij}}{p^*_{ij}},
+  \label{eq:stage-cost}
+\end{equation}
+where $\lambda > 0$ is the KL control temperature governing the trade-off between holding/congestion cost and deviation from passive dynamics. Let $\tau_G := \inf\{t \ge 0 : X_t \in G\}$ be the hitting time of $G$. Following \citet{BertsekasTsitsiklis1991}, a policy $\pi$ is \emph{proper} for $G$ from $s_0$ if $\Prob^\pi_{s_0}(\tau_G < \infty) = 1$, and globally proper on $\Xext$ if $\Prob^\pi_i(\tau_G < \infty) = 1$ for all $i \in \Xext$, equivalently $\rho(\Pi_{\Xext\Xext}) < 1$, where $\Pi$ is the transition matrix with rows $\pi_i$. On its reachable transient domain $\mathcal{R}^\pi(s_0) \subseteq \Xext$ (where $\rho(\Pi_{\mathcal{R}^\pi \mathcal{R}^\pi}) < 1$), the exact closed-loop expected cost-to-go is
+\begin{equation}
+  J^\pi(s_0; G) \;:=\; \E^\pi_{s_0}\!\left[\sum_{t=0}^{\tau_G - 1} c_{X_t}\!\left(\pi_{X_t}; p^*_{X_t}, q^*_{X_t}\right)\right]
+  \;=\; e_{s_0}^\top \bigl(I - \Pi_{\mathcal{R}^\pi \mathcal{R}^\pi}\bigr)^{-1} c^\pi_{\mathcal{R}^\pi}(P^*, q^*)
+  \;=\; \inner{\nu^\pi}{c^\pi_{\Xext}(P^*, q^*)},
+  \label{eq:policy-cost}
+\end{equation}
+where $\nu^\pi \in \R_{\ge 0}^{|\Xext|}$ is the \emph{transient expected occupancy vector} starting from $s_0$ (supported on $\mathcal{R}^\pi(s_0)$ and equal to $(I - \Pi_{\Xext\Xext}^\top)^{-1} e_{s_0}$ whenever $\pi$ is globally proper on $\Xext$). If $\pi$ fails to reach $G$ almost surely from $s_0$ or places positive mass outside $S^*(i)$ on $\mathcal{R}^\pi(s_0)$, then $J^\pi(s_0; G) = +\infty$.
+
+Assuming $G$ is reachable from every state in $\Xext$ under $P^*$ (so the passive policy $\pi = P^*$ is globally proper), the optimal value vector $V^*(\cdot; G) = \inf_\pi J^\pi(\cdot; G)$ satisfies the Bellman equation
+\begin{equation}
+  V^*(i; G) \;=\; q^*_i \;-\; \lambda \log \sum_{j \in S^*(i)} p^*_{ij} \exp\!\left(-\frac{V^*(j; G)}{\lambda}\right),
+  \qquad i \in \Xext,
+  \label{eq:bellman-kl}
+\end{equation}
+with $V^*(i; G) = 0$ for $i \in G$. Applying the Cole--Hopf transformation
+\begin{equation}
+  z^*_G(i) \;:=\; \exp\!\left(-\frac{V^*(i; G)}{\lambda}\right) \in (0, 1],
+  \qquad
+  \beta^*_i \;:=\; \exp\!\left(-\frac{q^*_i}{\lambda}\right) \in (0, 1),
+  \qquad
+  M^* \;:=\; \mathrm{diag}(\beta^*) P^*,
+  \label{eq:cole-hopf}
+\end{equation}
+linearizes~\eqref{eq:bellman-kl} into the nonsingular M-matrix exterior Dirichlet problem \citep{BermanPlemmons1994,Todorov2009PNAS}
+\begin{equation}
+  \bigl(I - M^*_{\Xext\Xext}\bigr) z^*_{\Xext} \;=\; M^*_{\Xext G} \onevec_G,
+  \label{eq:mmatrix-system}
+\end{equation}
+whose unique solution $z^*_{\Xext} > 0$ yields the optimal policy $\pi^*_{ij} = p^*_{ij} z^*_G(j) / \sum_{k \in S^*(i)} p^*_{ik} z^*_G(k)$ for $i \in \Xext$. Because $q^*_i \ge q_{\min} > 0$, $\norm{M^*_{\Xext\Xext}}_\infty \le e^{-q_{\min}/\lambda} < 1$, so $(I - M^*_{\Xext\Xext})^{-1} = \sum_{k=0}^\infty (M^*_{\Xext\Xext})^k \ge 0$ is inverse-positive.
+
+\subsection{Predictable Logged Data and Multi-Query Certification Objective}
+\label{sec:problem-data}
+
+The decision maker does not observe $(P^*, q^*)$ directly. Prior to target queries, the system collects a sequential trajectory log $\mathcal{D}_T = \{(X_t, Y_t, \tilde{q}_t)\}_{t=1}^T$ under the passive dynamics, where logging decisions may be passive or adaptive based strictly on past history.
+
+\begin{assumption}[Predictable Logging Protocol]
+\label{ass:logging}
+Let $\mathcal{F}_t := \sigma(\mathcal{D}_t)$ denote the history after step $t$ ($\mathcal{F}_0$ trivial), and let $\mathcal{F}_{t-1}^+ := \sigma(\mathcal{D}_{t-1}, X_t)$ denote the pre-observation filtration incorporating any episode-reset or predictable sampling decision that determines the state $X_t$ prior to observing $(Y_t, \tilde{q}_t)$. For every $t \ge 1$, conditional on $\mathcal{F}_{t-1}^+$:
+\begin{enumerate}[label=(\alph*),leftmargin=2em,itemsep=1pt]
+  \item the successor $Y_t \in \Sspace$ is drawn independently from $p^*_{X_t, \cdot}$;
+  \item the stage cost $\tilde{q}_t \in [q_{\min}, q_{\max}]$ satisfies $\E[\tilde{q}_t \mid \mathcal{F}_{t-1}^+] = q^*_{X_t}$ and sub-Gaussian conditional noise $\tilde{q}_t - q^*_{X_t}$ with proxy $\sigma_q \le (q_{\max} - q_{\min})/2$.
+\end{enumerate}
+\end{assumption}
+
+Let $n_T(i) := \sum_{t=1}^T \mathbf{1}\{X_t = i\}$ and $k_T(i, j) := \sum_{t=1}^T \mathbf{1}\{X_t = i, Y_t = j\}$ denote empirical visit and transition counts, with observed support $O_T(i) := \{j \in \Sspace : k_T(i, j) \ge 1\}$. Given failure probability $\delta \in (0, 1)$, we seek a single reusable statistical model event $\mathcal{E}_{\mathrm{valid}}(\delta)$ with $\Prob(\mathcal{E}_{\mathrm{valid}}(\delta)) \ge 1 - \delta$ such that, on $\mathcal{E}_{\mathrm{valid}}(\delta)$, simultaneously for every unseen target query $(s_0, G)$ and every post-selection policy $\hat{\pi}$, the returned bounds satisfy the \emph{two-sided finite-sample value certificate}
+\begin{equation}
+  L(s_0; G) \;\le\; V^*(s_0; G) \;\le\; J^{\hat{\pi}}(s_0; G) \;\le\; U(s_0; G),
+  \label{eq:intro-sandwich}
+\end{equation}
+with certified width $W(s_0; G) := U(s_0; G) - L(s_0; G)$. Because finite trajectory data need not observe every true edge in $S^*(i)$, we define a query $(s_0, G)$ to be \emph{certifiably reachable} under an active policy-support graph $\mathcal{G}_{\mathrm{cert}} \subseteq \{(i,j) : j \in S^*(i)\}$ if $G$ is reachable from $s_0$ along directed paths in $\mathcal{G}_{\mathrm{cert}}$ whose states have positive certified transition lower bounds on $\mathcal{G}_{\mathrm{cert}}$. Whenever a query is not certifiably reachable from $s_0$ with the available data, the planner returns $U(s_0; G) = +\infty$ (explicitly flagging the query as not certifiable) while still returning a valid lower bound $L(s_0; G) \le V^*(s_0; G)$. Note that $\delta$ controls simultaneous validity across all queries on a single network instance.
+
+\subsection{Three Structural Failure Modes of Existing Approaches}
+\label{sec:problem-failures}
+
+We formalize three minimalist mathematical counterexamples illustrating why naive plug-in estimation, row-rectangular tabular boxes, and orthogonal low-rank portal reductions fail structurally in KL-SSPs. All proofs appear in Electronic Companion~\texttt{EC.1}.
+
+\begin{proposition}[Self-Underestimation of Plug-In Certainty Equivalence]
+\label{prop:plugin-bias}
+Fix any target $G$ and consider an estimator $(\hat{q}, \hat{P})$ of $(q^*, P^*)$ with plug-in value $\hat{V}(s_0; G) := V(s_0; \hat{q}, \hat{P})$ and plug-in policy $\hat{\pi}_{\mathrm{CE}} \in \arg\min_\pi J^\pi(s_0; \hat{q}, \hat{P})$.
+\begin{enumerate}[label=(\alph*),leftmargin=2em,itemsep=1pt]
+  \item \textbf{Cost-Uncertainty Downward Bias:} For fixed $P^*$, the optimal KL-SSP value $q \mapsto V(s_0; q, P^*)$ is concave (as the pointwise infimum of affine functions $\inner{\nu^\pi}{q} + \lambda \sum_i \nu^\pi_i \DKL(\pi_i \,\|\, p^*_i)$). Hence, for any unbiased cost estimator $\E[\hat{q}] = q^*$, Jensen's inequality gives
+  \[
+    \E\bigl[V(s_0; \hat{q}, P^*)\bigr] \;\le\; V^*(s_0; G) \;\le\; \E\bigl[J^{\hat{\pi}_{\mathrm{CE}}}(s_0; G)\bigr],
+  \]
+  with strict inequality on the left whenever $V(s_0; \cdot, P^*)$ is not affine on the convex hull of the support of $\hat{q}$ (for instance, when optimal policies on the reachable domain from $s_0$ vary with positive probability under $\hat{q}$).
+  \item \textbf{Transition Support Omission:} Even with exact costs $q^*$, there exists a three-state parallel-path network containing a branch with rare goal-transition probability $\eta \in (0, 1/2)$ (and self-loop probability $1 - \eta$) such that, on the positive-probability event of observing all $n$ empirical successes at that state (probability $\eta^n > 0$), $\hat{\pi}_{\mathrm{CE}}$ routes positive probability mass through the branch and incurs a true KL penalty growing as $\Omega(\log(1/\eta))$ as $\eta \downarrow 0$ while $V^*(s_0; G)$ and $\hat{V}(s_0; G)$ remain bounded, yielding unbounded relative self-underestimation.
+\end{enumerate}
+\end{proposition}
+
+\begin{proposition}[Bauer Simplex Slack Dumping in $s$-Rectangular Ambiguity Sets]
+\label{prop:bauer-dumping}
+Consider any transient state $i \in \Xext$ with strictly positive entrywise transition lower bounds $l_{ij} > 0$ and upper bounds $u_{ij} \ge l_{ij}$ for $j \in S^*(i)$, total slack $\rho_i := 1 - \sum_{j \in S^*(i)} l_{ij} > 0$, and row-normalized polytope $\mathcal{P}^{\mathrm{box}}_i := \{p_i \in [l_i, u_i] : \sum_j p_{ij} = 1\}$. For any fixed proper policy $\pi$ with positive support on $S^*(i)$, maximizing $\DKL(\pi_i \,\|\, p_i)$ over $p_i \in \mathcal{P}^{\mathrm{box}}_i$ is attained at an extreme point. Whenever there exists an edge $k_{\min} \in S^*(i)$ with $u_{i, k_{\min}} - l_{i, k_{\min}} \ge \rho_i$, allocating the entire slack $\rho_i$ to $k_{\min}$ yields a feasible adverse kernel in $\mathcal{P}^{\mathrm{box}}_i$ satisfying the lower bound
+\[
+  \max_{p_i \in \mathcal{P}^{\mathrm{box}}_i} \DKL(\pi_i \,\|\, p_i)
+  \;\ge\; \sum_{j \neq k_{\min}} \pi_{ij} \log \frac{\pi_{ij}}{l_{ij}}
+  \;+\; \pi_{i, k_{\min}} \log \frac{\pi_{i, k_{\min}}}{l_{i, k_{\min}} + \rho_i},
+\]
+which falls below the unnormalized entrywise lower-envelope penalty $\sum_j \pi_{ij} \log(\pi_{ij}/l_{ij})$ by at most $\pi_{i, k_{\min}} \log(1 + \rho_i / l_{i, k_{\min}})$—uniformly $O(\pi_{i, k_{\min}})$ whenever $\rho_i / l_{i, k_{\min}}$ is bounded.
+\end{proposition}
+
+\Cref{prop:bauer-dumping} provides a theoretical mechanism consistent with our empirical observation that adding row-sum simplex normalization to entrywise boxes provides virtually no relief for pessimistic planners: in our three-dimensional fixed-data diagnostic cohort under an observed-support comparator (\Cref{sec:exp-spatial}), simplex normalization reduced per-map mean upper bounds by below $0.00195\%$ (maximum $0.001944\%$) for full-resolution pessimistic policies and $0.00037\%$ for coarse quotient policies (compared with $11.58\%$--$12.28\%$ for uncertified plug-in policies). Even coupled row-wise KL balls (\texttt{Row-KL RDP}) still permit independent state-by-state adversarial perturbations along multi-step paths.
+
+\begin{proposition}[Rank-One Portal Aliasing and Orthogonal-SVD Positivity Failure]
+\label{prop:portal-failure}
+\leavevmode
+\begin{enumerate}[label=(\alph*),leftmargin=2em,itemsep=1pt]
+  \item \textbf{Rank-One Aliasing:} On a symmetric two-room KL-SSP with two-state portal $\Gamma = \{\gamma_1, \gamma_2\}$ and an interior baffle, within the class of symmetric desirability-tilted policies having fixed post-portal continuation, any rank-one portal aggregation equating $z(\gamma_1) = z(\gamma_2)$ incurs an irreducible $\Omega(1)$ regret strictly bounded away from zero even under exact $(q^*, P^*)$.
+  \item \textbf{Orthogonal-SVD Nonnegativity Failure:} Truncated orthogonal SVD reductions of a nonnegative strictly sub-Markov portal operator $K_{\Gamma\Gamma} \ge 0$ need not preserve cone invariance or nonnegativity. Explicitly, for the realizable three-portal KL-SSP operator
+  \[
+    K \;=\; \begin{pmatrix} 0.6 & 0 & 0.1 \\ 0 & 0.5 & 0.2 \\ 0.3 & 0 & 0 \end{pmatrix} \ge 0 \qquad (\norm{K}_\infty = 0.7 < 1),
+  \]
+  the best rank-$2$ orthogonal SVD approximation $K^{(2)}$ has entry $(K^{(2)})_{3,2} \approx -0.01370 < 0$, violating $K^{(2)} v \ge 0$ for $v = e_2 \ge 0$ and destroying the order-preserving M-matrix comparison required for valid value envelopes.
+\end{enumerate}
+\end{proposition}
+
+Together, \Cref{prop:plugin-bias,prop:bauer-dumping,prop:portal-failure} determine our architecture: nonnegative Partition-of-Unity portal operators preserve cone positivity and adaptive bottleneck resolution (\Cref{sec:portal}), time-uniform cross-state Kriging--Green ambiguity sets replace independent urns (\Cref{sec:ambiguity}), and transient occupancy duality evaluates a single shared structural parameter alongside non-teleporting lower bounds (\Cref{sec:duality}).
+
+% --- END sections/sec2_problem_and_failures.tex ---
+
+% --- BEGIN sections/sec3_portal_quotient.tex ---
+\section{Seam-Free Spectral-Portal Quotient Operators}
+\label{sec:portal}
+
+To answer streams of unseen target queries $(s_0, G)$ on large networks without solving a full $N$-state linear system per query, we develop an exact, cone-preserving operator condensation onto bottleneck vertex separators $\Gamma \subset \Sspace$. \Cref{fig:framework} summarizes how this portal quotient synthesis stage (\Cref{sec:portal}) couples with the shared-parameter occupancy certification stage developed in \Cref{sec:ambiguity,sec:duality}. Throughout this section, we consider a nonnegative sub-Markov matrix $M = \mathrm{diag}(\beta) P$ with survival weights $\beta_i = e^{-q_i/\lambda} \in (0, 1)$ and stochastic kernel $P$ (instantiated later on nominal, pessimistic, or optimistic envelopes).
+
+\begin{figure}[tp]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/fig1_framework.pdf}
+\caption{Overview of the Two Coupled Methodological Stages. (a) Seam-free spectral-portal condensation $K_{\Gamma\Gamma} = D^{-1}B \ge 0$ eliminates interior zones onto bottleneck vertex separators $\Gamma$ while binary Partition-of-Unity (PoU) refinement conserves parent boundary responses ($h_c(B_{\mathrm{par}}) = h_c(B_{\mathrm{ch}, 1}) + h_c(B_{\mathrm{ch}, 2})$, halving child interior solves when cached) and row-coupled block Bellman operators ensure monotone nested cuts. (b) Unlike $s$-rectangular row projections that grant nature an independent worst-case parameter $\theta_i \in \Theta_T$ at each state, exact transient occupancy $\nu^\pi$ under direct KL control evaluates a single shared parameter $(\theta, w)$ via a closed-form convex-majorant bound, cutting upper bounds from $69.68$ to $43.87$ ($-37.0\%$) on identical confirmation \texttt{PQ} policies.}
+\label{fig:framework}
+\end{figure}
+
+\subsection{Bottleneck Vertex Separators and Killed-Portal Schur Condensation}
+\label{sec:portal-schur}
+
+Suppose the state space admits a vertex separator $\Gamma = \bigsqcup_{p=1}^{n_{\mathrm{groups}}} \Gamma_p \subset \Sspace$ ($n_\Gamma := |\Gamma| \ll N$) for $M$ whose removal partitions $\Sspace \setminus \Gamma$ into $C$ mutually non-communicating interior components (zones) $\mathcal{R}_1, \dots, \mathcal{R}_C$, so that $\Sspace = \Gamma \sqcup \bigsqcup_{c=1}^C \mathcal{R}_c$ and the block-separator condition $M_{\mathcal{R}_c \mathcal{R}_{c'}} = 0$ holds for all $c \neq c'$. In trajectory-only settings where network geometry is not parsed directly, $\Gamma$ is extracted from the empirical transition-flux graph via recursive normalized Fiedler spectral cuts; any exact quotient statement for a matrix $M$ requires that $\Gamma$ separate the support of $M$ (which holds automatically when $M$ is supported on the flux graph or a subgraph thereof). When the empirical flux-graph separator is reused for heuristic MAP candidate synthesis on a wider known support, any unobserved cross-interior edges not separated by $\Gamma$ are omitted from that synthesis channel; this affects only candidate generation and never enters \Cref{thm:global-occupancy} or \Cref{thm:lower-bound} certification, which operate on the full unseparated certified support (\Cref{sec:exp-spatial}).
+
+Fix any non-empty target set $G \subset \Sspace$ with non-empty exterior $\Xext := \Sspace \setminus G$ (allowing $G \cap \Gamma \neq \emptyset$). Define the active portal exterior $\Eport := \Gamma \setminus G$ and active interior components $\mathcal{R}_c^G := \mathcal{R}_c \setminus G$, with union $\mathcal{R}^G := \bigsqcup_{c=1}^C \mathcal{R}_c^G$. (If $\Eport = \emptyset$, the zones decouple directly without portal coupling and~\eqref{eq:interior-recon} reduces to independent interior solves.) Ordering $\Xext = \Eport \sqcup \mathcal{R}^G$ places the Cole--Hopf M-matrix system $A z_{\Xext} = r_{\Xext}$ ($A := I - M_{\Xext\Xext}$, $r_{\Xext} := M_{\Xext G} \onevec_G$) in block-arrow form (written explicitly in Electronic Companion~\texttt{EC.1}). Because every diagonal interior block $A_{\mathcal{R}_c^G \mathcal{R}_c^G} = I - M_{\mathcal{R}_c^G \mathcal{R}_c^G}$ is a strictly diagonally dominant nonsingular M-matrix ($\beta_i \le e^{-q_{\min}/\lambda} < 1$), eliminating all interior blocks yields the exact portal Schur complement system
+\begin{equation}
+  S_{\Gamma\Gamma} z_{\Eport} \;=\; \tilde{r}_{\Eport},
+  \label{eq:schur-system}
+\end{equation}
+where
+\begin{align}
+  S_{\Gamma\Gamma} &\;:=\; \underbrace{A_{\Eport\Eport}}_{=: D} \;-\; \underbrace{\sum_{c=1}^C M_{\Eport \mathcal{R}_c^G} A_{\mathcal{R}_c^G \mathcal{R}_c^G}^{-1} M_{\mathcal{R}_c^G \Eport}}_{=: B}, \label{eq:schur-split}\\
+  \tilde{r}_{\Eport} &\;:=\; r_{\Eport} \;+\; \sum_{c=1}^C M_{\Eport \mathcal{R}_c^G} A_{\mathcal{R}_c^G \mathcal{R}_c^G}^{-1} r_{\mathcal{R}_c^G}. \label{eq:schur-rhs}
+\end{align}
+Once $z_{\Eport}$ is solved, every interior block is reconstructed independently via the harmonic extension
+\begin{equation}
+  z_{\mathcal{R}_c^G} \;=\; A_{\mathcal{R}_c^G \mathcal{R}_c^G}^{-1}\!\left(r_{\mathcal{R}_c^G} + M_{\mathcal{R}_c^G \Eport} z_{\Eport}\right), \qquad c = 1, \dots, C.
+  \label{eq:interior-recon}
+\end{equation}
+For any zone $c$ disjoint from the target set ($\mathcal{R}_c \cap G = \emptyset$), the factorization of $A_{\mathcal{R}_c \mathcal{R}_c}$ and its portal-to-portal harmonic Green operator $H_c := A_{\mathcal{R}_c \mathcal{R}_c}^{-1} M_{\mathcal{R}_c \Gamma}$ are independent of $G$ and cached once offline; only zones intersecting $G$ require local solves upon query arrival.
+
+\subsection{Seam-Free Portal Integral Operator and Binary Partition-of-Unity Conservation}
+\label{sec:portal-seamfree}
+
+Forming $S_{\Gamma\Gamma}$ directly can exhibit poor conditioning along strongly connected portal seams, and orthogonal low-rank projections need not preserve nonnegativity (\Cref{prop:portal-failure}). Preconditioning~\eqref{eq:schur-system} on the left by $D^{-1} = A_{\Eport\Eport}^{-1}$ defines the \emph{seam-free second-kind portal integral operator}
+\begin{equation}
+  K_{\Gamma\Gamma} \;:=\; D^{-1} B \;=\; A_{\Eport\Eport}^{-1} \sum_{c=1}^C M_{\Eport \mathcal{R}_c^G} A_{\mathcal{R}_c^G \mathcal{R}_c^G}^{-1} M_{\mathcal{R}_c^G \Eport},
+  \label{eq:portal-integral}
+\end{equation}
+converting~\eqref{eq:schur-system} into the fixed-point equation
+\begin{equation}
+  \bigl(I - K_{\Gamma\Gamma}\bigr) z_{\Eport} \;=\; f_{\Eport} \;:=\; D^{-1} \tilde{r}_{\Eport}.
+  \label{eq:second-kind}
+\end{equation}
+
+When $|\Eport|$ is large, we organize $\Eport$ into a hierarchical \emph{Partition-of-Unity (PoU) sub-portal tree}. A coarse \emph{cut} $\mathcal{B} = \{B_1, \dots, B_m\}$ partitions $\Eport = \bigsqcup_{a=1}^m B_a$ with binary lifting matrix $L_{\mathcal{B}} \in \{0, 1\}^{|\Eport| \times m}$, $(L_{\mathcal{B}})_{ia} = \mathbf{1}\{i \in B_a\}$. Refining a cut replaces a parent block $B_{\mathrm{par}} \in \mathcal{B}$ with a disjoint child partition $B_{\mathrm{par}} = \bigsqcup_{q=1}^k B_{\mathrm{ch}, q}$ ($k = 2$ via Fiedler bisection of the portal subgraph).
+
+\begin{theorem}[Seam-Free Cone Positivity and Binary PoU Child Conservation]
+\label{thm:pou-conservation}
+Let $q \ge q_{\min}\onevec$ ($q_{\min} > 0$), let $P$ be any stochastic matrix for which $\Gamma$ is a vertex separator ($M_{\mathcal{R}_c \mathcal{R}_{c'}} = 0$ for $c \neq c'$ with $M = \mathrm{diag}(e^{-q/\lambda})P$), and let $G \subset \Sspace$ be any non-empty target set with $\Xext \neq \emptyset$ and $\Eport \neq \emptyset$ (including $G \cap \Gamma \neq \emptyset$). Then:
+\begin{enumerate}[label=(\alph*),leftmargin=2em,itemsep=2pt]
+  \item Both $D^{-1}$ and $B$ are entrywise nonnegative, so $K_{\Gamma\Gamma} = D^{-1} B \ge 0$ preserves the nonnegative cone and is strictly sub-Markov: $\rho(K_{\Gamma\Gamma}) \le \norm{K_{\Gamma\Gamma}}_\infty < 1$. Hence $(I - K_{\Gamma\Gamma})^{-1} = \sum_{k=0}^\infty K_{\Gamma\Gamma}^k \ge 0$ is order-preserving.
+  \item For any interior zone $c$ and any sub-portal split $B_{\mathrm{par}} = \bigsqcup_{q=1}^k B_{\mathrm{ch}, q}$, the harmonic extension satisfies
+  \begin{equation}
+    A_{\mathcal{R}_c^G \mathcal{R}_c^G}^{-1} M_{\mathcal{R}_c^G \Eport} \onevec_{B_{\mathrm{par}}}
+    \;=\; \sum_{q=1}^k A_{\mathcal{R}_c^G \mathcal{R}_c^G}^{-1} M_{\mathcal{R}_c^G \Eport} \onevec_{B_{\mathrm{ch}, q}}.
+    \label{eq:pou-conservation}
+  \end{equation}
+  Thus, given the cached parent response $h_c(B_{\mathrm{par}})$ under an unchanged operator $M$, refining into $k$ children requires solving only $k - 1$ child interior right-hand sides ($50\%$ fewer child right-hand-side solves on binary Fiedler trees) and recovers the $k$-th child exactly via $h_c(B_{\mathrm{ch}, k}) = h_c(B_{\mathrm{par}}) - \sum_{q=1}^{k-1} h_c(B_{\mathrm{ch}, q})$.
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}[Proof Sketch]
+Strictly diagonally dominant M-matrices $D$ and $A_{\mathcal{R}_c^G\mathcal{R}_c^G}$ have nonnegative inverses \citep{BermanPlemmons1994}, giving $K_{\Gamma\Gamma} \ge 0$, while $(I - K_{\Gamma\Gamma})\onevec_{\Eport} = D^{-1}S_{\Gamma\Gamma}\onevec_{\Eport} > 0$ implies $\norm{K_{\Gamma\Gamma}}_\infty < 1$. Part~(b) follows from linearity on $\onevec_{B_{\mathrm{par}}} = \sum_{q=1}^k \onevec_{B_{\mathrm{ch}, q}}$ (full proof in \texttt{EC.1}).
+\end{proof}
+
+\subsection{Row-Coupled Block Envelopes, Monotone Refinement, and Proper Lifting}
+\label{sec:portal-pou}
+
+To convert any coarse cut $\mathcal{B} = \{B_1, \dots, B_m\}$ into sound two-sided envelopes that tighten monotonically under \emph{every} nested refinement—whether splitting a source or destination block—we must couple the block action along each row before taking extrema. Suppose $0 \le \underline{M} \le M^* \le \overline{M}$ share the common separator $\Gamma$ (with $\norm{\overline{M}_{\Xext\Xext}}_\infty < 1$), inducing seam-free portal pairs $(\underline{K}_{\Gamma\Gamma}, \underline{f}_{\Eport})$ and $(\overline{K}_{\Gamma\Gamma}, \overline{f}_{\Eport})$ via~\eqref{eq:portal-integral}--\eqref{eq:second-kind}. Define the \emph{row-coupled block Bellman operators} $\underline{\mathcal{T}}_{\mathcal{B}}, \overline{\mathcal{T}}_{\mathcal{B}} : \R_{\ge 0}^m \to \R_{\ge 0}^m$ by
+\begin{equation}
+  (\underline{\mathcal{T}}_{\mathcal{B}} u)_a \;:=\; \min_{i \in B_a}\Bigl[(\underline{K}_{\Gamma\Gamma} L_{\mathcal{B}} u)_i + \underline{f}_i\Bigr],
+  \qquad
+  (\overline{\mathcal{T}}_{\mathcal{B}} u)_a \;:=\; \max_{i \in B_a}\Bigl[(\overline{K}_{\Gamma\Gamma} L_{\mathcal{B}} u)_i + \overline{f}_i\Bigr],
+  \qquad a = 1, \dots, m.
+  \label{eq:coarse-operators}
+\end{equation}
+Notice why~\eqref{eq:coarse-operators} is essential: forming decoupled coordinatewise block matrices $(\underline{K}_{\mathcal{B}})_{ab} := \min_{i \in B_a}(K_{\Gamma\Gamma} L_{\mathcal{B}})_{ib}$ and $(\overline{K}_{\mathcal{B}})_{ab} := \max_{i \in B_a}(K_{\Gamma\Gamma} L_{\mathcal{B}})_{ib}$ fails monotonicity when refining a \emph{destination} block, because $\max_i (x_i + y_i) \le \max_i x_i + \max_i y_i$ allows the split upper matrix to loosen even on exact models. By contrast,~\eqref{eq:coarse-operators} evaluates each row's coupled portal action first (matching Howard policy iteration over representative rows per block), yielding exact contraction monotonicity under arbitrary nested refinements.
+
+\begin{theorem}[Monotone Nested-Cut Tightening and Certified Proper Lifting]
+\label{thm:monotone-cuts}
+Suppose $0 \le \underline{M} \le M^* \le \overline{M}$ share the vertex separator $\Gamma$ with $\norm{\overline{M}_{\Xext\Xext}}_\infty < 1$, and let $\mathcal{B}$ be any partition of $\Eport \neq \emptyset$. Then:
+\begin{enumerate}[label=(\alph*),leftmargin=2em,itemsep=2pt]
+  \item \textbf{Existence and Enclosure:} Both $\underline{\mathcal{T}}_{\mathcal{B}}$ and $\overline{\mathcal{T}}_{\mathcal{B}}$ in~\eqref{eq:coarse-operators} are order-preserving $\ell_\infty$-contractions (modulus $\le \norm{\overline{K}_{\Gamma\Gamma}}_\infty < 1$) with unique nonnegative fixed points $\underline{u}_{\mathcal{B}}, \overline{u}_{\mathcal{B}} \in \R_{\ge 0}^m$ satisfying $L_{\mathcal{B}}\underline{u}_{\mathcal{B}} \le z^*_{\Eport} \le L_{\mathcal{B}}\overline{u}_{\mathcal{B}}$ componentwise. Reconstructing interior blocks via~\eqref{eq:interior-recon} yields full-state envelopes $\underline{z}_{\mathcal{B}} \le z^*_{\Xext} \le \overline{z}_{\mathcal{B}}$ and valid value bounds $L(\mathcal{B}) := -\lambda \log \overline{z}_{\mathcal{B}}(s_0) \le V^*(s_0; G) \le -\lambda \log \underline{z}_{\mathcal{B}}(s_0)$ (under the extended-value convention $-\lambda \log 0 := +\infty$).
+  \item \textbf{Exact Monotone Nested-Cut Tightening:} For any finer cut $\mathcal{B}' \prec \mathcal{B}$ (splitting any subset of blocks), $L_{\mathcal{B}}\underline{u}_{\mathcal{B}} \le L_{\mathcal{B}'}\underline{u}_{\mathcal{B}'} \le z^*_{\Eport} \le L_{\mathcal{B}'}\overline{u}_{\mathcal{B}'} \le L_{\mathcal{B}}\overline{u}_{\mathcal{B}}$ componentwise, and consequently the reconstructed full-state envelopes and certified interval tighten monotonically: $\underline{z}_{\mathcal{B}} \le \underline{z}_{\mathcal{B}'} \le z^*_{\Xext} \le \overline{z}_{\mathcal{B}'} \le \overline{z}_{\mathcal{B}}$.
+  \item \textbf{One-Step Seam-Free Smoothing and Proper Lifting:} Define the one-step smoothed portal lower vector
+  \begin{equation}
+    W_{\mathrm{lo}} \;:=\; \underline{K}_{\Gamma\Gamma} L_{\mathcal{B}}\underline{u}_{\mathcal{B}} + \underline{f}_{\Eport} \;\ge\; L_{\mathcal{B}}\underline{u}_{\mathcal{B}},
+    \label{eq:smoothed-portal}
+  \end{equation}
+  and reconstruct its interior harmonic lift $\underline{z}_{\mathrm{sm}, \mathcal{R}_c^G} := \underline{A}_{\mathcal{R}_c^G \mathcal{R}_c^G}^{-1}(\underline{r}_{\mathcal{R}_c^G} + \underline{M}_{\mathcal{R}_c^G \Eport} W_{\mathrm{lo}})$ with $\underline{z}_{\mathrm{sm}, \Eport} := W_{\mathrm{lo}}$ and $\underline{z}_{\mathrm{sm}, G} := \onevec_G$. Then $\underline{z}_{\mathrm{sm}}$ is a true full-state subsolution in original unpreconditioned coordinates: $(I - \underline{M}_{\Xext\Xext})\underline{z}_{\mathrm{sm}, \Xext} \le \underline{r}_{\Xext}$ and $\underline{z}_{\mathrm{sm}} \le z^*$. Consequently, on any domain $\mathcal{D} \subseteq \Xext$ containing $s_0$ where $\underline{z}_{\mathrm{sm}} > 0$ and the tilted policy $\hat{\pi}(j \mid i) \propto \underline{p}_{ij} \underline{z}_{\mathrm{sm}}(j)$ is closed on $\mathcal{D} \cup G$ (with sub-stochastic row $\underline{p}_i$ satisfying $\sum_{j \in \mathcal{D} \cup G} \underline{p}_{ij} \le 1$, $\underline{p}_{ij} = 0$ for $j \notin \mathcal{D} \cup G$, supported on certified transitions, and satisfying full-row domination $\underline{\beta}_i \underline{p}_{ij} \ge \underline{M}_{ij}$ for all $j \in \Sspace$ with $\underline{\beta}_i \le e^{-q_{\min}/\lambda}$), $\hat{\pi}$ is strictly proper from every $i \in \mathcal{D}$.
+\end{enumerate}
+\end{theorem}
+
+The complete proof—including the verification that preconditioned residual order cannot be multiplied directly through $D = I - M_{\Eport\Eport}$ without the one-step smoothing~\eqref{eq:smoothed-portal}, as well as our fixed-channel adjoint-oscillation refinement scheduling heuristic—appears in Electronic Companion~\texttt{EC.1}. In our implementation, the coarse planner solves~\eqref{eq:coarse-operators} via Howard policy iteration, verifies the full-state Bellman residual directly, and falls back to a Dijkstra-equilibrated positive subsolution tilted onto the certified support graph (alongside the positive-floor simple shortest-path candidate in \Cref{alg:pq-kg}) if positivity fails on any reachable state. In our three-dimensional portal-quotient diagnostic cohort (\Cref{sec:exp-spatial}), this adaptive hierarchy compressed portal degrees of freedom by $83.3\%$ (from $577.25$ to $96.26$ active portal variables on average); in \Cref{sec:duality}, we combine this quotient candidate generator with non-rectangular global occupancy certification.
+
+% --- END sections/sec3_portal_quotient.tex ---
+
+% --- BEGIN sections/sec4_kriging_green_ambiguity.tex ---
+\section{Time-Uniform Non-Rectangular Kriging--Green Ambiguity Sets}
+\label{sec:ambiguity}
+
+Even with exact portal condensation (\Cref{sec:portal}), equipping the planner with independent per-state tabular confidence sets encounters the multi-step conservatism barrier of \Cref{prop:bauer-dumping}. We now construct cross-state coupled ambiguity sets $\Uq(\delta_q)$ and $\UP(\delta_P)$ from the predictable trajectory log $\mathcal{D}_T$ (\Cref{ass:logging}), splitting the instance failure budget $\delta = \delta_q + \delta_P \in (0, 1)$ across costs and transitions. The construction avoids asymptotic chi-square and Laplace approximations, handles unknown local adjacency via a predeclared fixed-prefix split, and guards against structural misspecification via componentwise goodness-of-fit fallback.
+
+\subsection{Self-Normalized RKHS / Nystr\"om Cost Ambiguity Set}
+\label{sec:ambiguity-cost}
+
+Center the unknown state cost around the midpoint $q_{\mathrm{mid}} := \frac{1}{2}(q_{\min} + q_{\max})$, writing $y^*(i) := q^*(i) - q_{\mathrm{mid}} \in [-\sigma_q, \sigma_q]$ with Hoeffding sub-Gaussian proxy $\sigma_q := \frac{1}{2}(q_{\max} - q_{\min})$. Let $\psi: \Sspace \to \R^{p_q}$ be a fixed, $\mathcal{F}_0$-measurable finite feature map constructed solely from public state or network coordinates without observing response data $\tilde{q}_t$ (for example, a farthest-point Nystr\"om kernel basis), stacked row-wise into $\Psi \in \R^{N \times p_q}$.
+
+\begin{assumption}[Finite-Feature Cost Envelope]
+\label{ass:cost-rkhs}
+There exist declared nonnegative tail bounds $\tau_i \ge 0$ ($i \in \Sspace$), truncation tolerance $\varepsilon_{\mathrm{trunc}, q} \ge 0$, complexity bound $B_q > 0$, and an unknown parameter vector $w^* \in \R^{p_q}$ such that
+\begin{equation}
+  \norm{w^*}_2 \;\le\; B_q
+  \qquad\text{and}\qquad
+  \abs{y^*(i) - \psi(i)^\top w^*} \;\le\; \varepsilon_i \;:=\; B_q \tau_i + \varepsilon_{\mathrm{trunc}, q}
+  \qquad \forall\, i \in \Sspace.
+  \label{eq:cost-envelope}
+\end{equation}
+\end{assumption}
+
+If $y^*$ belongs to a reproducing kernel Hilbert space (RKHS) $\mathcal{H}_k$ with $\norm{y^*}_{\mathcal{H}_k} \le B_q$, projecting onto a $p_q$-landmark Nystr\"om subspace satisfies \Cref{ass:cost-rkhs} with $\tau_i = \sqrt{k(i, i) - \psi(i)^\top \psi(i)}$ by Cauchy--Schwarz while avoiding ill-conditioned $N \times N$ Gram systems. Note that \Cref{ass:cost-rkhs} is an explicit finite-feature envelope assumption; verifying a fitted coefficient norm does not by itself establish membership in an unrestricted RKHS.
+
+From the empirical sufficient statistics $n_T(i)$ and $S_T(i) := \sum_{t=1}^T \mathbf{1}\{X_t = i\}\tilde{q}_t$, define the ridge system (for regularization $\kappa_q > 0$)
+\begin{equation}
+  V_T \;:=\; \kappa_q I_{p_q} + \Psi^\top \mathrm{diag}(n_T)\Psi,
+  \qquad
+  b_T \;:=\; \Psi^\top \bigl(S_T - n_T q_{\mathrm{mid}}\bigr),
+  \qquad
+  \hat{w}_T \;:=\; V_T^{-1} b_T.
+  \label{eq:cost-ridge}
+\end{equation}
+By the self-normalized martingale inequality of \citet{AbbasiYadkori2011} extended to bounded truncation residuals $\abs{r_{\mathrm{trunc}}(i)} \le \varepsilon_i$, we obtain a coupled non-rectangular cost ambiguity set defined directly through simultaneous linear-functional inequalities.
+
+\begin{theorem}[Time-Uniform Non-Rectangular Kriging--Green Cost Set]
+\label{thm:cost-band}
+Under \Cref{ass:logging,ass:cost-rkhs}, allocate $\delta_q = \delta_{q,\mathrm{KG}} + \delta_{q,\mathrm{KT}}$ and define
+\begin{equation}
+  \beta_{\mathrm{noise}, T}(\delta_{q,\mathrm{KG}}) \;:=\; \sigma_q \sqrt{2 \log\!\left(\frac{\det(V_T)^{1/2} \det(\kappa_q I_{p_q})^{-1/2}}{\delta_{q,\mathrm{KG}}}\right)}.
+  \label{eq:cost-beta}
+\end{equation}
+Then with probability at least $1 - \delta_{q,\mathrm{KG}}$, simultaneously for every stopping time $T \ge 1$ and every weight vector $\nu \in \R_{\ge 0}^N$ (including unit basis vectors $\nu = e_i$ and arbitrary policy occupancy vectors $\nu = \nu^\pi$), letting $a_\nu := \Psi^\top \nu \in \R^{p_q}$ and $z_\nu := V_T^{-1} a_\nu$,
+\begin{equation}
+  \abs{\inner{\nu}{q^*} - \Bigl(\inner{\nu}{\onevec} q_{\mathrm{mid}} + z_\nu^\top b_T\Bigr)}
+  \;\le\; \beta_{\mathrm{noise}, T} \norm{z_\nu}_{V_T}
+  \;+\; \kappa_q B_q \norm{z_\nu}_2
+  \;+\; \Delta_{\mathrm{trunc}}(\nu),
+  \label{eq:cost-functional-bound}
+\end{equation}
+where the truncation term admits both the analytic bound $\Delta^{\mathrm{an}}_{\mathrm{trunc}}(\nu) := \sum_{j=1}^N n_T(j)\abs{z_\nu^\top \psi(j)}\varepsilon_j + \sum_{i=1}^N \nu_i \varepsilon_i$ and the tighter signed-coefficient enclosure implemented in our solver:
+\begin{equation}
+  \Delta_{\mathrm{trunc}}(\nu) \;:=\; \min\!\left\{\sum_{j=1}^N \abs{\nu_j - n_T(j)\psi(j)^\top z_\nu}\varepsilon_j,\;\; \sum_{i=1}^N \nu_i \varepsilon_i + \norm{z_\nu}_{V_T}\sqrt{\sum_{j=1}^N n_T(j)\varepsilon_j^2}\right\} \;\le\; \Delta^{\mathrm{an}}_{\mathrm{trunc}}(\nu).
+  \label{eq:cost-trunc-signed}
+\end{equation}
+Define the non-rectangular cost ambiguity set $\Uq(\delta_q)$ as the set of vectors $q \in [q_{\min}, q_{\max}]^N$ that simultaneously lie in the time-uniform continuous Krichevsky--Trofimov (KT) betting intervals $[q^{\mathrm{KT}}_{\mathrm{lo}, i}, q^{\mathrm{KT}}_{\mathrm{hi}, i}]$ calibrated at $\delta_{q,\mathrm{KT}} / N$ \citep{WaudbySmithRamdas2024,OrabonaJun2024} for all $i \in \Sspace$ and satisfy the coupled linear-functional inequality~\eqref{eq:cost-functional-bound} for all $\nu \in \R_{\ge 0}^N$. Then $\Prob(\forall T \ge 1 : q^* \in \Uq(\delta_q)) \ge 1 - \delta_q$.
+\end{theorem}
+
+The full proof appears in Electronic Companion~\texttt{EC.2}. Retaining the coupled inequalities~\eqref{eq:cost-functional-bound} inside $\Uq(\delta_q)$—rather than taking only the Cartesian product of pointwise $\nu = e_i$ intervals—preserves cross-state coupling: for any occupancy vector $\nu^\pi$, uncertainty scales with $\norm{V_T^{-1/2} \Psi^\top \nu^\pi}_2$ rather than the sum of pointwise radii $\sum_i \nu^\pi_i \norm{V_T^{-1/2} \psi(i)}_2$.
+
+\subsection{Exact B\"ohning--Ville Non-Rectangular Transition Ellipsoid (Known Adjacency)}
+\label{sec:ambiguity-trans-2a}
+
+Transition uncertainty accounts for the dominant share of certificate width in multi-step SSPs (\Cref{sec:exp-conservatism}). Rather than modeling each row $p^*_i$ as an independent multinomial urn, we parameterize passive transitions as an exponential-family tilt over a shared parameter vector $\theta^* \in \R^{d_\theta}$. Given a declared local support $N(i) \supseteq S^*(i)$, let $f_0(i, j)$ be a known reference log-weight and $\phi(i, j) \in \R^{d_\theta}$ be an edge feature vector combining smooth spatial or operational drift basis functions with a self-loop laziness indicator (measurable with respect to $\mathcal{F}_0$ under known adjacency, or $\mathcal{F}_{T_1}$-measurable and frozen prior to suffix inference under the fixed-prefix radius regime of \Cref{sec:ambiguity-trans-2b}; centering the indicator by subtracting $1/|N(i)|$ leaves the softmax invariant up to a state-wise logit shift while keeping the parameter norm compact).
+
+\begin{assumption}[Exponential-Family Transition Drift Envelope]
+\label{ass:trans-expfam}
+Let $\Sigma_0 = \mathrm{diag}(\sigma_0^2 I_{d_{\mathrm{drift}}}, \sigma_{0,\mathrm{self}}^2 I_{d_{\mathrm{self}}}) \succ 0$ be a declared prior covariance matrix ($\Lambda_0 := \Sigma_0^{-1}$), with complexity bound $B_\theta > 0$ and uniform logit residual bound $\varepsilon_{\mathrm{logit}} \ge 0$. For every state $i \in \Sspace$ with $|S^*(i)| \ge 2$, the true transition kernel admits the representation
+\begin{equation}
+  p^*_{ij} \;=\; \frac{\exp\!\bigl(f_0(i, j) + \phi(i, j)^\top \theta^* + \varepsilon_{ij}\bigr)}{\sum_{u \in S^*(i)} \exp\!\bigl(f_0(i, u) + \phi(i, u)^\top \theta^* + \varepsilon_{iu}\bigr)},
+  \qquad j \in S^*(i),
+  \label{eq:expfam-kernel}
+\end{equation}
+where $\norm{\Sigma_0^{-1/2}\theta^*}_2 \le B_\theta$ and $\max_{j \in S^*(i)} \abs{\varepsilon_{ij}} \le \varepsilon_{\mathrm{logit}}$ (up to any state-dependent constant shift, which cancels in~\eqref{eq:expfam-kernel}).
+\end{assumption}
+
+For any parameter $\theta \in \R^{d_\theta}$ and support family $\mathcal{N} = \{N(i)\}_{i \in \Sspace}$, define $p_\theta(j \mid i; N(i)) \propto \exp(f_0(i, j) + \phi(i, j)^\top \theta)$ for $j \in N(i)$, the sequential log-likelihood
+\begin{equation}
+  \ell_T(\theta) \;:=\; \sum_{t=1}^T \log p_\theta\bigl(Y_t \mid X_t; N(X_t)\bigr),
+  \label{eq:seq-loglik}
+\end{equation}
+and $\hat{\theta}_{\mathrm{MAP}} := \arg\max_{\theta \in \R^{d_\theta}} \bigl\{\ell_T(\theta) - \frac{1}{2}\theta^\top \Lambda_0\theta\bigr\}$, the unique maximizer of the strictly concave penalized log-likelihood.
+
+Because the multinomial Hessian $-\nabla^2 \ell_T(\theta) = \sum_{i} n_T(i)\, \mathrm{Cov}_{p_\theta(\cdot|i)}(\phi(i, \cdot))$ depends on the unknown $\theta$, we avoid Laplace approximations using \citet{Bohning1992}'s global Loewner domination: for every $p \in \Delta(\{1, \dots, d\})$, $\mathrm{diag}(p) - p p^\top \preceq \frac{1}{2}(I_d - \frac{1}{d}\onevec_d\onevec_d^\top)$. Letting $\bar{\phi}^{\mathrm{unif}}_i := \frac{1}{|N(i)|}\sum_{j \in N(i)} \phi(i, j)$, define the \emph{global B\"ohning Hessian upper bound}
+\begin{equation}
+  H_{\mathrm{ub}, T} \;:=\; \frac{1}{2} \sum_{i : |N(i)| \ge 2} n_T(i) \sum_{j \in N(i)} \bigl(\phi(i, j) - \bar{\phi}^{\mathrm{unif}}_i\bigr)\bigl(\phi(i, j) - \bar{\phi}^{\mathrm{unif}}_i\bigr)^\top \;\succeq\; -\nabla^2 \ell_T(\theta)
+  \qquad \forall\,\theta \in \R^{d_\theta}.
+  \label{eq:bohning-hub}
+\end{equation}
+
+\begin{theorem}[Exact B\"ohning--Ville Non-Rectangular Transition Ellipsoid — Known Adjacency]
+\label{thm:trans-ellipsoid}
+Suppose \Cref{ass:logging,ass:trans-expfam} hold with known local support $N(i) = S^*(i)$ (\texttt{KG-Known}). Let $T_{\mathrm{eff}} := \sum_{i : |S^*(i)| \ge 2} n_T(i)$ and $H_{\mathrm{MAP}} := -\nabla^2 \ell_T(\hat{\theta}_{\mathrm{MAP}})$. Allocate $\delta_{\mathrm{KG}} = \delta_b + \delta_{\mathrm{mis}}$ (setting $\delta_b = \delta_{\mathrm{KG}}$ if $\varepsilon_{\mathrm{logit}} = 0$, and $\delta_b = 0.80\,\delta_{\mathrm{KG}}$, $\delta_{\mathrm{mis}} = 0.20\,\delta_{\mathrm{KG}}$ if $\varepsilon_{\mathrm{logit}} > 0$) and define the time-uniform sublevel threshold
+\begin{equation}
+  \bar{\tau}_T(\delta_{\mathrm{KG}})
+  \;:=\; \frac{1}{2} B_\theta^2
+  \;+\; \frac{1}{2}\log\det\!\bigl(I_{d_\theta} + \Sigma_0^{1/2} H_{\mathrm{ub}, T} \Sigma_0^{1/2}\bigr)
+  \;+\; \log\!\left(\frac{1}{\delta_b}\right)
+  \;+\; \Delta_{\mathrm{mis}}(T_{\mathrm{eff}}, \varepsilon_{\mathrm{logit}}, \delta_{\mathrm{mis}}),
+  \label{eq:ville-threshold}
+\end{equation}
+where $\Delta_{\mathrm{mis}} := 0$ if $\varepsilon_{\mathrm{logit}} = 0$ and otherwise equals the Robbins normal-mixture logit-misspecification bound (derived in \texttt{EC.2.2}, scaling as $\frac{1}{2}T_{\mathrm{eff}}\varepsilon_{\mathrm{logit}}^2 + O(\varepsilon_{\mathrm{logit}}\sqrt{T_{\mathrm{eff}}\log(T_{\mathrm{eff}}/\delta_{\mathrm{mis}})})$). Then with probability at least $1 - \delta_{\mathrm{KG}}$, simultaneously for all $T \ge 1$, $\theta^*$ lies in the likelihood sublevel set
+\begin{equation}
+  \Theta^{\mathrm{sub}}_T(\delta_{\mathrm{KG}})
+  \;:=\; \left\{\theta \in \R^{d_\theta} : \ell_T(\hat{\theta}_{\mathrm{MAP}}) - \ell_T(\theta) + \frac{1}{2}\theta^\top \Lambda_0 \theta - \frac{1}{2}\hat{\theta}_{\mathrm{MAP}}^\top \Lambda_0 \hat{\theta}_{\mathrm{MAP}} \;\le\; \bar{\tau}_T(\delta_{\mathrm{KG}})\right\}.
+  \label{eq:theta-sublevel}
+\end{equation}
+Moreover, let $R_0 := \sqrt{2\bar{\tau}_T / \lambda_{\min}(\Lambda_0)}$ be the prior-curvature outer Euclidean radius of $\Theta^{\mathrm{sub}}_T$, and let $D_i := \max_{j,u \in S^*(i)} \norm{\phi(i,j) - \phi(i,u)}_2$ ($D_{\max} := \max_i D_i$). By generalized self-concordance of the multinomial log-partition function with $\psi_{\mathrm{sc}}(t) := 2(e^t - t - 1)/t^2$ (for $t \neq 0$, $\psi_{\mathrm{sc}}(0)=1$), retaining the exact prior precision $\Lambda_0$ and row-specific curvature factors $c_i := \psi_{\mathrm{sc}}(-D_i R_0) \in (0, 1]$ defines a certified precision matrix
+\[
+  L_P^\top L_P \;=\; \Lambda_0 + \sum_{i : |S^*(i)| \ge 2} c_i\, n_T(i)\,\mathrm{Cov}_{p_{\hat{\theta}}(\cdot|i)}(\phi(i, \cdot))
+  \;\succeq\; c_{\min}\,(H_{\mathrm{MAP}} + \Lambda_0),
+  \qquad c_{\min} := \psi_{\mathrm{sc}}(-D_{\max} R_0),
+\]
+such that $\Theta^{\mathrm{sub}}_T(\delta_{\mathrm{KG}})$ is enclosed by the certified quadratic ellipsoid
+\begin{equation}
+  \Theta_T(\delta_{\mathrm{KG}}) \;:=\; \left\{\theta \in \R^{d_\theta} : \norm{L_P(\theta - \hat{\theta}_{\mathrm{MAP}})}_2 \;\le\; R_T\right\},
+  \qquad R_T := \sqrt{2 \bar{\tau}_T(\delta_{\mathrm{KG}})}.
+  \label{eq:theta-ellipsoid}
+\end{equation}
+When an approximate maximizer $\tilde{\theta}$ with nonzero gradient $h := \nabla g_T(\tilde{\theta})$ is used, an explicit gradient-shifted radius and iterative row-span curvature refinement (proved in \texttt{EC.2.2}) rigorously enclose the prior-restricted sublevel $\mathcal{L}_{\mathrm{prior}} := \Theta^{\mathrm{sub}}_T(\delta_{\mathrm{KG}}) \cap \{\theta : \norm{\theta}_{\Lambda_0} \le B_\theta\}$—which contains $\theta^*$ on the same $(1 - \delta_{\mathrm{KG}})$-probability event under \Cref{ass:trans-expfam}.
+\end{theorem}
+
+\begin{proof}[Proof Sketch]
+Bounding the cumulative logit-residual likelihood discrepancy via the Robbins normal-mixture boundary at level $\delta_{\mathrm{mis}}$ reduces the proof to applying Ville's inequality to the Gaussian Bayes-mixture supermartingale $M_T = \int \exp(\ell_T(\theta) - \ell_T^*)\, d\mathcal{N}(0, \Sigma_0)(\theta)$ at level $\delta_b$. \citet{Bohning1992}'s global Hessian bound $-\nabla^2 \ell_T(\theta) \preceq H_{\mathrm{ub}, T}$ yields an exact quadratic minorizer whose Gaussian integral produces $\frac{1}{2}\log\det(I + \Sigma_0^{1/2}H_{\mathrm{ub}, T}\Sigma_0^{1/2})$ with zero asymptotic remainder, and row-wise generalized self-concordance encloses $\Theta^{\mathrm{sub}}_T$ in~\eqref{eq:theta-ellipsoid} (full proof in \texttt{EC.2.2}).
+\end{proof}
+
+\subsection{Unknown Local Adjacency via Fixed-Prefix Conditional-IIA (\texttt{KG-Radius})}
+\label{sec:ambiguity-trans-2b}
+
+When exact local obstacles or prohibited edges are unknown in advance and only a coarse public candidate radius $r_{\max}$ enclosing the true support ($S^*(i) \subseteq C(i) := \{j : \norm{x_j - x_i}_2 \le r_{\max}\}$) is available, fitting a softmax likelihood over $C(i)$ introduces severe \emph{wall-blocked candidate bias} because forbidden edges in $C(i) \setminus S^*(i)$ distort the softmax normalizer.
+
+We eliminate this bias using a \emph{predeclared fixed prefix horizon} $T_1 \ge 1$ (chosen before suffix inference—for example, $T_1 = \lfloor T_{\max}/2 \rfloor$ for a planned budget $T_{\max}$), splitting $\mathcal{D}_T = \mathcal{D}^{(1)}_{1:T_1} \sqcup \mathcal{D}^{(2)}_{T_1+1:T}$ for all suffix stopping times $T > T_1$:
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Prefix Support Freezing ($\mathcal{F}_{T_1}$-measurable):} From the fixed prefix $\mathcal{D}^{(1)}_{1:T_1}$ alone, freeze each state's observed outgoing neighbor set $O_1(i) := \{j \in \Sspace : k^{(1)}_{ij} \ge 1\}$. By construction, $O_1(i) \subseteq S^*(i)$ contains zero wall-blocked or forbidden edges.
+  \item \textbf{Suffix Conditional-IIA Supermartingale:} For any suffix stopping time $T > T_1$, whenever $Y_t \in O_1(X_t)$ with $|O_1(X_t)| \ge 2$, evaluate the conditional softmax likelihood $p_\theta(Y_t \mid X_t; O_1(X_t))$ restricted to $O_1(X_t)$. By the Independence of Irrelevant Alternatives (IIA) property of~\eqref{eq:expfam-kernel},
+  \begin{equation}
+    p^*(j \mid i, O_1(i)) \;=\; \frac{p^*_{ij}}{\sum_{u \in O_1(i)} p^*_{iu}}
+    \;=\; \frac{\exp\!\bigl(f_0(i, j) + \phi(i, j)^\top \theta^* + \varepsilon_{ij}\bigr)}{\sum_{u \in O_1(i)} \exp\!\bigl(f_0(i, u) + \phi(i, u)^\top \theta^* + \varepsilon_{iu}\bigr)},
+    \qquad j \in O_1(i).
+    \label{eq:conditional-iia}
+  \end{equation}
+  Thus the full-support normalizer cancels when the distribution is conditioned on $O_1(i)$.
+  \item \textbf{Time-Uniform Escape-Mass Sequence:} Allocate an explicit escape failure budget $\delta_{\mathrm{unobs}} = \delta_{\mathrm{unobs}, 1} + \delta_{\mathrm{unobs}, 0}$ (split $50/50$). Using $\delta_{\mathrm{unobs}, 1}$, convert the fixed-sample exact binomial inversion of \citet{ClopperPearson1934} into a time-uniform sequence across all states $i \in \Sspace$ and all suffix visit counts $m^{(2)}_i = n \ge 1$ via the summable spending schedule
+  \begin{equation}
+    \alpha_{i, n} \;:=\; \frac{\delta_{\mathrm{unobs}, 1}}{N\, n(n + 1)},
+    \qquad
+    \sum_{i=1}^N \sum_{n=1}^\infty \alpha_{i, n} \;=\; \delta_{\mathrm{unobs}, 1},
+    \label{eq:cp-spending}
+  \end{equation}
+  yielding an upper bound $\overline{\rho}_{\mathrm{out}}(i) \in [0, 1]$ on $\rho^*_{\mathrm{out}}(i) := P^*(S^*(i) \setminus O_1(i) \mid i)$ from the suffix hit/visit counts $(m^{(2)}_{\mathrm{in}, i}, m^{(2)}_i)$. Simultaneously, $\delta_{\mathrm{unobs}, 0}$ calibrates a zero-count Bernoulli martingale bounding unobserved edge mass on $C(i) \setminus O_T(i)$ across the full log.
+\end{enumerate}
+
+\begin{theorem}[Fixed-Prefix Conditional-IIA Certificate — Unknown Adjacency]
+\label{thm:prefix-iia}
+Fix any predeclared prefix horizon $T_1 \ge 1$. Under \Cref{ass:logging,ass:trans-expfam} with public step-radius enclosure $S^*(i) \subseteq C(i)$, define on the suffix $t > T_1$ the predictable conditional likelihood ratio
+\[
+  L_t(\theta) \;:=\;
+  \begin{cases}
+    p_\theta(Y_t \mid X_t; O_1(X_t)) / p^*(Y_t \mid X_t, O_1(X_t)), & \text{if } Y_t \in O_1(X_t) \text{ and } |O_1(X_t)| \ge 2,\\
+    1, & \text{otherwise.}
+  \end{cases}
+\]
+Conditional on $\mathcal{F}_{T_1}$, $\E[L_t(\theta) \mid \mathcal{F}_{t-1}] = 1$ identically for all $t > T_1$, so applying \Cref{thm:trans-ellipsoid} to the suffix conditional hits yields an ellipsoid $\Theta^{(2)}_T(\delta_{\mathrm{KG}})$ containing $\theta^*$ simultaneously for all suffix stopping times $T > T_1$ with probability at least $1 - \delta_{\mathrm{KG}}$ and zero wall-blocked candidate bias. Combining $\Theta^{(2)}_T(\delta_{\mathrm{KG}})$ with the summable-budget escape sequence~\eqref{eq:cp-spending} ($\rho^*_{\mathrm{out}}(i) \le \overline{\rho}_{\mathrm{out}}(i)$ simultaneously over all $i$ and $T > T_1$ with probability at least $1 - \delta_{\mathrm{unobs}, 1}$) yields unconditional bounds on $C(i)$:
+\begin{align}
+  p^*_{ij} &\;\ge\; \bigl(1 - \overline{\rho}_{\mathrm{out}}(i)\bigr)\, p^{\mathrm{cond}}_{\mathrm{lo}}(j \mid i), \qquad j \in O_1(i), \label{eq:prefix-iia-uncond}\\
+  \DKL(\pi_i \,\|\, p^*_i) &\;=\; \DKL\!\bigl(\pi_i \,\|\, p^*_{\mathrm{cond}, i}\bigr) - \log\bigl(1 - \rho^*_{\mathrm{out}}(i)\bigr)
+  \;\le\; \DKL\!\bigl(\pi_i \,\|\, p^*_{\mathrm{cond}, i}\bigr) - \log\bigl(1 - \overline{\rho}_{\mathrm{out}}(i)\bigr) \label{eq:prefix-iia-kl}
+\end{align}
+for every policy row with $\mathrm{supp}(\pi_i) \subseteq O_1(i)$.
+\end{theorem}
+
+The proof appears in \texttt{EC.2}. Note that fixing $T_1$ prior to suffix inference is essential for validity across arbitrary suffix stopping times $T > T_1$; choosing a rolling split $T_1 = \lfloor T/2 \rfloor$ at different stopping times would alter earlier increments and break the single Ville supermartingale. Combining the structural transition ellipsoid (\Cref{thm:trans-ellipsoid} or \Cref{thm:prefix-iia}) with time-uniform tabular row-KL and Clopper--Pearson intervals under the full transition budget $\delta_P = \delta_{\mathrm{KG}} + \delta_{\mathrm{row\text{-}KL}} + \delta_{\mathrm{CP}} + \delta_{\mathrm{unobs}}$ yields the combined transition set $\UP(\delta_P)$ (with exact budget shares documented in Table~\texttt{EC.5}).
+
+\subsection{Componentwise Goodness-of-Fit Guard and Explicit Fallback Scope}
+\label{sec:ambiguity-gof}
+
+If \Cref{ass:cost-rkhs} or \Cref{ass:trans-expfam} fails—due to a sharp cost discontinuity, localized shear, or an under-specified complexity bound $(B_q, B_\theta)$—we apply purely data-driven Goodness-of-Fit (GoF) falsification diagnostics to each component independently:
+\begin{itemize}[leftmargin=1.5em,itemsep=1pt]
+  \item \textbf{Cost GoF Predicates:} Reject the structural cost set if any of four diagnostics trigger: (i) an empty intersection $[q^{\mathrm{KG}}_{\mathrm{lo}, i}, q^{\mathrm{KG}}_{\mathrm{hi}, i}] \cap [q^{\mathrm{KT}}_{\mathrm{lo}, i}, q^{\mathrm{KT}}_{\mathrm{hi}, i}] = \emptyset$ at any state; (ii) a positive convex-dual certificate exceeding $10^{-10}$ showing infeasibility of the KT tube over $\{\norm{w}_2 \le B_q\}$; (iii) self-normalized $V_T$-ellipsoid distance from $\hat{w}_T$ to $\{\norm{w}_2 \le B_q\}$ exceeding its theoretical allowance; or (iv) a patch-aggregated sub-Gaussian mean-residual excess over up to $32$ deterministic spatial patches.
+  \item \textbf{Transition GoF Predicates:} Reject the structural transition set if any of four diagnostics trigger: (i) any observed transition falls outside the declared support $N(i)$ or $C(i)$ (in which case the declared support is also discarded); (ii) any row has inconsistent edge bounds ($p_{\mathrm{lo}} > p_{\mathrm{hi}} + 10^{-14}$), infeasible simplex sums ($\sum p_{\mathrm{lo}} > 1 + 10^{-12}$ or $\sum p_{\mathrm{hi}} < 1 - 10^{-12}$), or a downward-rounded signed row-KL lower bound exceeding the tabular row-KL radius by more than $10^{-12}$; (iii) a spatial patch-drift martingale excess across up to $32$ deterministic patches; or (iv) prior-whitened MAP norm $\norm{\Sigma_0^{-1/2}\hat{\theta}_{\mathrm{MAP}}}_2 > \max(3.5, 2.5 B_\theta)$.
+\end{itemize}
+Because GoF acceptance is a finite-power falsification check rather than positive verification of the structural assumptions, we state the exact componentwise coverage contract below (proof in \texttt{EC.2}).
+
+\begin{proposition}[Componentwise Fallback and Joint-Event Coverage]
+\label{prop:gof-fallback}
+Let $F_q, F_P \in \{0, 1\}$ indicate GoF rejection for the cost and transition components, respectively. Whenever $F_q = 1$, the planner replaces the structural cost set with the pre-budgeted continuous-KT tabular intervals calibrated at $\delta_{q,\mathrm{KT}}$; whenever $F_P = 1$, it replaces the structural transition set with the pre-budgeted tabular \texttt{Row-KL $\cap$ CP} set calibrated at $\delta_{\mathrm{row\text{-}KL}} + \delta_{\mathrm{CP}}$ (plus $\delta_{\mathrm{unobs}, 0}$ in the radius regime) under the tabular support and degree-bound conditions. Then:
+\begin{enumerate}[label=(\alph*),leftmargin=2em,itemsep=1pt]
+  \item \textbf{Joint Validity Under Structural Assumptions:} Under \Cref{ass:logging,ass:cost-rkhs,ass:trans-expfam} (and the fixed-prefix condition of \Cref{thm:prefix-iia} in the radius regime), the single shared event $\mathcal{E}_{\mathrm{valid}}(\delta)$ with $\Prob(\mathcal{E}_{\mathrm{valid}}(\delta)) \ge 1 - \delta$ covers all four GoF outcomes $(F_q, F_P) \in \{0, 1\}^2$ simultaneously with no post-selection leakage.
+  \item \textbf{Assumption-1-Only Joint-Event Protection Under Complete Fallback:} Under \Cref{ass:logging} and the tabular support/degree-bound conditions alone (without \Cref{ass:cost-rkhs} or \Cref{ass:trans-expfam}), letting $\mathcal{E}_{\mathrm{tab}}$ denote the pre-budgeted tabular confidence event ($\Prob(\mathcal{E}_{\mathrm{tab}}^c) \le \delta_{\mathrm{tab}} := \delta_{q,\mathrm{KT}} + \delta_{\mathrm{row\text{-}KL}} + \delta_{\mathrm{CP}} + \delta_{\mathrm{unobs}, 0} < \delta$), the joint event of complete fallback and certificate failure satisfies
+  \[
+    \Prob\bigl(F_q = 1,\; F_P = 1,\;\text{and }(q^*, P^*) \notin \Uq^{\mathrm{tab}} \times \UP^{\mathrm{tab}}\bigr) \;\le\; \delta_{\mathrm{tab}} \;<\; \delta.
+  \]
+  (An analogous inequality holds for all-tabular fallback if either detector triggers a joint tabular recomputation; if only one component falls back, the surviving structural component retains its corresponding \Cref{ass:cost-rkhs} or \Cref{ass:trans-expfam} premise.)
+\end{enumerate}
+\end{proposition}
+
+Notice the distinction in \Cref{prop:gof-fallback}(b): the inequality bounds the \emph{joint} probability of fallback and failure rather than claiming conditional $1 - \delta$ coverage given rejection. As \Cref{sec:exp-misspec} shows, these predicates reject discontinuous cliffs on every tested combination while triggering zero false fallbacks across all eight confirmation networks.
+
+% --- END sections/sec4_kriging_green_ambiguity.tex ---
+
+% --- BEGIN sections/sec5_occupancy_duality_and_synthesis.tex ---
+\section{Global Occupancy Upper Relaxation, Polymatroid Lower Bounds, and Quotient Synthesis}
+\label{sec:duality}
+
+Equipped with the seam-free portal quotient (\Cref{sec:portal}) and the non-rectangular ambiguity sets $\Uq(\delta_q) \times \UP(\delta_P)$ (\Cref{sec:ambiguity}), we now construct tight, verifiable two-sided value certificates~\eqref{eq:intro-sandwich} without incurring the NP-hardness of general non-rectangular robust MDPs \citep{WiesemannKuhnRustem2013}.
+
+\subsection{Closed-Form Global Coupled Occupancy Upper Relaxation}
+\label{sec:duality-upper}
+
+Fix a target query $(s_0, G)$ and a candidate policy $\pi$ that is proper from $s_0$ and supported within the certified support ($N(i)$ under \texttt{KG-Known}, or $O_1(i)$ on coupled rows and $O_T(i)$ on fallback rows under \texttt{KG-Radius}) across its reachable transient domain $\mathcal{R}^\pi(s_0) \subseteq \Xext$. Because the controlled transition kernel $\Pi$ is chosen directly by the decision maker rather than perturbed by passive uncertainty, the policy's exact transient occupancy measure
+\begin{equation}
+  \nu^\pi \;:=\; \bigl(I - \Pi_{\Xext\Xext}^\top\bigr)^{-1} e_{s_0} \;\in\; \R_{\ge 0}^{|\Xext|}
+  \label{eq:occupancy-measure}
+\end{equation}
+(understood on $\mathcal{R}^\pi(s_0)$ when properness is local to $\mathcal{R}^\pi(s_0)$) does not depend on the unknown passive kernel or holding costs. Substituting~\eqref{eq:stage-cost} into~\eqref{eq:policy-cost} yields
+\begin{equation}
+  J^\pi(s_0; G) \;=\; \underbrace{\sum_{i \in \Xext} \nu^\pi_i\, q^*_i}_{\text{coupled cost functional}}
+  \;+\; \lambda \underbrace{\sum_{i \in \Xext} \nu^\pi_i\, \DKL(\pi_i \,\|\, p^*_i)}_{\text{coupled transition functional}}.
+  \label{eq:cost-decomp}
+\end{equation}
+Notice an important convexity structure: substituting the exponential-family kernel~\eqref{eq:expfam-kernel} makes $\theta \mapsto \sum_i \nu^\pi_i [\log Z_i(\theta) - \bar{\phi}_{\pi,i}^\top \theta]$ \emph{convex} in $\theta$, so maximizing it exactly over the ellipsoid $\Theta_T$ is a nonconvex maximization of a convex function. Exploiting parameter-independent occupancy $\nu^\pi$, we derive a \emph{tractable closed-form convex-majorant upper relaxation} that bounds the exact coupled supremum cleanly without state-space lifting.
+
+Partition occupied transient states into the set $\mathcal{M} \subseteq \Xext$ of coupled structural rows (rows where the structural transition ellipsoid is active, $\mathrm{supp}(\pi_i)$ lies in the fitted model support, and nominal probabilities are numerically well-conditioned) and the remaining fallback rows $\Xext \setminus \mathcal{M}$ (each charged its certified tabular row-KL bound $r^{\mathrm{tab}}_i(\pi_i)$). On $\mathcal{M}$, let $p_{\hat{\theta}, i}$ denote the structural MAP transition row and define the \emph{occupancy-weighted global drift discrepancy vector}
+\begin{equation}
+  g^\pi \;:=\; \sum_{i \in \mathcal{M}} \nu^\pi_i \bigl(\bar{\phi}_{\hat{\theta}, i} - \bar{\phi}_{\pi, i}\bigr) \;\in\; \R^{d_\theta},
+  \qquad
+  \bar{\phi}_{\hat{\theta}, i} := \sum_j p_{\hat{\theta}, ij}\phi(i, j),
+  \quad
+  \bar{\phi}_{\pi, i} := \sum_j \pi_{ij}\phi(i, j).
+  \label{eq:global-drift-discrepancy}
+\end{equation}
+
+\begin{theorem}[Closed-Form Global Coupled Occupancy Upper Relaxation $\Uglob(\pi)$]
+\label{thm:global-occupancy}
+Let $\pi$ be any proper policy from $s_0$ supported on the certified support, with transient occupancy $\nu^\pi$ in~\eqref{eq:occupancy-measure} and common terminal offset $\phi_{\mathrm{goal}} \in \R$ ($\phi_{\mathrm{goal}} = 0$ under the main-text convention of \Cref{sec:problem-model}). On the joint statistical event $\mathcal{E}_{\mathrm{valid}}(\delta)$ of \Cref{thm:cost-band,thm:trans-ellipsoid,thm:prefix-iia}, the true deployed cost $J^\pi(s_0; G)$ satisfies $J^\pi(s_0; G) \le \Uglob(\pi)$, where
+\begin{equation}
+  \Uglob(\pi) \;:=\; \phi_{\mathrm{goal}} \;+\; U^{\mathrm{cost}}_{\mathrm{global}}(\nu^\pi) \;+\; \lambda\, U^{\mathrm{KL}}_{\mathrm{global}}(\nu^\pi, \pi)
+  \label{eq:u-global-def}
+\end{equation}
+with:
+\begin{enumerate}[label=(\alph*),leftmargin=2em,itemsep=2pt]
+  \item \textbf{Coupled Cost Upper Bound:} Setting $z_\nu := V_T^{-1}\Psi^\top\nu^\pi$, $U^{\mathrm{cost}}_{\mathrm{global}}(\nu^\pi)$ equals the minimum of the tabular pointwise sum $\sum_{i \in \Xext} \nu^\pi_i q_{\mathrm{hi}, i}$ and the coupled ridge-ellipsoid bound
+  \begin{equation}
+    U^{\mathrm{cost}}_{\mathrm{KG}}(\nu^\pi)
+    \;:=\; \inner{\nu^\pi}{\onevec} q_{\mathrm{mid}} + z_\nu^\top b_T
+    + \beta_{\mathrm{noise}, T}\norm{z_\nu}_{V_T}
+    + \kappa_q B_q \norm{z_\nu}_2
+    + \Delta_{\mathrm{trunc}}(\nu^\pi),
+    \label{eq:u-global-cost}
+  \end{equation}
+  where $\Delta_{\mathrm{trunc}}(\nu^\pi)$ is the signed-coefficient truncation bound in~\eqref{eq:cost-trunc-signed} (and $U^{\mathrm{cost}}_{\mathrm{global}}$ reduces to $\sum_i \nu^\pi_i q_{\mathrm{hi}, i}$ if cost GoF fallback is active).
+  \item \textbf{Coupled Transition Convex-Majorant Bound:} Writing $\delta\theta = \theta - \hat{\theta}_{\mathrm{MAP}}$ with $\norm{L_P \delta\theta}_2 \le R_T$, bounding each coupled row's log-partition increment by the minimum of its self-concordant quadratic majorant $\bar{\phi}_{\hat{\theta}, i}^\top \delta\theta + \frac{1}{2}\psi_{\mathrm{sc}}(\bar{\delta}_i)\,\mathrm{Var}_{p_{\hat{\theta}, i}}(\phi_i^\top \delta\theta)$ (where $\bar{\delta}_i := R_T \max_{j,u}\norm{L_P^{-\top}(\phi(i,j)-\phi(i,u))}_2$) and its global B\"ohning quadratic majorant yields the hybrid closed-form upper relaxation
+  \begin{align}
+    U^{\mathrm{KL}}_{\mathrm{global}}(\nu^\pi, \pi)
+    &\;:=\; \sum_{i \in \mathcal{M}} \nu^\pi_i \DKL(\pi_i \,\|\, p_{\hat{\theta}, i})
+    \;+\; R_T \norm{L_P^{-\top} g^\pi}_2 \notag\\
+    &\qquad +\; \frac{R_T^2}{2}\, \min\Bigl\{\lambda_{\max}\!\bigl(L_P^{-\top} Q^\pi_{\mathrm{sc}} L_P^{-1}\bigr),\; \lambda_{\max}\!\bigl(L_P^{-\top} Q^\pi_{\mathrm{Bohn}} L_P^{-1}\bigr)\Bigr\} \notag\\
+    &\qquad +\; \sum_{i \in \mathcal{M}} \nu^\pi_i \Bigl(2\varepsilon_{\mathrm{logit}} + r_{\mathrm{unobs}, i}\Bigr)
+    \;+\; \sum_{i \in \Xext \setminus \mathcal{M}} \nu^\pi_i\, r^{\mathrm{tab}}_i(\pi_i),
+    \label{eq:u-global-kl}
+  \end{align}
+  where $Q^\pi_{\mathrm{sc}} := \sum_{i \in \mathcal{M}} \nu^\pi_i \psi_{\mathrm{sc}}(\bar{\delta}_i)\, \mathrm{Cov}_{p_{\hat{\theta}, i}}(\phi(i, \cdot)) \succeq 0$, $Q^\pi_{\mathrm{Bohn}} := \frac{1}{2}\sum_{i \in \mathcal{M}} \nu^\pi_i \sum_j (\phi(i,j)-\bar{\phi}^{\mathrm{unif}}_i)(\phi(i,j)-\bar{\phi}^{\mathrm{unif}}_i)^\top \succeq 0$, and $r_{\mathrm{unobs}, i} = 0$ under \texttt{KG-Known} or $-\log(1 - \overline{\rho}_{\mathrm{out}}(i))$ under \texttt{KG-Radius}.
+\end{enumerate}
+\end{theorem}
+
+Evaluating $\Uglob(\pi)$ requires one sparse linear solve $(I - \Pi_{\Xext\Xext}^\top)\nu^\pi = e_{s_0}$, edge-wise assembly of the $d_\theta \times d_\theta$ covariance matrices $Q^\pi_{\mathrm{sc}}$ and $Q^\pi_{\mathrm{Bohn}}$, an $O(d_\theta^3)$ symmetric eigensolve for the spectral curvature cap, and an $O(d_\theta^2)$ triangular solve for the first-order term $L_P^{-\top} g^\pi$ (with $d_\theta \ll N$; in our three-dimensional confirmation study, $d_\theta = 49$ versus $N \approx 15{,}600$).
+
+\begin{remark}[Mechanism of Occupancy Coupling Relative to $s$-Rectangular Row Projection]
+\label{rem:triangle-cancel}
+Compare the first-order uncertainty term in~\eqref{eq:u-global-kl} with its $s$-rectangular structural row-projected counterpart $\Urow(\pi)$ (which permits a distinct worst-case $\theta_i \in \Theta_T$ at every state $i \in \mathcal{M}$):
+\begin{equation}
+  R_T \norm{L_P^{-\top} \sum_{i \in \mathcal{M}} \nu^\pi_i \bigl(\bar{\phi}_{\hat{\theta}, i} - \bar{\phi}_{\pi, i}\bigr)}_2
+  \;\;\le\;\;
+  R_T \sum_{i \in \mathcal{M}} \nu^\pi_i \norm{L_P^{-\top}\bigl(\bar{\phi}_{\hat{\theta}, i} - \bar{\phi}_{\pi, i}\bigr)}_2.
+  \label{eq:triangle-gap}
+\end{equation}
+On the right-hand side (the row-wise analogue of \citealt[Section~5.1]{NilimElGhaoui2005}), nature chooses an adversarial drift vector opposing the policy at each visited state independently. On the left-hand side ($\Uglob$), restricting nature to a single shared $\theta \in \Theta_T$ allows opposing local feature discrepancies across turns, corridors, and zones to cancel inside $g^\pi$ (though on aligned single-direction paths the triangle inequality need not be strict). Taking $U(\pi) := \min\{\Uglob(\pi), \Urow(\pi)\}$ ensures that the reported bound is no larger than $\Urow(\pi)$. In the confirmation study (\Cref{sec:computational}), $\Uglob$ was $37.04\%$ smaller than $U_{\mathrm{struct\text{-}row}}$ on the same deployed \texttt{PQ} policies.
+\end{remark}
+
+\begin{proposition}[Certification of Constrained Operational Policies]
+\label{prop:constrained-ops}
+Fix a query $(s_0, G)$ with common terminal offset $\phi_{\mathrm{goal}} \in \R$ ($\phi_{\mathrm{goal}} = 0$ in the main-text convention) and an operational policy class $\Pi_{\mathrm{ops}}$ contained in the admissible stationary directly controlled policies, with constrained optimum $V^*_{\mathrm{ops}}(s_0; G) := \inf_{\mu \in \Pi_{\mathrm{ops}}} J^\mu(s_0; G)$ (taking $J^\mu = +\infty$ for any improper policy $\mu$). Let $\pi \in \Pi_{\mathrm{ops}}$ be any feasible policy (possibly constructed from $\mathcal{D}_T$) that is proper from $s_0$ and satisfies $\mathrm{supp}(\pi_i) \subseteq S_{\mathrm{cert}, i}$ on every reachable transient state $i \in \mathcal{R}^\pi(s_0)$, where $S_{\mathrm{cert}, i}$ is $N(i) = S^*(i)$ under \texttt{KG-Known}, $O_1(i)$ on coupled \texttt{KG-Radius} rows, and $O_T(i)$ on tabular fallback rows. On the shared simultaneous event $\mathcal{E}_{\mathrm{valid}}(\delta)$ of \Cref{thm:cost-band,thm:trans-ellipsoid,thm:prefix-iia}, consuming zero additional failure budget,
+\begin{equation}
+  L_{\mathrm{low}}(s_0; G) \;\le\; V^*(s_0; G) \;\le\; V^*_{\mathrm{ops}}(s_0; G) \;\le\; J^\pi(s_0; G) \;\le\; U(\pi) \;=\; \min\bigl\{\Uglob(\pi),\, \Urow(\pi)\bigr\},
+  \label{eq:constrained-sandwich}
+\end{equation}
+where $L_{\mathrm{low}}(s_0; G)$ is any same-event unconstrained lower certificate (including $L_{\mathrm{base}}$ in \Cref{thm:lower-bound} or $L_{\mathrm{coupled}}$ in \Cref{prop:coupled-lower}, shifted by $\phi_{\mathrm{goal}}$) and both $\Uglob(\pi)$ and $\Urow(\pi)$ include the common terminal offset $\phi_{\mathrm{goal}}$.
+\end{proposition}
+
+Because direct control fixes $\nu^\pi$ on $\mathcal{R}^\pi(s_0)$ independently of $(q^*, P^*)$, \Cref{thm:global-occupancy} certifies \emph{any} feasible operational rule without re-solving a constrained robust DP (proof in \texttt{EC.3}). Two scope boundaries should be noted. First, $L_{\mathrm{low}}(s_0; G)$ bounds the \emph{unconstrained} optimum $V^*(s_0; G) \le V^*_{\mathrm{ops}}(s_0; G)$; when operational constraints bind severely (such as corridor curfews where $J^\pi \gg V^*$), the lower end of~\eqref{eq:constrained-sandwich} remains uninformative about $V^*_{\mathrm{ops}}$, whereas $U(\pi)$ still sharply tracks $J^\pi$. Second, when operational rules are defined relative to the data-estimated nominal kernel $\hat{p}$ (as in our expediting caps $\pi_{ij} \le \kappa_{\mathrm{cap}}\hat{p}_{ij}$ and nominal blend $\beta_{\mathrm{ops}} = 0.35$ in \Cref{sec:exp-fulfillment}), $\Pi_{\mathrm{ops}}(\mathcal{D}_T)$ is a data-dependent class whose feasibility holds relative to $\hat{p}$ rather than the unknown $p^*$;~\eqref{eq:constrained-sandwich} still holds pathwise on $\mathcal{E}_{\mathrm{valid}}(\delta)$ for every realized proper $\pi \in \Pi_{\mathrm{ops}}(\mathcal{D}_T)$. In implementation, properness is verified deterministically via forward reachability from $s_0$ and backward absorption from $G$ on the positive policy graph, certified support is verified row-by-row against the active reference table, and membership $\pi \in \Pi_{\mathrm{ops}}$ is enforced by the caller's policy constructor.
+
+\subsection{Non-Teleporting Optimistic Lower Bounds via Polymatroid Water-Filling}
+\label{sec:duality-lower}
+
+Naive one-step lower bounds ($L_1(s_0) = q_{\mathrm{lo}}(s_0)$) collapse near zero on long paths, while naive multi-step optimistic bounds that allow unobserved escape mass to jump directly to $G$ (``goal teleportation'') collapse multi-hop geometry. To compute a strictly non-teleporting lower bound $L(s_0; G) \le V^*(s_0; G)$, recall from~\eqref{eq:cole-hopf}--\eqref{eq:mmatrix-system} that $V^*(s_0; G) = -\lambda \log z^*_G(s_0)$. For any certified optimistic survival envelope $\overline{\beta}_i := e^{-q_{\mathrm{lo}, i}/\lambda} \ge \beta^*_i$ and any row-wise optimistic transition outer set $\mathcal{P}_i \ni p^*_i$ supported strictly within the local graph $N(i)$ or step-radius graph $C(i)$, any vector $\overline{z} \in (0, 1]^N$ with $\overline{z}_G = \onevec_G$ satisfying the optimistic Bellman supersolution inequality
+\begin{equation}
+  \overline{z}_i \;\ge\; \overline{\beta}_i \max_{p_i \in \mathcal{P}_i} \sum_{j \in \mathrm{supp}(\mathcal{P}_i)} p_{ij}\, \overline{z}_j
+  \qquad \forall\, i \in \Xext
+  \label{eq:optimistic-supersol}
+\end{equation}
+certifies $\overline{z} \ge z^*_G$ componentwise by inverse-positivity of $I - M^*_{\Xext\Xext}$, hence $L(s_0; G) := -\lambda \log \overline{z}(s_0) \le V^*(s_0; G)$.
+
+We compute two complementary non-teleporting lower bounds and take their certified baseline maximum $L_{\mathrm{base}} := \max(\Lpoly, \Lrow)$ (evaluating $\Lrow$ is enabled via a planner flag across all confirmation and supplementary studies, and automatically when no structural row table is active; when no multi-step lower support table is available, the planner invokes a separate same-event one-step bound returning at least $q_{\mathrm{lo}}(s_0)$ plus any certified non-goal successor-cost lower term):
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Rado--Edmonds Polymatroid Water-Filling Bound ($\Lpoly$):} On each state $i$, let $[p_{\mathrm{lo}, ij}, p_{\mathrm{hi}, ij}]$ be certified entrywise transition intervals on the local support $S_i$ ($N(i)$ under \texttt{KG-Known}, or $C(i)$ under \texttt{KG-Radius}), and let $U_i := S_i \setminus O_T(i)$ be the unobserved subset with certified aggregate unobserved-mass cap $\overline{\rho}_{\mathrm{unobs}}(i)$ (bounded by the minimum of the simplex complement, Dirichlet row-KL cap, zero-count Bernoulli martingale, and—when $O_1(i) \subseteq O_T(i)$—the prefix escape bound $\overline{\rho}_{\mathrm{out}}(i)$). Shifting variables by $p_{\mathrm{lo}, ij}$ leaves total residual mass $1 - \sum_{j \in S_i} p_{\mathrm{lo}, ij}$ and residual unobserved cap $\tilde{\rho}_i := \max(0, \overline{\rho}_{\mathrm{unobs}}(i) - \sum_{j \in U_i} p_{\mathrm{lo}, ij})$. Maximizing $\sum_{j \in S_i} p_{ij} \overline{z}_j$ over this box-simplex set with laminar cap on $U_i$ is linear optimization over a truncated polymatroid base polytope \citep{Edmonds1970}. Sorting neighbors in descending order of $\overline{z}_j$ and greedily allocating residual mass up to $p_{\mathrm{hi}, ij} - p_{\mathrm{lo}, ij}$ subject to $\tilde{\rho}_i$ solves the exact inner LP in $O(|S_i|\log|S_i|)$ time; our solver certifies every row's inner value via an explicit outward-evaluated \emph{weak LP dual} upper bound without relying on zero numerical duality gap.
+  \item \textbf{Multi-Step Row-KL Optimistic Policy Iteration ($\Lrow$):} Defining the parameter-only reverse-KL radius $r^{\mathrm{param}}_i := \frac{1}{2} R_T^2 \min\bigl\{\psi_{\mathrm{sc}}(\bar{\delta}_i)\,\lambda_{\max}(L_P^{-\top}\mathrm{Cov}_{p_{\hat{\theta}, i}}(\phi_i) L_P^{-1}),\; \lambda_{\max}(L_P^{-\top} Q^{\mathrm{Bohn}}_i L_P^{-1})\bigr\}$, Pinsker's inequality and Hoeffding's lemma yield the exact certified conditional row-KL radius
+  \begin{equation}
+    r^{\mathrm{KG}}_i \;:=\; r^{\mathrm{param}}_i + \varepsilon_{\mathrm{logit}}\sqrt{2\,r^{\mathrm{param}}_i} + \frac{1}{2}\varepsilon_{\mathrm{logit}}^2
+    \label{eq:certified-row-kl-radius}
+  \end{equation}
+  for $\DKL(p_{\hat{\theta}, i} \,\|\, p^*_{\mathrm{cond}, i}) \le r^{\mathrm{KG}}_i$ (derived in \texttt{EC.3}). Under \texttt{KG-Known}, we solve optimistic policy iteration over the convex $\phi$-divergence dual \citep{BenTal2013} on $N(i)$ using radius $r^{\mathrm{KG}}_i$; under \texttt{KG-Radius}, adding $-\log(1 - \overline{\rho}_{\mathrm{out}}(i))$ forms the unconditional row-KL radius on $O_1(i)$, paired with a weak Lagrangian dual allowing total mass on $O_1(i)$ in $[1 - \overline{\rho}_{\mathrm{out}}(i), 1]$ and upper-bounding escape value by the best local escape successor in $C(i) \setminus O_1(i)$ (or tabular row-KL balls under GoF fallback). At termination, we verify~\eqref{eq:optimistic-supersol} via outward weak-dual evaluation; if desirability-space verification fails or underflows, the solver applies a value-space multiplicative contraction using the maximum one-step optimistic Bellman defect $\eta_{\max}$ and relative margin $\epsilon_{\mathrm{fl}} := \eta_{\max} / q_{\min}$ (certifying $\phi_{\mathrm{goal}} + (1 - \epsilon_{\mathrm{fl}}) V_{s_0}$ whenever optimistic weights are positive and finite and $\epsilon_{\mathrm{fl}}$ is finite with $\epsilon_{\mathrm{fl}} < 0.5$, and returning $-\infty$ otherwise).
+\end{enumerate}
+
+\begin{theorem}[Certified Non-Teleporting Optimistic Lower Bounds]
+\label{thm:lower-bound}
+On the joint statistical event $\mathcal{E}_{\mathrm{valid}}(\delta)$, every state's true transition row $p^*_i$ belongs to both the truncated box-simplex outer set and the certified row-KL outer set (incorporating~\eqref{eq:certified-row-kl-radius} and $\overline{\rho}_{\mathrm{out}}(i)$ when active). Consequently, any supersolutions $\overline{z}^{\mathrm{poly}}$ and $\overline{z}^{\mathrm{row}}$ satisfying~\eqref{eq:optimistic-supersol} (via their certified weak-dual upper envelopes) satisfy $\overline{z}^{\mathrm{poly}} \ge z^*_G$ and $\overline{z}^{\mathrm{row}} \ge z^*_G$ componentwise, so
+\begin{equation}
+  L_{\mathrm{base}}(s_0; G) \;:=\; \max\bigl\{\Lpoly(s_0; G),\; \Lrow(s_0; G)\bigr\} \;\le\; V^*(s_0; G)
+  \label{eq:lower-combined}
+\end{equation}
+holds simultaneously for all target queries $(s_0, G)$ without goal teleportation outside $S_i$.
+\end{theorem}
+
+The full proof—including the truncated polymatroid rank function, weak-dual certification for both $\Lpoly$ and $\Lrow$, and the value-space contraction fallback—appears in Electronic Companion~\texttt{EC.3}.
+
+\begin{proposition}[Row Intersections and Non-Rectangular Active-Subspace Lower Certification]
+\label{prop:coupled-lower}
+Condition on the shared event $\mathcal{E}_{\mathrm{valid}}(\delta)$ without consuming additional failure budget.
+\begin{enumerate}[label=(\alph*),leftmargin=2em,itemsep=2pt]
+  \item \textbf{Pairwise Row Intersections ($L_{\mathrm{int}}$):} Let $L_{\mathrm{box}\cap\mathrm{KG}}(s_0; G)$ and $L_{\mathrm{box}\cap\mathrm{tab}}(s_0; G)$ denote optimistic lower bounds certified by applying the minimum of the box-simplex and respective reverse-KL weak-dual upper envelopes row-by-row on the local support (setting $L_{\mathrm{box}\cap\mathrm{KG}} = -\infty$ if the structural table is inactive). Then
+  \begin{equation}
+    L_{\mathrm{int}}(s_0; G) \;:=\; \max\bigl\{L_{\mathrm{base}}(s_0; G),\; L_{\mathrm{box}\cap\mathrm{KG}}(s_0; G),\; L_{\mathrm{box}\cap\mathrm{tab}}(s_0; G)\bigr\} \;\le\; V^*(s_0; G).
+    \label{eq:lower-intersect}
+  \end{equation}
+  \item \textbf{Active-Subspace Polytope Lower Bound ($L_{\mathrm{sub}}$ and $L_{\mathrm{coupled}}$):} Suppose the structural transition ellipsoid is active under \texttt{KG-Known} with aligned local support ($N(i)$ matching the lower-support table and zero unobserved escape mass), centered at $\tilde{\theta}$ with radius $R_T$. Write $u^* := L_P(\theta^* - \tilde{\theta})/R_T$ when $R_T > 0$ and $u^* := 0$ when $R_T = 0$ (so $\norm{u^*}_2 \le 1$), and define exact centered whitened edge features $d_{ij} := R_T L_P^{-\top}(\phi(i,j) - \bar{\phi}_{\tilde{\theta}, i})$ together with their computed exterior vectors $\widehat{d}_{ij}$ stacked row-wise into $\widehat{D}_{\mathrm{ext}} \in \R^{m_{\mathrm{ext}} \times d_\theta}$ (where $m_{\mathrm{ext}}$ counts exterior edges). For any $k \in \{1, \dots, \min(4, d_\theta, m_{\mathrm{ext}})\}$, let $U_k \in \R^{d_\theta \times k}$ equal $I_{d_\theta}$ when $k = d_\theta$ and otherwise hold the top-$k$ right singular vectors of $\widehat{D}_{\mathrm{ext}}$, set $g_{ij} := U_k^\top \widehat{d}_{ij}$, and let $r^\uparrow_{ij}$ bound the edgewise orthogonal-plus-numerical remainder so that $d_{ij}^\top u^* \le g_{ij}^\top a^* + r^\uparrow_{ij}$ for $a^* := U_k^\top u^* \in B_2^k(s) \subseteq \mathrm{conv}(\mathcal{V}_k)$, where $\mathcal{V}_k$ is a circumscribed outer polytope with verified inradius at least $s \ge \norm{U_k}_2$. Choosing vertex-independent row blend weights $\alpha_i \in [0, 1]$ maintaining a strictly positive effective cost floor $q_{\mathrm{eff}, i} \ge q_0 > 0$ (and setting $L_{\mathrm{sub}} = -\infty$ when $\max_{i \in \Xext} \alpha_i = 0$ or the subspace branch is inactive), the relaxed Bregman-tangent objective is affine in $a$ for every fixed proper policy, so its infimum $G_\alpha(a)$ over proper policies is concave in $a$. Certifying $L_{\mathrm{cert}}(v) \le G_\alpha(v)$ at every vertex $v \in \mathcal{V}_k$ via a relaxed sum-of-logarithms Bellman backup $T_{\mathrm{rel}} \le T_{\mathrm{shared}}$ and H\"older subsolution scaling $\gamma = 1 - \epsilon$ ($\epsilon \ge \eta / (q_0 + \eta)$) yields
+  \begin{align}
+    L_{\mathrm{sub}}(s_0; G) &\;:=\; \min_{v \in \mathcal{V}_k} L_{\mathrm{cert}}(v) \;\le\; G_\alpha(a^*) \;\le\; V^*(s_0; G), \notag\\
+    L_{\mathrm{coupled}}(s_0; G) &\;:=\; \max\bigl\{L_{\mathrm{int}}(s_0; G),\; L_{\mathrm{sub}}(s_0; G)\bigr\} \;\le\; V^*(s_0; G).
+    \label{eq:lower-coupled}
+  \end{align}
+\end{enumerate}
+\end{proposition}
+
+\Cref{prop:coupled-lower} (proved in \texttt{EC.3}, with analytic vertex constructions $|\mathcal{V}_k| = 2, 12, 20, 24$ for $k = 1, 2, 3, 4$) exposes a structural \emph{computational and spectral asymmetry} between upper and lower non-rectangular certification. Fixed-policy upper evaluation (\Cref{thm:global-occupancy}) fixes $\nu^\pi$ once via a sparse transpose occupancy solve, aggregates edge features into a single $d_\theta$-dimensional direction $g^\pi$, and computes the parameter support function via an $O(d_\theta^2)$ triangular solve and an $O(d_\theta^3)$ dense spectral cap (reusing the sparse LU for auxiliary verifier checks). By contrast, coupled lower certification must optimize over all policies simultaneously for every $\theta \in \Theta_T$: our active-subspace relaxation solves a relaxed policy-optimization problem at each of $|\mathcal{V}_k|$ outer vertices while paying the discarded edgewise orthogonal remainder $r^\uparrow_{ij}$ at every occupied row. Letting $\sigma_1 \ge \dots \ge \sigma_{d_\theta} \ge 0$ denote the singular values of the full modeled-support whitened transition feature matrix (evaluated prior to query-specific exterior restriction $\widehat{D}_{\mathrm{ext}}$, which selects $U_k$ in the reduced-dimension branch), whenever $\sum_r \sigma_r^2 > 0$ we summarize spectral concentration via the participation-ratio effective rank and top-$k$ energy fraction,
+\begin{equation}
+  d_{\mathrm{eff}}(P) \;:=\; \frac{\bigl(\sum_{r=1}^{d_\theta} \sigma_r^2\bigr)^2}{\sum_{r=1}^{d_\theta} \sigma_r^4},
+  \qquad
+  E_k(P) \;:=\; \frac{\sum_{r=1}^{k} \sigma_r^2}{\sum_{r=1}^{d_\theta} \sigma_r^2}.
+  \label{eq:eff-rank}
+\end{equation}
+While $d_{\mathrm{eff}}(P)$ and $E_k(P)$ are empirical diagnostics rather than an exponential hardness theorem for KL-SSPs (in contrast to general non-rectangular RMDPs in \citealt{WiesemannKuhnRustem2013}), they explain why $L_{\mathrm{coupled}}$ delivers substantial tightening in low-dimensional drift regimes ($d_{\mathrm{eff}}(P) \approx 2$) yet yields marginal gains in diffuse high-dimensional RKHS models ($d_{\mathrm{eff}}(P) \approx 38$--$39$, \Cref{sec:exp-conservatism}).
+
+\subsection{Coarse-to-Fine Quotient Policy Synthesis and Simultaneous Certification}
+\label{sec:duality-synthesis}
+
+Combining \Cref{sec:portal,sec:ambiguity,sec:duality-upper,sec:duality-lower} yields the \textbf{Portal-Quotient Kriging--Green (\texttt{PQ-KG})} planner summarized in \Cref{alg:pq-kg}. Offline, it builds the separator $\Gamma$, the ambiguity sets with componentwise GoF safeguards, and the pre-factored interior M-matrices; online, for each unseen query $(s_0, G)$, it checks certified reachability, synthesizes available proper candidates (baseline \texttt{PQ-KG} uses $0$ coarse polishing rounds, whereas confirmation \texttt{FS-KG} uses $1$ full-state row-improvement round, isolated in \Cref{sec:exp-conservatism}), selects the candidate minimizing $U(\pi) = \min\{\Uglob(\pi), \Urow(\pi)\}$ with zero post-selection bias on $\mathcal{E}_{\mathrm{valid}}(\delta)$, and returns the certified two-sided bracket $[L(s_0; G), U(s_0; G)]$.
+
+\begin{algorithm}[t]
+\caption{Portal-Quotient Kriging--Green Planning and Global Occupancy Certification (\texttt{PQ-KG})}
+\label{alg:pq-kg}
+\begin{algorithmic}[1]
+\Require Predictable trajectory log $\mathcal{D}_T$, failure budget $\delta = \delta_q + \delta_P$, support regime (\texttt{KG-Known} or fixed-prefix \texttt{KG-Radius}), prior bounds $(B_q, B_\theta)$.
+\Statex \textbf{Offline Stage (Once per Network Instance):}
+\State Discover vertex separator $\Gamma$ and interior zones $\{\mathcal{R}_c\}_{c=1}^C$ from empirical flux graph.
+\State Construct $\Uq(\delta_q)$ (\Cref{thm:cost-band}) and $\UP(\delta_P)$ (\Cref{thm:trans-ellipsoid} or \Cref{thm:prefix-iia}); apply componentwise GoF checks (\Cref{prop:gof-fallback}) and determine active policy-support graph $\mathcal{G}_{\mathrm{cert}}$.
+\State Pre-factor interior M-matrices $A_{\mathcal{R}_c\mathcal{R}_c}$ and build binary PoU cut $\mathcal{B}$ using child conservation (\Cref{thm:pou-conservation}).
+\Statex \textbf{Online Stage (Per Unseen Query $(s_0, G)$):}
+\State Compute $L(s_0; G) \leftarrow L_{\mathrm{base}}(s_0; G) = \max\{\Lpoly(s_0; G), \Lrow(s_0; G)\}$ via \Cref{thm:lower-bound} (optionally tightened to $L_{\mathrm{coupled}}(s_0; G)$ via \Cref{prop:coupled-lower}; one-step bound if no multi-step lower support table is available; $-\infty$ if every contraction check fails).
+\If{$G$ is not certifiably reachable from $s_0$ in $\mathcal{G}_{\mathrm{cert}}$}
+  \State \Return $\text{status} = \textsc{NotCertifiable}$, $L(s_0; G)$, $U(s_0; G) = +\infty$.
+\EndIf
+\State Build candidate set $\mathcal{C}$ via Howard sweeps on~\eqref{eq:coarse-operators} with full-state residual check (including $\hat{\pi}_{\mathrm{rob}}$, and $\hat{\pi}_{\mathrm{MAP}}$ if both cost and transition GoF passed with usable tables).
+\For{each proper candidate $\pi \in \mathcal{C}$}
+  \State Solve $(I - \Pi_{\Xext\Xext}^\top)\nu^\pi = e_{s_0}$ and compute $U(\pi) = \min\{\Uglob(\pi), \Urow(\pi)\}$ (\Cref{thm:global-occupancy}).
+\EndFor
+\If{no $\pi \in \mathcal{C}$ achieves finite certified $U(\pi)$}
+  \If{a positive-floor ($l_{ij} > 0$) simple path $\pi_{\mathrm{sp}}$ from $s_0$ to $G$ exists in $\mathcal{G}_{\mathrm{cert}}$}
+    \State \Return $\hat{\pi} \leftarrow \pi_{\mathrm{sp}}$ and $[L(s_0; G),\, \phi_{\mathrm{goal}} + \sum_{(i,j)\text{ on }\pi_{\mathrm{sp}}}(q_{\mathrm{hi}, i} - \lambda\log l_{ij})]$.
+  \EndIf
+  \State \Return $\text{status} = \textsc{CertificateUnavailable}$, $L(s_0; G)$, $U(s_0; G) = +\infty$.
+\EndIf
+\State Select $\hat{\pi} \leftarrow \arg\min_{\pi \in \mathcal{C}} U(\pi)$ (ties broken to $\hat{\pi}_{\mathrm{rob}}$) and set $U(s_0; G) \leftarrow U(\hat{\pi})$.
+\State \Return Certified proper policy $\hat{\pi}$ and two-sided certificate $[L(s_0; G), U(s_0; G)]$.
+\end{algorithmic}
+\end{algorithm}
+
+\begin{corollary}[Exact Real-Arithmetic Simultaneous Statistical Certification]
+\label{cor:ieee-cert}
+In exact real arithmetic, suppose \Cref{ass:logging,ass:cost-rkhs,ass:trans-expfam} hold (with the fixed-prefix condition of \Cref{thm:prefix-iia} in the radius regime). Then on the single shared model event $\mathcal{E}_{\mathrm{valid}}(\delta)$ with $\Prob(\mathcal{E}_{\mathrm{valid}}(\delta)) \ge 1 - \delta$, simultaneously for all unseen target queries $(s_0, G)$ on the network instance, \Cref{alg:pq-kg} satisfies $L(s_0; G) \le V^*(s_0; G)$ unconditionally, and whenever $(s_0, G)$ is certifiably reachable from $s_0$ in $\mathcal{G}_{\mathrm{cert}}$, it returns a proper policy $\hat{\pi}$ and finite upper bound $U(s_0; G)$ satisfying
+\[
+  L(s_0; G) \;\le\; V^*(s_0; G) \;\le\; J^{\hat{\pi}}(s_0; G) \;\le\; U(s_0; G).
+\]
+Furthermore, under \Cref{ass:logging} and the tabular support/degree-bound conditions alone, the joint probability of complete GoF fallback ($F_q = F_P = 1$) and any violation of the inequality above is at most $\delta_{\mathrm{tab}} < \delta$ (\Cref{prop:gof-fallback}(b)).
+\end{corollary}
+
+\begin{remark}[Implementation-Level Finite-Precision Residual Guards]
+\label{rem:fp-guards}
+Because sparse solves, Cholesky factorizations, and transcendental evaluations execute in IEEE-754 binary64 arithmetic, our implementation augments \Cref{alg:pq-kg} and \Cref{prop:coupled-lower} with a posteriori outward-rounded residual guards following \citet{Higham2002} (checking occupancy residuals, Cholesky Weyl singular-value perturbations, weak-dual supersolution residuals, and outward logarithms, detailed in Electronic Companion~\texttt{EC.4}). We deliberately separate \Cref{cor:ieee-cert} and \Cref{prop:constrained-ops,prop:coupled-lower} (exact real-arithmetic results) from these engineering guards because two baseline simplex-cap routines compute upper caps by subtracting a single entry from a rounded row sum (which can lose ulp-level outwardness in adversarial binary64 edge cases, whereas the counterfactual attribution solver in \Cref{sec:exp-conservatism} uses directed prefix/suffix exclusion sums) and the active-subspace implementation relies on outward-padded library exponentials and Frobenius Gram bounds rather than a formal machine-level proof over floating-point library rounding. Across all empirical studies in \Cref{sec:computational}, an independent zero-slack verifier (\texttt{EC.4}) checked every returned bound against exact $(q^*, P^*)$ with zero violations.
+\end{remark}
+
+% --- END sections/sec5_occupancy_duality_and_synthesis.tex ---
+
+% --- BEGIN sections/sec6_computational_study.tex ---
+\section{Computational Study}
+\label{sec:computational}
+
+We evaluate our framework across four coordinated empirical studies testing statistical tightness, operational transfer, computational scalability, and misspecification robustness: (i) out-of-sample 3D bottleneck confirmation ($8$ networks, $192$ queries), unknown-adjacency $1.50h$ false-positive stress (where $h$ denotes the unit lattice spacing), and end-to-end structural row-rectangular planner attribution (\Cref{sec:exp-spatial}); (ii) transfer to a stylized six-hub stochastic fulfillment network, constrained operational policy certification (\Cref{prop:constrained-ops}), and the public 24-node Sioux Falls transportation network (\Cref{sec:exp-fulfillment}); (iii) price-of-conservatism ablations, multi-scale computational crossover frontiers through $N \approx 30{,}000$, counterfactual gap attribution, non-rectangular lower bounds (\Cref{prop:coupled-lower}), and multi-resolution sample-size scaling up to $T = 5 \times 10^6$ (\Cref{sec:exp-conservatism}); and (iv) prior-complexity sensitivity, adversarial discontinuous cliffs, and zero-oracle prefix/suffix calibration across $12$ fresh confirmation streams (\Cref{sec:exp-misspec}).
+
+After policies and bounds were fixed in each study, an independent zero-slack interval verifier checked every admissibility, integrity, and endpoint inequality against exact $(q^*, P^*)$ with zero numerical tolerance slack (Electronic Companion~\texttt{EC.4}). The eight-network confirmation cohort ($43{,}968$ checks) was replayed from archived policy snapshots; the supplementary studies ($64{,}192$ checks) and the sample-size scaling, multi-scale timing, calibration, standalone structural-row, and Sioux Falls suites ($224{,}000$ checks) serialized and deserialized fixed candidates prior to verification; and the coupled lower-bound and constrained-policy suite ($1{,}024$ checks) verified in-memory policies directly via interval enclosures. Across all $333{,}184$ checks ($43{,}968 + 64{,}192 + 225{,}024$), every check passed with zero violations and zero undecided outcomes. Unless stated otherwise, the statistical failure budget is $\delta = 0.05$ \emph{per network instance and per certified method}; complete network, sampling, prior, $\delta$-allocation, and computing-environment specifications appear in Table~\texttt{EC.5}.
+
+\subsection{Three-Dimensional Bottleneck Confirmation, Planner Attribution, and Adjacency Stress}
+\label{sec:exp-spatial}
+
+\paragraph{Experimental Design.}
+We evaluate eight independently generated three-dimensional multi-chamber bottleneck networks held out from algorithm development (mean $N = 15{,}663.4$ states before target removal, collision-free six-neighbor lattice connectivity plus lazy self-loops, smooth spatial holding costs $q^*$ and directional drift field $b^*$, and $\lambda = 1.0$). On each network, a predictable passive trajectory log of $T = 460{,}000$ transitions (in $100$-step logging episodes) is collected and $24$ unseen origin--target queries ($192$ queries total, mean optimal cost $V^* = 19.065$) are evaluated. When the empirical flux-graph separator is reused for heuristic MAP candidate synthesis on known support, $18$ unobserved cross-interior known-support edges across $5/8$ confirmation networks are omitted from that synthesis channel while all lower and upper certifications operate on the full unseparated support (\Cref{sec:portal-schur}). We compare seven methods: uncertified \texttt{Plug-In CE} and $s$-rectangular two-round \texttt{Row-KL RDP} (both full-state \texttt{FS} only), together with one-step tabular robust DP, matched multi-step \texttt{Tabular-RDP} (known and radius-bounded support; \texttt{Tabular-RDP (radius) FS} has pooled width $180.461$ and is omitted from \Cref{tab:confirm-3d} for conciseness), fixed-prefix \texttt{KG-Radius} ($T_1 = 230{,}000$), and known-adjacency \texttt{KG-Known}, evaluated under both Full-State (\texttt{FS}, $1$ improvement round for \texttt{KG}) and Portal-Quotient (\texttt{PQ}, $0$ polishing rounds) synthesis.
+
+The pre-specified primary endpoint is the per-network mean width ratio
+\[
+  R_m \;:=\; \frac{\overline{W}^{\mathrm{PQ\text{-}KG\text{-}Known}}_m}{\overline{W}^{\mathrm{PQ\text{-}Tabular\text{-}RDP}}_m},
+  \qquad m = 1, \dots, 8,
+\]
+computed over the identical $24$ queries on each independent network $m$, requiring zero oracle violations across the full roster and $R_m < 0.50$ on at least $7/8$ networks (exact one-sided sign test under $H_0: \Prob(R_m < 0.50) \le 0.5$).
+
+\begin{figure}[tp]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/fig2_confirmation.pdf}
+\caption{Three-Dimensional Confirmation and Unknown-Adjacency Stress. (a) Per-network width ratios across eight independent 3D networks: \texttt{PQ-KG-Known} achieves $R_m \in [0.1823, 0.1925]$ ($8/8 < 0.50$, $p = 1/256$, $-81.05\%$ equal-weight / $-81.07\%$ pooled). (b) On identical deployed \texttt{KG-Known} policies ($192$ queries), global occupancy coupling cuts upper bounds from $69.68$ to $43.87$ ($-37.0\%$, \texttt{PQ}) and $54.39$ to $41.50$ ($-23.7\%$, \texttt{FS}), while tabular bounds equal $+\infty$ on $192/192$ queries. (c) At $r_{\max} = 1.50h$ ($61.8\%$ false-positive edges), \texttt{KG-Radius} cuts width by $27.3\%$ (\texttt{PQ}) and $31.2\%$ (\texttt{FS}) with zero violations.}
+\label{fig:confirm-3d}
+\end{figure}
+
+\paragraph{Primary Confirmation Findings.}
+\Cref{tab:confirm-3d} and \Cref{fig:confirm-3d}(a) report pooled results across all $192$ queries (per-network breakdowns appear in Table~\texttt{EC.1}). All $43{,}968$ verification checks passed with zero GoF fallbacks. On the primary endpoint, \texttt{PQ-KG-Known} beats \texttt{PQ-Tabular-RDP} strictly below $0.50$ on \textbf{$8/8$ independent networks} ($R_m \in [0.1823, 0.1925]$, exact sign test $p = 1/256 = 0.00391$), achieving an equal-weight mean ratio of $0.1895$ (\textbf{$-81.05\%$ equal-weight}) and pooled ratio $38.659 / 204.192 = 0.1893$ (\textbf{$-81.07\%$ pooled}, $5.28\times$ tighter). No query attained $W \le 0.15$ at $T = 460{,}000$; \Cref{sec:exp-conservatism} analyzes sample-size scaling and remaining width.
+
+In realized cost, zero-polishing \texttt{PQ-KG-Known} achieves $J = 20.241$ (regret $1.177$ above $V^* = 19.065$), lowering deployed cost by $25.013$ relative to \texttt{Row-KL RDP} ($J = 45.255$, width ratio $0.2201$) and by $16.314$ relative to uncertified \texttt{Plug-In CE} ($J = 36.556$, regret $17.491$; in the 3D development cohort where plug-in predictions were also logged, \texttt{Plug-In CE} had mean $J = 37.015$ and underestimated its own deployed cost on $192/192$ queries). Confirmation latency differences ($14.11\,\text{s} \to 8.35\,\text{s}$ certified policy solve including upper evaluation and candidate selection, $-40.8\%$, and $18.08\,\text{s} \to 12.33\,\text{s}$ total) reflect zero-polishing \texttt{PQ} versus one-improvement \texttt{FS}; \Cref{sec:exp-conservatism} isolates matched-round synthesis scaling. All $8/8$ cost witnesses ($\norm{w^*}_2 \le 0.4386 \le 0.50$, max Nystr\"om tail ratio $\le 7.82\%$) and $16/16$ transition witnesses (whitened norm $\le 0.6110 \le 1.30$, max logit residual $\le 0.0256 \le 0.028$) passed (Table~\texttt{EC.2}).
+
+\paragraph{Same-Policy Occupancy Coupling and End-to-End Structural Row-RDP Attribution.}
+To separate breaking $s$-rectangularity (\Cref{rem:triangle-cancel}) from structural priors and policy construction, \Cref{fig:confirm-3d}(b) first evaluates the \emph{exact same deployed \texttt{KG-Known} policies} ($192$ queries) under nested certifiers: tabular row bounds diverge ($U_{\mathrm{tab\text{-}row}} = +\infty$ on $192/192$ queries); structural row projection yields $U_{\mathrm{struct\text{-}row}} = 69.683$ (\texttt{PQ}) and $54.391$ (\texttt{FS}); enforcing a single shared parameter $(\theta, w)$ via \Cref{thm:global-occupancy} cuts the pooled upper bound to $\Uglob = 43.872$ (\textbf{$-37.04\%$ pooled}; $34.02\%$ mean per-query drop; $40.03\%$ width drop at the same $L$) for \texttt{PQ} and $41.505$ (\textbf{$-23.69\%$ pooled}) for \texttt{FS}.
+
+To verify that this gain persists when a standalone structural row-rectangular planner optimizes its own policy end to end, we benchmark the progression $\texttt{Tabular-RDP} \to \texttt{Struct-Row-RDP} \to \texttt{KG-Global}$ across the four 3D development networks ($96$ queries) and four six-hub fulfillment networks ($64$ queries; $24{,}000$ checks total, $8/8$ witnesses passed, starting each sweep with independently initialized portal channels whose level-zero columns are precomputed and whose refinements persist across queries; Table~\texttt{EC.6}). We report two structural row-projected arms: \texttt{Struct-Row (matched)} evaluates the exact same candidate pool $\{\hat{\pi}_{\mathrm{rob}}, \hat{\pi}_{\mathrm{MAP}}\}$ as \texttt{KG-Global} (identical candidate policies across all $320$ query-mode pairs) using only the $s$-rectangular upper bound $U_{\mathrm{struct\text{-}row}}$, whereas \texttt{Struct-Row (polished)} grants both anchors finite Bellman-KL polishing ($1$ round in \texttt{PQ}; $2$ rounds in \texttt{FS} for $N < 5{,}000$ and $1$ round otherwise). On matched candidate pools, structural priors alone shrink \texttt{PQ} width from $209.434 \to 52.463$ ($0.2505\times$) in 3D and $55.642 \to 22.613$ ($0.4064\times$) in fulfillment, and global occupancy coupling cuts width a further \textbf{$25.91\%$ in 3D} ($52.463 \to 38.869$, ratio $0.7409$) and \textbf{$13.55\%$ in fulfillment} ($22.613 \to 19.549$, ratio $0.8645$). Because row-projected bounds penalize the MAP candidate severely, matched \texttt{Struct-Row-RDP (PQ)} rejects $\hat{\pi}_{\mathrm{MAP}}$ on $96/96$ 3D queries ($J = 33.595$) and $28/64$ fulfillment queries ($J = 22.079$), whereas \texttt{KG-Global (PQ)} retains $\hat{\pi}_{\mathrm{MAP}}$ on $84.4\%$ of queries in both cohorts, lowering realized cost by $\Delta J = +12.247$ in 3D ($21.347$) and $+0.783$ in fulfillment ($21.296$). Even under Bellman polishing (which lets the polished MAP branch overtake the pessimistic branch on $59.4\%$ of fulfillment \texttt{FS} queries versus $0.0\%$ when only the pessimistic anchor is polished), \texttt{KG-Global (PQ)} remains strictly narrower ($38.869$ vs.\ $49.616$, $\Delta J = +6.206$ in 3D; $19.549$ vs.\ $21.757$, $\Delta J = +0.567$ in fulfillment). (In Table~\texttt{EC.6}, single-threaded cluster execution accounts for the longer fulfillment query time [$2.72\,\text{s}$ vs.\ $1.19\,\text{s}$ in \Cref{tab:transfer-ops}], and BLAS/LAPACK eigendecomposition differences on the 3D Nystr\"om Gram matrix explain the $0.3\%$ width shift [$19.549$ vs.\ $19.486$] at identical $V^* = 21.036$; all within-table comparisons share identical fitted instances.)
+
+\paragraph{Complementary Exploration, Known-Model Scaling, and $1.50h$ False-Positive Adjacency Stress.}
+Supporting diagnostics show that simplex normalization over observed-support boxes trims pessimistic 3D bounds by $<0.00195\%$ (\Cref{sec:problem-failures}), while Electronic Companion~\texttt{EC.6} confirms that variance-directed active exploration reduces 2D rotated-room regret on $8/8$ networks (mean $2.825$, $95\%$ CI $[2.244, 3.406]$) and known-model $47^3$ PoU planning cuts net runtime by $28.80\%$ ($11/12$ faster). Under unknown local adjacency, at $r_{\max} = 1.05h$ on the eight confirmation networks, \texttt{KG-Radius} beats \texttt{Tabular-RDP (radius)} on $8/8$ networks (pooled width $112.015$ vs.\ $204.805$, ratio $0.5469$ \texttt{PQ} and $0.5305$ \texttt{FS}). Stress-testing true topological ambiguity at $r_{\max} = 1.50h$ across four 3D networks ($96$ queries, $16{,}128$ checks; \Cref{fig:confirm-3d}(c)) adds a mean of $161{,}605$ wall-blocked/forbidden candidate edges per network ($61.8\%$ false positives among $261{,}706$ candidate edges vs.\ $100{,}101$ true edges). Because $O_1(i)$ freezes only prefix-observed transitions, zero false edges enter the conditional-IIA likelihood (suffix escape $10.77\%$--$11.17\%$), and \texttt{KG-Radius} still cuts width by \textbf{$27.3\%$ (\texttt{PQ}: $210.445 \to 153.001$, ratio $0.7270$)} and \textbf{$31.2\%$ (\texttt{FS}: $185.281 \to 127.485$, ratio $0.6881$)} with zero fallbacks.
+
+\subsection{Fulfillment Transfer, Constrained Operational Policies, and Public Sioux Falls Routing}
+\label{sec:exp-fulfillment}
+
+\paragraph{Stylized Six-Hub Stochastic Fulfillment Routing.}
+We evaluate transfer to a synthetic \emph{Six-Hub Stochastic Fulfillment and Inter-Hub Consolidation Routing} SSP ($4$ networks, mean $N = 2{,}578.8$ states across six hubs, backlog levels, and service tiers coupled via $54$ architectural dock portals [$2.09\%$], $T = 240{,}000$, $64$ cross-hub queries, $V^* = 21.036$, $10{,}816$ checks; \Cref{tab:transfer-ops}~Panel~A, Table~\texttt{EC.3}, and Figure~\texttt{EC.1}(b)). All $4/4$ cost witnesses ($\norm{w^*}_2 \le 0.50$) and $8/8$ transition witnesses (whitened norm $\le 0.942 \le 1.30$, max logit residual $\le 0.0112 \le 0.028$) passed. \texttt{PQ-KG-Known} cuts certified width by \textbf{$65.0\%$} over \texttt{Tabular-RDP (known)} ($19.486$ vs.\ $55.639$, ratio $0.3502$; $0.3501$ vs.\ \texttt{Row-KL RDP}), achieves realized cost $J = 21.295$ (regret $0.259$, selecting $\hat{\pi}_{\mathrm{MAP}}$ on $54/64 = 84.4\%$ of queries) below uncertified \texttt{Plug-In CE} ($22.101$), and lowers per-query time by $34.3\%$ relative to one-round \texttt{FS-KG-Known} ($1.19\,\text{s}$ [0-polish] vs.\ $1.81\,\text{s}$ [1-round]; matched-round timing is isolated in \Cref{sec:exp-conservatism}), while \texttt{PQ-KG-Radius} cuts width by $51.8\%$ ($26.852$ vs.\ $55.756$, ratio $0.4816$). Same-policy occupancy coupling cuts upper bounds across $64/64$ paired queries by $-9.52\%$ (\texttt{PQ}) / $-8.94\%$ (\texttt{FS}) under \texttt{KG-Known} (where tabular row bounds diverge on $64/64$) and $-9.97\%$ (\texttt{PQ}) / $-10.92\%$ (\texttt{FS}) under \texttt{KG-Radius}.
+
+\paragraph{Certification of Constrained Operational Policies (\Cref{prop:constrained-ops}).}
+To test whether global occupancy certification transfers beyond unconstrained KL-SSP optimizers, we evaluate four constrained operational policy classes $\pi \in \Pi_{\mathrm{ops}}$ on the six-hub fulfillment networks ($32$ queries across $4$ seeds, unconstrained $L_{\mathrm{base}} = 11.689$, $V^* = 23.533$) and 3D multi-chamber networks ($16$ queries across $2$ seeds, $L_{\mathrm{base}} = 4.016$, $V^* = 13.898$; $768$ checks within the $1{,}024$-check coupled suite, $100\%$ properness verified; Table~\texttt{EC.7}): (i) data-dependent nominal-relative expediting caps $\pi_{ij} \le \kappa_{\mathrm{cap}}\hat{p}_{ij}$ at $\kappa_{\mathrm{cap}} = 1.5$ ($87.0\%$ binding rows in fulfillment, $48.6\%$ in 3D) and $\kappa_{\mathrm{cap}} = 2.0$ ($55.2\%$ / $12.2\%$ binding); (ii) a blocked-corridor curfew closing the highest-cost non-critical exit on high-degree rows while preserving reachability ($99.5\%$ / $99.2\%$ binding); and (iii) a conservative nominal blend $\beta_{\mathrm{ops}} = 0.35$ relative to $\hat{p}$ ($100\%$ binding). Across all four classes and both domains, tabular row bounds diverge to $+\infty$ on \textbf{$100\%$ ($48/48$) of queries}, whereas \Cref{prop:constrained-ops} returns finite certificates on every query. Relative to structural row projection $U_{\mathrm{struct\text{-}row}}$ on identical constrained policies, $\Uglob$ cuts overestimation $(U - J^{\pi})$ by \textbf{$22.4\%$--$40.3\%$ in fulfillment} ($U$ drop $9.20\%$--$14.75\%$; e.g., curfew $99.493 \to 83.481$ vs.\ $J^{\pi} = 60.316$) and by \textbf{$38.1\%$--$47.1\%$ in 3D} ($U$ drop $22.95\%$--$26.82\%$; e.g., $1.5\times$ cap $48.041 \to 34.718$ vs.\ $J^{\pi} = 15.317$, curfew $341.044 \to 259.992$ vs.\ $J^{\pi} = 169.944$). As noted after \Cref{prop:constrained-ops}, when curfews bind heavily ($J^\pi = 169.944$ vs.\ $V^* = 13.898$), the unconstrained lower bound $L_{\mathrm{base}} = 4.016$ remains uninformative about $V^*_{\mathrm{ops}}$, while $\Uglob$ still delivers sharp upper certification of $J^\pi$.
+
+\paragraph{Public Network Transfer: Sioux Falls Stochastic Congestion Routing.}
+To move beyond purely synthetic topologies, we adapt the canonical 24-node, 76-directed-link Sioux Falls road network \citep{LeBlancMorlokPierskalla1975}—matching all 76 directed link capacities, lengths, free-flow times, and BPR parameters to the public \texttt{SiouxFalls\_net.tntp} dataset in Transportation Networks for Research (maintained by the Core Team in TNTP format). Each of the $24$ intersections is lifted to a $9 \times 11$ local approach-queue $\times$ congestion-regime subgrid ($2{,}376$ states), coupled by $122$ interpolated mid-corridor states across the $38$ bidirectional arterial corridors to form a strongly connected $N = 2{,}498$-state congestion-routing SSP ($170$ corridor portals [$6.81\%$], spectral separator $|\Gamma| = 34$ [$1.36\%$], $11{,}560$ true directed edges, and $74{,}000$ public-radius candidates with zero missed edges; BPR quartic holding costs and link-conductance passive drift detailed in Table~\texttt{EC.5}; $T = 240{,}000$ transitions per seed across $4$ seeds $\times$ $16$ O--D queries $= 64$ queries, $V^* = 20.574$, $10{,}816$ checks; \Cref{tab:transfer-ops}~Panel~B and Table~\texttt{EC.8}). All $4/4$ cost and $4/4$ transition witnesses passed in each adjacency regime (cost $\norm{w^*}_2 \le 0.1831 \le 0.50$; transition whitened norm $\le 0.6461$ under \texttt{KG-Known} [$0.6460$ rounded] and $\le 0.6509$ under \texttt{KG-Radius} vs.\ $1.30$, max logit residual $\le 0.0045 \le 0.028$). On this irregular non-lattice topology, \texttt{PQ-KG-Known} cuts certified width by \textbf{$51.3\%$ vs.\ \texttt{Tabular-RDP (known)}} ($25.150$ vs.\ $51.625$, ratio $0.4872$) and \textbf{$53.5\%$ vs.\ \texttt{Row-KL RDP}} ($54.113$, ratio $0.4648$), while running $33.6\%$ faster per query than one-round \texttt{FS-KG-Known} ($2.46\,\text{s}$ [0-polish] vs.\ $3.70\,\text{s}$ [1-round]). Under unknown adjacency ($74{,}000$ radius candidates), \texttt{PQ-KG-Radius} cuts width by $15.9\%$ ($44.964$ vs.\ $53.449$, ratio $0.8412$), even though its lower bound ($L = 3.078$) sits below \texttt{Tabular-RDP (radius)} ($L = 3.637$) because the $50/50$ prefix split halves suffix visits and adds the escape-mass penalty across the dense candidate neighborhood. Holding deployed policies fixed across $64/64$ queries, global occupancy coupling lowers upper bounds by $-14.66\%$ (\texttt{PQ}) / $-13.69\%$ (\texttt{FS}) under \texttt{KG-Known} (tabular bounds $+\infty$ on $64/64$) and by $-6.95\%$ (\texttt{PQ}) / $-7.59\%$ (\texttt{FS}) under \texttt{KG-Radius}.
+
+\subsection{Conservatism, Multi-Scale Crossover, Coupled Lower Bounds, and Sample-Size Scaling}
+\label{sec:exp-conservatism}
+
+We dissect four mechanisms governing runtime and certificate tightness: pessimistic policy polishing, large-scale multi-query computational crossover, non-rectangular lower-bound tightening, and finite-sample width convergence.
+
+\begin{figure}[tp]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/fig3_conservatism_and_gap.pdf}
+\caption{Operational Mechanism and Scalability Analysis. (a) Price-of-conservatism $(U, J)$ frontier under \texttt{KG-Known} ($96$ queries): at zero refinement rounds, \texttt{PQ} and \texttt{FS} achieve nearly identical cost ($J = 21.262$ vs.\ $21.278$, $\approx 85\%$ MAP selection) with \texttt{PQ} $16.3\%$ faster in certified policy-solve time (see text for Table~\texttt{EC.10} vs.\ Table~\texttt{EC.14}); adding one pessimistic round trims $U$ by $2.15$--$2.18$ at a cost penalty of $+5.71$ to $+5.89$. (b) Pure zero-round synthesis crossover across observed sizes $N \in \{2{,}583, 15{,}587, 29{,}974\}$ ($14{,}080$ checks), calculated from single-threaded setup and synthesis timings: \texttt{PQ} overtakes fresh per-query \texttt{Direct-SPLU} at $K^* = 181$ for $N = 29{,}974$ (and $K^* = 108$ including upper certification), whereas LU-free \texttt{FS-Krylov} remains fastest for pure zero-round synthesis on the two 3D scales. (c) Counterfactual gap attribution ($96$ paired queries per mode): transition uncertainty drives $72.5\%$--$72.9\%$ of upper excess versus $27.1\%$--$27.2\%$ for cost uncertainty.}
+\label{fig:conservatism}
+\end{figure}
+
+\paragraph{Price-of-Conservatism Pareto and Counterfactual Attribution (\Cref{fig:conservatism}(a, c)).}
+Across four 3D development networks ($96$ queries, $V^* = 19.960$, $12{,}096$ checks; Table~\texttt{EC.10}), at matched zero refinement rounds \texttt{PQ} and \texttt{FS} yield virtually identical performance ($J = 21.262$ vs.\ $21.278$, $U = 44.352$ vs.\ $44.342$, MAP selection $85.4\%$ vs.\ $84.4\%$) with \texttt{PQ} $16.3\%$ faster in certified policy-solve latency ($5.66\,\text{s}$ vs.\ $6.76\,\text{s}$, which includes upper certification and candidate selection; note that the baseline zero-round \texttt{FS} wrapper still executes an initial row-KL Bellman evaluation prior to global occupancy certification—contributing to the $1.10\,\text{s}$ policy-solve gap—which we strip out below to isolate pure linear-system synthesis). Adding one pessimistic row-improvement round in \emph{either} mode trims $U$ by only $2.15$--$2.18$ while collapsing MAP selection ($85.4\% \to 4.2\%$ \texttt{PQ}; $84.4\% \to 5.2\%$ \texttt{FS}) and raising realized cost by $+5.71$ to $+5.89$ ($27.149$ \texttt{PQ}; $26.988$ \texttt{FS}). Holding these deployed policies fixed and substituting exact $P^*$ or exact $q^*$ (complete endpoint chains in \texttt{EC.6}) shows that transition ambiguity accounts for \textbf{$72.5\%$ (\texttt{PQ}) and $72.9\%$ (\texttt{FS})} of upper excess $U_{\mathrm{joint}} - J^{\hat{\pi}}$ (versus $27.2\%$ and $27.1\%$ for cost ambiguity) and $73.9\%$ of lower looseness $V^* - L_{\mathrm{joint}}$.
+
+\paragraph{Large-Scale Multi-Query Computational Crossover Frontier (\Cref{fig:conservatism}(b)).}
+To isolate pure linear-system synthesis from certification and map the exact $(N, K)$ boundary under single-threaded execution (projected confirmation amortization schedules appear in Table~\texttt{EC.4}), we benchmark five matched \texttt{KG-Known} arms: zero-round \texttt{PQ}, LU-free Jacobi-preconditioned \texttt{FS-Krylov} ($0/128$ synthesis sparse-LU calls), fresh per-query \texttt{Direct-SPLU} ($2$ sparse-LU calls per query, $256$ total), and one-round \texttt{PQ} and \texttt{FS}. We evaluate three scales ($2$ seeds per scale, $14{,}080$ checks, $6/6$ witnesses passed; Table~\texttt{EC.14}): fulfillment ($N = 2{,}583$, generic flux-graph spectral separator $|\Gamma|/N = 8.89\%$, distinct from the $2.09\%$ architectural dock portals in \Cref{tab:transfer-ops}), $38^3$ 3D ($N = 15{,}587$, $3.84\%$), and $47^3$ 3D ($N = 29{,}974$, $2.95\%$). Three computational regimes emerge. First, at $N \le 15.6\text{k}$, stripping the redundant Bellman pass of Table~\texttt{EC.10} shows that per-query \texttt{Direct-SPLU} ($0.036\,\text{s}$ and $0.436\,\text{s}$) and \texttt{FS-Krylov} ($0.052\,\text{s}$ and $0.436\,\text{s}$) remain faster in pure synthesis than zero-round \texttt{PQ} ($0.139\,\text{s}$ and $0.522\,\text{s}$, plus $0.42\,\text{s}$ and $3.33\,\text{s}$ solver setup, of which $3.32\,\text{s}$ is portal setup covering separator discovery, operator construction, and channel setup at $15.6\text{k}$). Second, at $N = 29{,}974$, zero-round \texttt{PQ} ($1.296\,\text{s}$ synthesis, $9.99\,\text{s}$ setup) \textbf{overtakes \texttt{Direct-SPLU}} ($1.351\,\text{s}$) at \textbf{$K^* = 181$ [synthesis]} and \textbf{$K^* = 108$ [certified policy]} ($1.027\times$ and $1.004\times$ at $K = 500$; $1.043\times$ asymptotic synthesis speedup), while cutting sparse-LU memory by $27.8\%$ ($165.2$ vs.\ $228.9\,\text{MiB}$). Similarly, one-round \texttt{PQ} overtakes one-round \texttt{FS} at $K^* = 199$ [synthesis] and $135$ [certified policy], and zero-polish \texttt{PQ} beats one-round \texttt{FS} from $K^* = 1$ ($1.033\times$--$1.074\times$ at $K = 1$, rising to $1.45\times$--$1.58\times$ for $K \ge 24$ across scales). Third, LU-free \texttt{FS-Krylov} ($0.987\,\text{s}$ at $30\text{k}$) remains fastest for pure zero-round synthesis on both 3D scales, and upper-certificate evaluation alone ($7.86\,\text{s}$ at $15.6\text{k}$ and $16.08\,\text{s}$ at $30\text{k}$ for \texttt{PQ}) accounts for $90.5\%$--$93.8\%$ of zero-round \texttt{PQ} certified-policy latency across scales ($90.5\%$--$97.3\%$ across all nine zero-round arm--scale combinations; $92.54\%$ for \texttt{PQ} at $30\text{k}$, rising to $11.14\,\text{s}$ / $24.80\,\text{s}$ total certification, or $95.0\%$ of full-query latency at $30\text{k}$, when the separate lower solve of $3.28\,\text{s}$ / $8.72\,\text{s}$ is included). Thus certification—rather than candidate synthesis—is the primary remaining runtime bottleneck.
+
+\paragraph{Non-Rectangular Lower Certification and Spectral Asymmetry (\Cref{tab:coupled-lower}).}
+Evaluating \Cref{prop:coupled-lower} across $64$ queries ($10$ seeds, $1{,}024$ checks including Proposition~5, $10/10$ witnesses passed; per-seed breakdowns in Table~\texttt{EC.9}) confirms the spectral asymmetry predicted in \Cref{sec:duality-lower}. On the low-dimensional drift U-Corridor ($d_\theta = 3$, whitened effective rank $d_{\mathrm{eff}}(P) = 1.93$, top-$3$ energy $100.0\%$, $k = 3$), pairwise intersection $L_{\mathrm{int}}$ edges up from $L_{\mathrm{base}} = 19.255$ to $19.274$, and the active-subspace polytope bound raises $L_{\mathrm{coupled}}$ to \textbf{$20.743$ ($+1.488$)}, closing \textbf{$34.3\%$} of the mean query-level transition lower gap $L(P^*, q_{\mathrm{lo}}) - L_{\mathrm{base}}$ ($7.3\%$ of the total optimal-value gap $V^* - L_{\mathrm{base}}$). By contrast, on the $49$-parameter RKHS fulfillment and 3D regimes, whitened edge features are spectrally diffuse ($d_{\mathrm{eff}}(P) = 38.36$ and $39.44$; top-$3$ energy $14.6\%$ and $13.2\%$): pairwise intersection yields modest positive gains ($11.689 \to 11.749$ and $4.016 \to 4.030$), while the $k = 2$ polytope relaxation is dominated by its certified orthogonal remainder, leaving $L_{\mathrm{coupled}} = L_{\mathrm{int}}$.
+
+\paragraph{Multi-Resolution Sample-Size Scaling (\Cref{fig:scaling-calib}(a)).}
+To determine whether certificate widths converge to decision-ready levels as trajectory length grows, we run nested prefixes from identical streams up to $T = 5 \times 10^6$ on Six-Hub Fulfillment ($N = 2{,}593$, $2$ streams $\times$ $5$ configurations $\times$ $6$ budgets, $41{,}856$ checks) and $T = 2.5 \times 10^6$ on 3D Multi-Chamber ($N = 15{,}604$, $2$ streams $\times$ $3$ configurations $\times$ $4$ budgets, $23{,}424$ checks; $65{,}280$ checks total, with all structural configurations passing both cost and transition witnesses; Table~\texttt{EC.12}). At fixed coarse basis resolution ($p_{\mathrm{drift}} = 16, \varepsilon_{\mathrm{logit}} = 0.028$), although total width still shrinks substantially with $T$ ($24.98 \to 10.97$ in fulfillment; $38.80 \to 28.10$ in 3D), empirical log-log slopes flatten ($-0.210$ in fulfillment, $-0.135$ in 3D for \texttt{PQ}) compared with standard $T^{-1/2}$ tabular decay ($-0.426$ and $-0.517$) because the deterministic logit-tolerance term $\Delta_{\mathrm{logit}}^\pi := 2\lambda\varepsilon_{\mathrm{logit}}\sum_{i\in\mathcal{M}}\nu^\pi_i$ contributes a persistent additive floor inside $\Uglob$ ($2.215$ in fulfillment at $T = 5\text{M}$; $7.649$ in 3D at $T = 2.5\text{M}$). Stepping along a fixed witness-verified multi-resolution ladder sharply reduces this floor; on the $p_{\mathrm{drift}}=24$ fulfillment rung, $\varepsilon_{\mathrm{logit}}=0.0080$ reflects a disclosed adjustment from $0.0055$ after the finer tolerance missed the residual witness at $0.00736$ (automated zero-oracle calibration is evaluated separately below). In fulfillment, refining from $(16, 0.028)$ through $(16, 0.012)$ and $(24, 0.0080)$ to $(32, 0.0035)$ cuts terminal \texttt{PQ} $\Delta_{\mathrm{logit}}^\pi$ by \textbf{$87.5\%$} ($2.215 \to 0.277$) and steepens the slope to $-0.316$. At $T = 5\text{M}$, this ladder drives certified width down to \textbf{$W = 4.964$ (\texttt{PQ}) / $4.959$ (\texttt{FS})}, equal to \textbf{$23.46\%$ / $23.44\%$ of $V^*$} (\textbf{$100\%$ of queries $<50\%$ of $V^*$, $90.6\%$ / $93.8\%$ $<25\%$ of $V^*$}, realized regret $0.0022$ / $0.0015$, $-68.8\%$ / $-65.8\%$ narrower than matched \texttt{Tabular-Known} at $15.929$ / $14.495$). On the $15{,}604$-state 3D network at $T = 2.5\text{M}$, refining to $(32, 0.0125)$ cuts \texttt{PQ} $\Delta_{\mathrm{logit}}^\pi$ by $52.8\%$ ($7.649 \to 3.611$), steepens the slope from $-0.135$ to $-0.253$, and lowers width to $22.252$ (\texttt{PQ}) / $22.111$ (\texttt{FS}) ($127.7\%$ / $126.9\%$ of $V^*$, regret $0.051$ / $1.091$, $-72.1\%$ / $-68.4\%$ below \texttt{Tabular-Known} at $79.828$ / $69.982$, though $0\%$ of 3D queries cross $<50\%$ of $V^*$ at $2.5\text{M}$).
+
+\begin{figure}[tp]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/fig4_sample_size_and_calibration.pdf}
+\caption{Sample-Size Convergence and Zero-Oracle Calibration. (a) Nested-prefix width $W(T)$ across $T \le 5\times 10^6$ (Fulfillment, $N=2{,}593$) and $T \le 2.5\times 10^6$ (3D, $N=15{,}604$, $65{,}280$ checks): co-refining structural resolution sharply reduces the deterministic logit-tolerance floor inside $\Uglob$, reaching $23.5\%$ (\texttt{PQ}) / $23.4\%$ (\texttt{FS}) of $V^*$ in fulfillment (regret $0.002$) while remaining $65.8\%$--$72.1\%$ tighter than tabular bounds. (b) Zero-oracle prefix/suffix calibration across $12$ fresh confirmation streams ($109{,}824$ checks): recommended $\kappa_{\mathrm{safe}} = 1.50$ achieves $100\%$ structural witness passage on smooth environments and $100\%$ GoF fallback on adversarial cliffs.}
+\label{fig:scaling-calib}
+\end{figure}
+
+\subsection{Prior Misspecification, Adversarial Cliffs, and Zero-Oracle Calibration}
+\label{sec:exp-misspec}
+
+\paragraph{Oracle-Prior Sensitivity Sweep.}
+Paralleling \citet[Section~8.4]{NilimElGhaoui2005}, sweeping declared complexity bounds $(B_q, B_\theta) \leftarrow \gprior(B_q, B_\theta)$ across $\gprior \in [0.25, 2.00]$ on a smooth 3D network ($N = 15{,}604$, $T = 4.6\times 10^5$) and an adversarial piecewise-cliff network ($N = 576$, $T = 6\times 10^4$, $25{,}152$ checks; Figure~\texttt{EC.1}(a) and Table~\texttt{EC.11}) establishes three behaviors: (i) conservative over-specification ($\gprior = 2.00$) passes both witnesses and preserves $-80.5\%$ tightening on smooth 3D ($W = 35.975$ vs.\ $34.439$ at $\gprior = 1.00$, ratio $0.1952$); (ii) discontinuous cliffs trigger $100\%$ ($12/12$) dual GoF fallback to certified tabular bounds ($W = 25.246$, ratio $1.0153$ \texttt{PQ}) with zero violations; and (iii) severe cost under-specification ($\gprior \le 0.50$) triggers Cost GoF fallback, whereas milder under-specification ($\gprior = 0.75$ for cost; $\gprior = 0.25$ for transitions, where independent dual separating certificates confirm infeasibility) escapes finite-power GoF detection—confirming that GoF acceptance is a falsifiable safeguard, not proof of structural validity.
+
+\paragraph{Zero-Oracle Prefix/Suffix Calibration Prescription (\Cref{tab:zero-oracle-calib} and \Cref{fig:scaling-calib}(b)).}
+To operationalize $(B_q, \varepsilon_{\mathrm{trunc}, q}, B_\theta, \varepsilon_{\mathrm{logit}})$ without oracle tuning, we reserve the first $20\%$ of a single chronological trajectory stream as a calibration prefix split $70/30$ into fit and validation segments. Within this prefix, we select the cost basis resolution via a Gram conditioning guard, choose cost-ridge regularization by validation MSE (then de-attenuate the selected fit for norm and residual estimation), cross-validate $16$-landmark softmax MAP norms against a higher-resolution Mat\'ern-$5/2$ sieve residual, multiply all four raw estimates by $\kappa_{\mathrm{safe}} \in \{1.25, 1.50, 2.00\}$, and cap them at declared smooth-regime ceilings (binding in $8/24$, $12/24$, and $20/24$ arms at $\kappa_{\mathrm{safe}} = 1.25, 1.50, 2.00$; full equations in \texttt{EC.6}). Freezing all calibrated envelopes before touching the disjoint $80\%$ suffix (with \texttt{KG-Radius} reserving $45\%$ of the suffix for support warm-up under \Cref{thm:prefix-iia}) yields Lemma~\texttt{EC.6.1}: under \texttt{KG-Known}, $C_{\mathrm{cal}} \in \mathcal{F}_{T_{\mathrm{cal}}}$ gives the exact conditional guarantee $\Prob(E_{\mathrm{cert}}^c \mid C_{\mathrm{cal}}) \le \delta$ whenever $\Prob(C_{\mathrm{cal}}) > 0$; under \texttt{KG-Radius}, separating $C_{q,\mathrm{cal}} \in \mathcal{F}_{T_{\mathrm{cal}}}$ from warm-up-measurable $C_{P,\mathrm{cal}} \in \mathcal{F}_{T_1}$ and decomposing $E_{P,\mathrm{cert}} = E_{P,\mathrm{post}} \cap E_{P,\mathrm{early}}$—conditioning post-warm-up processes ($\delta_{\mathrm{KG}} + \delta_{\mathrm{unobs}, 1}$, $t > T_1$) on $\mathcal{F}_{T_1}$ and full-suffix tabular safeguards ($\delta_{\mathrm{row\text{-}KL}} + \delta_{\mathrm{CP}} + \delta_{\mathrm{unobs}, 0}$, $t > T_{\mathrm{cal}}$) on $\mathcal{F}_{T_{\mathrm{cal}}}$—yields $\Prob(C_{\mathrm{cal}} \cap E_{\mathrm{cert}}^c) \le \delta_q\Prob(C_{q,\mathrm{cal}}) + (\delta_{\mathrm{KG}} + \delta_{\mathrm{unobs}, 1})\Prob(C_{P,\mathrm{cal}}) + (\delta_{\mathrm{row\text{-}KL}} + \delta_{\mathrm{CP}} + \delta_{\mathrm{unobs}, 0}) \le \delta$ (hence $\Prob(E_{\mathrm{cert}}^c) \le \delta + \Prob(C_{\mathrm{cal}}^c)$ in both regimes, with no finite-sample bound on $\Prob(C_{\mathrm{cal}}^c)$ at unvisited states).
+
+We evaluate this protocol across $12$ fresh disjoint confirmation streams ($4$ each on Smooth 3D, Six-Hub Fulfillment, and Adversarial Cliff; $109{,}824$ total checks across $132$ arms; \Cref{tab:zero-oracle-calib} and Table~\texttt{EC.13}). The $132$ arms comprise $72$ calibrated structural arms in \Cref{tab:zero-oracle-calib} plus $60$ reference arms ($24$ full-horizon $100\%$-$T$ tabular, $24$ suffix-only $80\%$-$T$ tabular, and $12$ full-horizon fixed-default \texttt{KG-Known}). All prespecified acceptance targets passed: among the $84$ witness-bearing structural arms ($72$ calibrated plus $12$ fixed-default \texttt{KG-Known}), $56/84$ passed the cost witness, $55/84$ passed the transition witness, and $55/84$ passed both (verified structural); $28/84$ triggered verified tabular fallback ($100\%$ of cliff arms across every $\kappa_{\mathrm{safe}}$); and $1/84$ fell into the unverified-premise category (one Smooth 3D stream under \texttt{KG-Known} at aggressive $\kappa_{\mathrm{safe}} = 1.25$, where logit residual $0.02043$ exceeded the calibrated cap $0.01774$ yet all oracle checks still passed). At the recommended default \textbf{$\kappa_{\mathrm{safe}} = 1.50$}, structural witnesses pass on \textbf{$100\%$ ($8/8$) of smooth streams} and GoF fallback triggers on \textbf{$100\%$ ($4/4$) of cliff streams}, while \texttt{KG-Known} \texttt{PQ} widths retain \textbf{$0.1951\times$ ($-80.5\%$)} of $100\%$-$T$ tabular width on Smooth 3D and \textbf{$0.2961\times$ ($-70.4\%$)} on Fulfillment (\texttt{KG-Radius} \texttt{PQ}: $0.8058\times$ and $0.6019\times$; Cliff fallback: $1.1324\times$--$1.1389\times$ reflecting the $80\%$ suffix budget).
+
+% --- END sections/sec6_computational_study.tex ---
+
+% --- BEGIN sections/sec7_insights_and_conclusion.tex ---
+\section{Operational Insights, Scope Boundaries, and Concluding Remarks}
+\label{sec:conclusion}
+
+By pairing cone-positive spectral-portal quotients for candidate generation with shared-parameter Kriging--Green ambiguity sets and occupancy-based certification, we address both the statistical conservatism and computational scalability bottlenecks of data-driven multi-query KL-SSPs. The theoretical and empirical findings suggest four operational principles for practitioners, followed by explicit scope boundaries.
+
+\subsection{Operational and Managerial Insights}
+\label{sec:conclusion-insights}
+
+\begin{enumerate}[leftmargin=1.5em,itemsep=1pt,topsep=3pt]
+  \item \textbf{Shared-Parameter Coupling Outperforms Row-Polytope Refinement on Both Unconstrained and Constrained Policies.}
+  Across large multi-step networks, refining independent row polytopes yields negligible relief against Bauer slack dumping, whereas coupling the shared transition parameter along exact transient occupancy $\nu^\pi$ cuts both end-to-end certificate widths (beyond standalone structural row-rectangular planning) and deployed-cost overestimation on tested constrained operational rules—such as expediting caps, corridor curfews, and conservative nominal blends—where tabular certifiers diverge completely, while providing simultaneous coverage for arbitrary feasible policies (\Cref{prop:constrained-ops}).
+  \item \textbf{Transition Resolution and Sample Size Jointly Govern Tightness; Spectral Rank Governs Lower-Bound Tightening.}
+  Transition ambiguity dominates remaining certificate width over cost smoothing alone. On long trajectory logs, driving widths sharply toward decision-ready horizons benefits markedly from co-refining structural basis resolution and certified tolerance alongside sample size so that the deterministic logit-tolerance floor inside $\Uglob$ does not dominate as statistical variance shrinks (\Cref{sec:exp-conservatism}). On the optimistic side, coupled active-subspace lower certification yields sizable tightening when whitened edge features concentrate in a low-dimensional subspace, whereas diffuse high-dimensional RKHS fields encounter an empirical spectral-rank barrier for low-dimensional active-subspace relaxations (\Cref{prop:coupled-lower}).
+  \item \textbf{Match Synthesis Solvers to Network Scale and Target Certification as the Remaining Bottleneck.}
+  Aggressive row-pessimistic polishing can displace high-performing MAP policies for a small gain in $U$ while incurring a sizable realized-cost penalty. Zero-polishing portal synthesis avoids this conservatism trap, cuts sparse-factor memory by $27.8\%$ at $N \approx 30{,}000$, and overtakes fresh per-query direct sparse-LU beyond $K^* = 108$--$181$ queries, whereas LU-free Krylov synthesis remains fastest for pure zero-round solves on 3D grids and upper-certificate evaluation alone accounts for $90.5\%$--$93.8\%$ of zero-round \texttt{PQ} certified-policy runtime ($90.5\%$--$97.3\%$ across all zero-round arms; $92.5\%$ for \texttt{PQ} at $N \approx 30{,}000$, rising to $95.0\%$ of full-query time when lower-bound solves are included; \Cref{sec:exp-conservatism}).
+  \item \textbf{Operationalize Prior Selection via Prefix/Suffix Split Calibration and Falsifiable GoF Safeguards.}
+  Rather than relying on oracle complexity bounds, dedicating a chronological prefix to empirical basis and envelope calibration with a moderate safety factor ($\kappa_{\mathrm{safe}} = 1.50$) and freezing those bounds prior to suffix inference preserves conditional $1 - \delta$ certification under \texttt{KG-Known} ($\Prob(E_{\mathrm{cert}}^c \mid C_{\mathrm{cal}}) \le \delta$ whenever $\Prob(C_{\mathrm{cal}}) > 0$) and joint-event containment coverage $\Prob(C_{\mathrm{cal}} \cap E_{\mathrm{cert}}^c) \le \delta$ in both adjacency regimes (Lemma~\texttt{EC.6.1}), while GoF rejection automatically protects against severe discontinuities via certified tabular fallback.
+\end{enumerate}
+
+Overall, combining cone-positive portal quotients with shared-parameter Kriging--Green ambiguity sets delivers auditable two-sided value certificates across repeated target queries in directly controlled KL-SSPs while exposing clear mathematical and computational frontiers.
+
+\subsection{Mathematical and Empirical Scope Boundaries}
+\label{sec:conclusion-limits}
+
+Four boundaries define the scope of our results and point toward natural extensions:
+\begin{itemize}[leftmargin=1.5em,itemsep=1pt,topsep=3pt]
+  \item \textbf{Finite-Sample Width Horizon and Co-Refinement.} While multi-resolution scaling drives fulfillment certificate width down to $23.5\%$ (\texttt{PQ}) / $23.4\%$ (\texttt{FS}) of $V^*$ (regret $0.002$) at $T = 5 \times 10^6$, achieving sub-unit absolute widths on $15{,}600$-state 3D networks still requires larger trajectory logs or stronger structural priors (at $T = 2.5 \times 10^6$, 3D width reaches $127.7\%$ of $V^*$ with regret $0.051$, and no query attains $W \le 0.15$).
+  \item \textbf{Known Adjacency vs.\ Fixed-Prefix Splitting and Calibration Premise.} The largest width reductions occur under known local adjacency; under unknown adjacency, fixed-prefix conditional-IIA maintains zero-violation soundness even under $61.8\%$ false-positive radius edges at the cost of splitting the log and paying escape penalties. Likewise, prefix-calibrated suffix certificates retain unconditional $1-\delta$ coverage only up to the unobservable envelope-miss probability $\Prob(C_{\mathrm{cal}}^c)$, since finite-power GoF tests cannot verify smoothness at unvisited states.
+  \item \textbf{Directly Controlled KL-SSP Structure.} Exact Cole--Hopf linearization and parameter-independent transient occupancy $\nu^\pi$ rely on direct KL transition control relative to a passive kernel. Extending shared-parameter B\"ohning--Ville certification to general action-indexed robust MDPs whose controlled transitions depend on unknown action parameters—for example via bilinear saddle-point or sequential convex relaxations—remains an open direction.
+  \item \textbf{Initialization Amortization and Empirical Traffic Logs.} Offline basis, precision-factor, and interior-factorization setup amortizes over multi-query streams; single-query or small-$N$ problems may prefer lightweight direct or Krylov solvers when looser bounds suffice. Moreover, although our evaluation spans 3D bottleneck networks, a six-hub fulfillment illustration, and the public Sioux Falls road topology, congestion dynamics and trajectory logs remain simulated; validation on empirical operational logs is left to future work.
+\end{itemize}
+
+\subsection{Code and Data Accessibility}
+\label{sec:conclusion-code}
+
+All simulation generators, solver implementations, verification scripts, figure-generation scripts, and raw experimental data files supporting this study are self-contained and will be released in a public archival repository with fixed random seeds and reproducibility instructions upon acceptance (available to referees during review as an anonymized supplementary archive).
+
+% --- END sections/sec7_insights_and_conclusion.tex ---
+
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\newpage
+\section*{Tables}
+% --- BEGIN sections/tables_main.tex ---
+% =============================================================================
+% Main Tables Collected After References (INFORMS Operations Research Format)
+% =============================================================================
+\begingroup
+\renewcommand{\arraystretch}{0.94}
+\setlength{\floatsep}{6pt plus 2pt minus 2pt}
+\setlength{\textfloatsep}{6pt plus 2pt minus 2pt}
+\setlength{\intextsep}{6pt plus 2pt minus 2pt}
+
+\begin{table}[htbp]
+\centering
+\caption{Positioning Relative to Representative Robust MDP and Offline SSP Literature.}
+\label{tab:positioning}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}
+  >{\raggedright\arraybackslash}p{2.7cm}
+  >{\raggedright\arraybackslash}p{2.7cm}
+  >{\raggedright\arraybackslash}p{2.4cm}
+  >{\raggedright\arraybackslash}p{2.7cm}
+  >{\raggedright\arraybackslash}p{2.2cm}
+  >{\raggedright\arraybackslash}p{2.1cm}@{}}
+\toprule
+\textbf{Work} & \textbf{Uncertainty Set} & \textbf{Calibration} & \textbf{Policy Evaluation} & \textbf{Multi-Query} & \textbf{Safeguard} \\
+\midrule
+\citet{NilimElGhaoui2005} (\emph{OR}) & Joint log-lik.\ projected to $(s,a)$-rect.\ rows & Asymptotic $\chi^2_{n(n-1)}$ & Poly-time row DP & Full state & Sensitivity sweep \\
+\citet{WiesemannKuhnRustem2013} (\emph{MOR}) & $s$-rect.\ and general non-rect.\ sets & Observation confidence regions & Poly ($s$-rect.); NP-hard (non-rect.); tractable relaxations & Full state & N/A \\
+\citet{MannorMebelXu2016} (\emph{MOR}) & $k$-rectangular (bounded conditional projections) & Given coupled structure & Tractable in augmented state space & Full state & N/A \\
+\citet{GoyalGrandClement2023} (\emph{MOR}) & $r$-rectangular fixed loadings over simplex factors & Given factor structure & Factor-space DP (convex compact factor sets, efficient linear opt.) & Factor DP & Requires factor structure \\
+\citet{Yin2022OfflineSSP} (\emph{UAI}) & Finite state-action SSP bonuses & Fixed-sample Bernstein & Pessimistic tabular VI & Full state & Tabular (non-param.) \\
+\textbf{This Paper} & \textbf{Shared $(w,\theta)$ log-linear + Prefix-IIA (direct KL-SSP)} & \textbf{Time-uniform RKHS \& B\"ohning--Ville} & \textbf{Closed-form convex-majorant via $\nu^\pi$ + polymatroid} & \textbf{Seam-free $K_{\Gamma\Gamma}$ + binary PoU} & \textbf{Component GoF $\to$ tabular fallback} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Pooled Out-of-Sample Confirmation Results Across Eight Independent 3D Bottleneck Networks ($192$ Unseen Queries, $V^* = 19.065$, $T = 4.6\times 10^5$, $\delta = 0.05$ per Network). All $43{,}968$ Zero-Slack Oracle Checks Passed.}
+\label{tab:confirm-3d}
+\footnotesize
+\setlength{\tabcolsep}{4.0pt}
+\begin{tabular}{@{}llrrrrrrrr@{}}
+\toprule
+\textbf{Method} & \textbf{Mode} & \textbf{$L$} & \textbf{$J^{\hat{\pi}}$} & \textbf{Regret} & \textbf{$U$} & \textbf{Width $W$} & \textbf{MAP Sel.} & \textbf{Init (s)} & \textbf{Query (s)} \\
+\midrule
+\texttt{Plug-In CE} (uncertified) & \texttt{FS} & --- & 36.556 & 17.491 & --- & --- & --- & 0.16 & 0.03 \\
+\midrule
+\texttt{Tabular-RDP} (1-step $L$) & \texttt{FS} & 0.026 & 49.787 & 30.723 & 181.112 & 181.086 & 0.0\% & 10.17 & 3.93 \\
+\texttt{Tabular-RDP} (1-step $L$) & \texttt{PQ} & 0.026 & 62.876 & 43.812 & 205.354 & 205.328 & 0.0\% & 10.17 & 1.50 \\
+\texttt{Tabular-RDP} (known) & \texttt{FS} & 1.162 & 49.787 & 30.723 & 181.112 & 179.950 & 0.0\% & 10.12 & 6.75 \\
+\texttt{Tabular-RDP} (known) & \texttt{PQ} & 1.162 & 62.876 & 43.812 & 205.354 & 204.192 & 0.0\% & 10.12 & 4.49 \\
+\texttt{Tabular-RDP} (radius $1.05h$) & \texttt{PQ} & 1.161 & 62.913 & 43.848 & 205.966 & 204.805 & 0.0\% & 12.19 & 5.42 \\
+\texttt{Row-KL RDP} ($s$-rect., 2-rd) & \texttt{FS} & 0.026 & 45.255 & 26.190 & 175.674 & 175.648 & --- & 10.12 & 6.68 \\
+\midrule
+\texttt{KG-Radius} ($50/50$, $1.05h$) & \texttt{FS} & 1.740 & 57.397 & 38.333 & 97.474 & 95.734 & 0.0\% & 36.55 & 22.00 \\
+\texttt{KG-Radius} ($50/50$, $1.05h$) & \texttt{PQ} & 1.740 & 52.194 & 33.129 & 113.755 & 112.015 & 0.0\% & 36.55 & 15.53 \\
+\texttt{KG-Known} ($1$ imp.\ rd) & \texttt{FS} & 5.213 & 26.435 & 7.370 & 41.505 & 36.292 & 2.6\% & 51.48 & 18.08 \\
+\textbf{\texttt{KG-Known} ($0$ pol., Prim.)} & \textbf{\texttt{PQ}} & \textbf{5.213} & \textbf{20.241} & \textbf{1.177} & \textbf{43.872} & \textbf{38.659} & \textbf{86.5\%} & \textbf{51.48} & \textbf{12.33} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Operational and Public-Network Transfer Results: Panel~A Shows Six-Hub Stochastic Fulfillment ($4$ Networks, Mean $N = 2{,}578.8$, $2.09\%$ Dock Portals, $T = 2.4\times 10^5$, $64$ Queries, $V^* = 21.036$, $10{,}816$ Oracle Passes); Panel~B Shows the Public 24-Node / 76-Link Sioux Falls Network Lifted to $N = 2{,}498$ Congestion States ($|\Gamma|=34$ Spectral Separator, $T = 2.4\times 10^5$, $64$ O--D Queries, $V^* = 20.574$, $10{,}816$ Oracle Passes). Zero Violations Throughout; Per-Network Fulfillment Ratios and Witnesses Appear in Table~\texttt{EC.3}, and Full Sioux Falls Mode Breakdowns Appear in Table~\texttt{EC.8}.}
+\label{tab:transfer-ops}
+\footnotesize
+\setlength{\tabcolsep}{4.2pt}
+\begin{tabular}{@{}llrrrrrrr@{}}
+\toprule
+\textbf{Method} & \textbf{Mode} & \textbf{$L$} & \textbf{$J^{\hat{\pi}}$} & \textbf{Regret} & \textbf{$U$} & \textbf{Width $W$} & \textbf{Init (s)} & \textbf{Query (s)} \\
+\midrule
+\multicolumn{9}{@{}l}{\emph{Panel A: Six-Hub Stochastic Fulfillment Routing ($N \approx 2{,}579$, $64$ Cross-Hub Queries)}} \\
+\texttt{Plug-In CE} (uncertified) & \texttt{FS} & --- & 22.101 & 1.065 & --- & --- & 0.01 & 0.002 \\
+\texttt{Row-KL RDP} ($s$-rect., 2-rd) & \texttt{FS} & 0.139 & 24.371 & 3.335 & 55.801 & 55.662 & 3.64 & 0.76 \\
+\texttt{Tabular-RDP} (known) & \texttt{PQ} & 5.239 & 29.990 & 8.954 & 60.878 & 55.639 & 2.14 & 0.43 \\
+\texttt{Tabular-RDP} (radius) & \texttt{PQ} & 5.230 & 30.004 & 8.968 & 60.986 & 55.756 & 3.92 & 0.43 \\
+\texttt{KG-Radius} ($50/50$) & \texttt{PQ} & 8.191 & 23.902 & 2.866 & 35.043 & 26.852 & 4.86 & 1.35 \\
+\texttt{KG-Known} ($1$ imp.\ rd) & \texttt{FS} & 10.429 & 21.898 & 0.862 & 29.285 & 18.856 & 4.71 & 1.81 \\
+\textbf{\texttt{KG-Known} ($0$ pol., Prim.)} & \textbf{\texttt{PQ}} & \textbf{10.429} & \textbf{21.295} & \textbf{0.259} & \textbf{29.915} & \textbf{19.486} & \textbf{4.71} & \textbf{1.19} \\
+\midrule
+\multicolumn{9}{@{}l}{\emph{Panel B: Public Sioux Falls Congestion Routing ($N = 2{,}498$, $64$ O--D Queries)}} \\
+\texttt{Plug-In CE} (uncertified) & \texttt{FS} & --- & 21.225 & 0.651 & --- & --- & 0.004 & 0.002 \\
+\texttt{Row-KL RDP} ($s$-rect., 2-rd) & \texttt{FS} & 0.180 & 23.501 & 2.927 & 54.293 & 54.113 & 6.19 & 1.12 \\
+\texttt{Tabular-RDP} (known) & \texttt{PQ} & 5.371 & 27.683 & 7.109 & 56.997 & 51.625 & 3.72 & 0.71 \\
+\texttt{Tabular-RDP} (radius) & \texttt{PQ} & 3.637 & 27.693 & 7.119 & 57.086 & 53.449 & 6.28 & 1.84 \\
+\texttt{KG-Radius} ($50/50$) & \texttt{PQ} & 3.078 & 25.690 & 5.116 & 48.042 & 44.964 & 9.00 & 4.10 \\
+\texttt{KG-Known} ($1$ imp.\ rd) & \texttt{FS} & 8.532 & 22.386 & 1.811 & 33.168 & 24.636 & 8.19 & 3.70 \\
+\textbf{\texttt{KG-Known} ($0$ pol., Prim.)} & \textbf{\texttt{PQ}} & \textbf{8.532} & \textbf{22.706} & \textbf{2.132} & \textbf{33.682} & \textbf{25.150} & \textbf{8.19} & \textbf{2.46} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Non-Rectangular Lower-Bound Hierarchy (\Cref{prop:coupled-lower}) and Whitened-Feature Spectral Diagnostics ($1{,}024$ Oracle Passes Across Propositions~5--6, Zero Violations, $10/10$ Seed Witnesses Passed). U-Corridor Uses $k = 3 = d_\theta$; RKHS Regimes Use $k = 2$. U-Corridor Closes $34.3\%$ of the Mean Query-Level Transition Lower Gap $L(P^*, q_{\mathrm{lo}}) - L_{\mathrm{base}}$ ($7.3\%$ of Total Optimal-Value Gap $V^* - L_{\mathrm{base}}$); Per-Seed Breakdowns Appear in Table~\texttt{EC.9}.}
+\label{tab:coupled-lower}
+\footnotesize
+\setlength{\tabcolsep}{4.0pt}
+\begin{tabular}{@{}lrrrrrrrrr@{}}
+\toprule
+\textbf{Regime} & \textbf{Queries} & $d_\theta$ & $d_{\mathrm{eff}}(P)$ & \textbf{Top-3 En.} & $V^*$ & $L_{\mathrm{base}}$ & $L_{\mathrm{int}}$ & $L_{\mathrm{coupled}}$ & \textbf{Gain vs.\ $L_{\mathrm{base}}$} \\
+\midrule
+U-Corridor (Low-Dim Drift) & 16 & 3 & 1.93 & 100.0\% & 39.754 & 19.255 & 19.274 & \textbf{20.743} & \textbf{+1.488} \\
+Six-Hub Fulfillment (RKHS) & 32 & 49 & 38.36 & 14.6\% & 23.533 & 11.689 & \textbf{11.749} & \textbf{11.749} & +0.061 \\
+3D Multi-Chamber (RKHS) & 16 & 49 & 39.44 & 13.2\% & 13.898 & 4.016 & \textbf{4.030} & \textbf{4.030} & +0.014 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Zero-Oracle Prefix/Suffix Calibration Across $12$ Fresh Disjoint Confirmation Streams ($20\%$ Chronological Calibration Prefix, $80\%$ Disjoint Certification Suffix, $132$ Arms, $109{,}824$ Total Oracle Passes, Zero Violations). Paired Entries Separate Adjacency Regimes as \texttt{KG-Known} / \texttt{KG-Radius} (Equal-Weight Stream Means $\pm$ Sample SD Across $4$ Streams). Tabulated Calibrated Arms ($72$ Arms) Account for $64{,}704$ Passes; the Remaining $45{,}120$ Passes Verify $60$ Reference Arms ($24$ Full-Horizon $100\%$-$T$ Tabular [$17{,}408$], $24$ Suffix-Only $80\%$-$T$ Tabular [$17{,}408$], and $12$ Full-Horizon Fixed-Default \texttt{KG-Known} [$10{,}304$]). At Recommended $\kappa_{\mathrm{safe}} = 1.50$, \texttt{KG-Known} \texttt{PQ} Width Ratios vs.\ $100\%$-$T$ Tabular Are $0.1951$ (Smooth 3D), $0.2961$ (Fulfillment), and $1.1324$ (Cliff); Complete Width Ratios Appear in Table~\texttt{EC.13}.}
+\label{tab:zero-oracle-calib}
+\scriptsize
+\setlength{\tabcolsep}{3.0pt}
+\begin{tabular}{@{}lcrrrrr@{}}
+\toprule
+\textbf{Environment (Streams)} & $\kappa_{\mathrm{safe}}$ & \textbf{PQ Width (\texttt{Known / Radius})} & \textbf{FS Width (\texttt{Known / Radius})} & \textbf{Wit.\ Pass} & \textbf{Fallback} & \textbf{Checks (\texttt{K / R})} \\
+\midrule
+\multirow{3}{*}{Smooth 3D ($4$, $96$q)}
+ & 1.25 & $32.94 \pm 1.46 \;/\; 145.15 \pm 3.13$ & $31.94 \pm 1.11 \;/\; 132.19 \pm 5.37$ & $3/4 \;/\; 4/4$ & $0/4 \;/\; 0/4$ & 4,224 / 4,800 \\
+ & \textbf{1.50} & $\mathbf{35.69 \pm 1.80 \;/\; 147.89 \pm 3.47}$ & $\mathbf{34.09 \pm 1.33 \;/\; 133.12 \pm 5.07}$ & $\mathbf{4/4 \;/\; 4/4}$ & $\mathbf{0/4 \;/\; 0/4}$ & \textbf{4,224 / 4,800} \\
+ & 2.00 & $41.20 \pm 2.50 \;/\; 154.18 \pm 4.18$ & $38.40 \pm 1.98 \;/\; 141.92 \pm 6.26$ & $4/4 \;/\; 4/4$ & $0/4 \;/\; 0/4$ & 4,224 / 4,800 \\
+\midrule
+\multirow{3}{*}{Fulfillment ($4$, $64$q)}
+ & 1.25 & $15.47 \pm 0.27 \;/\; 31.72 \pm 0.57$ & $15.46 \pm 0.27 \;/\; 28.85 \pm 0.62$ & $4/4 \;/\; 4/4$ & $0/4 \;/\; 0/4$ & 2,816 / 3,200 \\
+ & \textbf{1.50} & $\mathbf{16.58 \pm 0.33 \;/\; 33.76 \pm 0.59}$ & $\mathbf{16.56 \pm 0.33 \;/\; 30.79 \pm 0.59}$ & $\mathbf{4/4 \;/\; 4/4}$ & $\mathbf{0/4 \;/\; 0/4}$ & \textbf{2,816 / 3,200} \\
+ & 2.00 & $18.45 \pm 0.50 \;/\; 37.45 \pm 0.79$ & $18.40 \pm 0.49 \;/\; 34.37 \pm 0.68$ & $4/4 \;/\; 4/4$ & $0/4 \;/\; 0/4$ & 2,816 / 3,200 \\
+\midrule
+Adv.\ Cliff ($4$, $96$q) & 1.25--2.00 & $28.01 \pm 0.19 \;/\; 28.21 \pm 0.19$ & $24.74 \pm 0.13 \;/\; 24.86 \pm 0.13$ & $0/4 \;/\; 0/4$ & $4/4 \;/\; 4/4$ & 3,264 / 3,264 ea. \\
+\bottomrule
+\end{tabular}
+\end{table}
+\endgroup
+
+% --- END sections/tables_main.tex ---
+
+
+\end{document}

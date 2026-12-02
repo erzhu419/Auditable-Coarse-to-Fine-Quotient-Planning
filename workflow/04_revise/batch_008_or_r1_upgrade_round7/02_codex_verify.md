@@ -1,0 +1,20 @@
+**Round 7 has one remaining proof gap and one numerical reporting discrepancy.** I audited the current worktree and existing compiled artifacts at HEAD `19c465c`. The audit was read-only.
+
+### Remaining findings
+
+- **P1 — Lemma EC.6.1 applies the KG-Radius conditional bound to the full transition certificate.** The revised measurability statements and KG-Known argument check out. In KG-Radius, conditioning on \(\mathcal F_{T_1}\) supports the conditional-IIA ellipsoid and post-warm-up escape sequence. The implemented Row-KL, Clopper–Pearson, and zero-count bounds use the full certification suffix, including the warm-up. Their failure budgets apply from \(T_{\mathrm{cal}}\). The proof therefore does not establish the claimed \(\delta_P\mathbb P(C_{P,\mathrm{cal}})\) term. A union bound using each component’s starting filtration can still yield the stated unweighted joint bound of \(\delta\). [ecompanion_or.tex:888](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/paper_or/ecompanion_or.tex:888>) · [Exp. 7 split:279](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/learned_portal_phase3/or_r1_upgrades/exp7_nonoracle_calibration.py:279>) · [Transition bounds:1457](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/learned_portal_phase3/kriging_green_certificates/kriging_transition_certificate.py:1457>)
+- **P2 — The KG-Known Sioux Falls norm is rounded down inside an upper-bound inequality.** The ledger records `0.6460289208650172`. It rounds to `0.6460`, but exceeds the printed bound of \(\le 0.6460\). The KG-Radius value rounds to `0.6509`, and both regimes record **4/4 cost and 4/4 transition** witness passes. [sec6_computational_study.tex:51](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/paper_or/sections/sec6_computational_study.tex:51>) · [Exp. 9 ledger:52069](</home/erzhu419/mine_code/Auditable Coarse-to-Fine Quotient Planning/retained_evidence/or_r1_upgrades_v1/exp9_sioux_falls/exp9_sioux_falls_network.json:52069>)
+
+### Verified closure
+
+- **P1-1.** EC.4 distinguishes primary-verifier comparison-triggered escalation from the coupled suite’s direct interval checks and enclosure-quality escalation. The coupled ledger records **1,024 decisive passes**. Its source hash matches `19c465c`, and EC.4 correctly states the real-arithmetic scope of the vertex bounds.
+- **P1-2.** Section 6.3 and the conclusion correctly scope **90.5%–93.8%** to zero-round PQ and **90.5%–97.3%** to all nine zero-round combinations. At 30k, PQ reproduces **92.54%**, rounded to **92.5%** in the conclusion, and **95.0%** with the lower solve included.
+- **P1-3.** Table 5 and Section 6.4 reconcile **72 calibrated arms / 64,704 passes** and **60 reference arms / 45,120 passes**. The references split into **24 full-horizon tabular / 17,408**, **24 suffix-only tabular / 17,408**, and **12 fixed-default KG-Known / 10,304**. The total is **132 arms / 109,824 passes**, with **84** witness-bearing arms.
+- **Other manuscript P2 checks passed.** These cover the EC.12 value pair, EC.0 symbol order, both timing descriptions, the zero-allowance branches, the full-support spectral diagnostic, all four calibration details, Sioux Falls attribution against the embedded source, and removal of `15302` from the manuscript and PDFs.
+
+### Compiled integrity
+
+The flattened source matches the expanded main source after ignoring comments and blank lines. Both logs show **0 LaTeX warnings, 0 overfull boxes, and 0 errors**. The main PDF has **40 chargeable pages** out of 44 physical pages, counting the page shared by the conclusion and references. Section 1 has **0 math delimiters**. The abstract has **199 words** counting each inline formula once. Tables EC.0–EC.14, Figure EC.1, and Lemma EC.6.1 match the `.aux` numbering and PDF placements. The read-only `--check-compiled` run passed **5/5 figures**, and **44/44 bibliography entries** resolve. The retained ledgers sum to **333,184 oracle passes**, including the coupled suite, with **0 violations and 0 undecided outcomes**.
+
+**P0=0, P1=1, P2=1**  
+**VERDICT: NEEDS_FIX**

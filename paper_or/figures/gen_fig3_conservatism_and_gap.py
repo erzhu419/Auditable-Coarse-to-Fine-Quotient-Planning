@@ -1,227 +1,261 @@
-"""Generate Figure 3: Price-of-Conservatism Pareto, Multi-Query Amortization, and Counterfactual Gap Attribution.
-
-Print-legible 2+1 stacked layout (figsize 7.6 x 5.95 in -> ~0.85x scale at 6.5 in textwidth,
-guaranteeing >=8.0 pt final print text everywhere; zero internal labels such as 'Fresh-8').
-Reads EXCLUSIVELY from verified raw JSON ledger:
-  - retained_evidence/or_supplementary_v1/exp3_conservatism_and_gap.json
-"""
+"""Matched refinement, zero-round synthesis break-even, and upper-bound excess."""
 from __future__ import annotations
 
 import json
+import math
 import pathlib
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from matplotlib.gridspec import GridSpec
-import numpy as np
+from fractions import Fraction
+from typing import NamedTuple, Optional
+
+import matplotlib as mpl
+from matplotlib.lines import Line2D
+from matplotlib.ticker import NullLocator
+from matplotlib.transforms import ScaledTranslation
+
+if __package__:
+    from . import _preflight_verify as pf
+else:
+    import _preflight_verify as pf
 
 
-def build_figure_3(repo_root: pathlib.Path, out_dir: pathlib.Path) -> None:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    e3 = json.loads((repo_root / "retained_evidence" / "or_supplementary_v1" / "exp3_conservatism_and_gap.json").read_text())
+PAGE = (6.37, 5.20)
+A = (0.12, 1.91, 2.83, 3.17)
+B = (3.09, 1.91, 3.16, 3.17)
+C = (0.12, 0.12, 6.13, 1.63)
+GRID = "#DEE5EA"
+EXP3 = pathlib.Path("retained_evidence/or_supplementary_v1/exp3_conservatism_and_gap.json")
+EXP6 = pathlib.Path("retained_evidence/or_r1_upgrades_v1/exp6_timing/exp6_pq_scale_crossover.json")
+SCALES = ("scale1_fulfillment_n2600", "scale2_cave3d_38cubed_n15600",
+          "scale3_cave3d_47cubed_n30000")
+COMPARATORS = (
+    ("FS_Krylov_0rd", "pq0_vs_fs_krylov0_synth_only", "FS-Krylov", "o", pf.BLUE),
+    ("Direct_SPLU_0rd", "pq0_vs_direct_splu0_synth_only", "Direct-SPLU", "s", pf.ORANGE),
+)
 
-    p3a = e3["part_3a_pareto"]
-    p3b_pq = e3["part_3b_gap_attribution"]["coarse_spql"]
-    p3b_fs = e3["part_3b_gap_attribution"]["full_res"]
-    p3c = e3["part_3c_multi_query_amortization"]["sealed_fresh8_confirmation"]["curves"]
-    k_grid = [int(k) for k in e3["part_3c_multi_query_amortization"]["K_grid"]]
 
-    plt.rcParams.update({
-        "font.family": "serif",
-        "font.serif": ["DejaVu Serif", "Times New Roman", "Times"],
-        "mathtext.fontset": "stix",
-        "font.size": 10.0,
-        "axes.edgecolor": "#333333",
-        "axes.linewidth": 0.85,
-        "pdf.fonttype": 42,
-        "ps.fonttype": 42,
-    })
+class Boundary(NamedTuple):
+    regime: str
+    first: Optional[int] = None
+    last: Optional[int] = None
 
-    NAVY = "#1B365D"
-    TEAL = "#0072B2"
-    VERM = "#C44E52"
-    GOLD = "#D9822B"
-    GREEN = "#2E7D32"
-    SLATE = "#475569"
 
-    fig = plt.figure(figsize=(7.25, 6.20))
-    gs = GridSpec(2, 2, figure=fig, height_ratios=[1.12, 0.88], hspace=0.40, wspace=0.33,
-                  left=0.125, right=0.985, top=0.94, bottom=0.085)
-    ax1 = fig.add_subplot(gs[0, 0])
-    ax2 = fig.add_subplot(gs[0, 1])
-    ax3 = fig.add_subplot(gs[1, :])
+def timings(arms, name):
+    values = []
+    for field in ("solver_init_s", "mean_policy_synth_s"):
+        value = arms[name][field]
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"pooled_arms.{name}.{field}: invalid timing {value!r}")
+        # The producer measures and stores binary floats. Preserve their exact values.
+        values.append(Fraction(value))
+    return values
 
-    # =========================================================================
-    # Panel (a): Price-of-Conservatism Pareto (U vs J)
-    # =========================================================================
-    pts = [
-        ("PQ (0 polish)", p3a["coarse_spql_polish_0"], TEAL, "o"),
-        ("PQ (1 polish)", p3a["coarse_spql_polish_1"], TEAL, "s"),
-        ("FS (0 imp.)", p3a["full_res_imp_0"], VERM, "^"),
-        ("FS (1 imp.)", p3a["full_res_imp_1"], VERM, "D"),
-        ("FS (2 imp.)", p3a["full_res_imp_2"], GOLD, "P"),
-    ]
-    v_star = float(p3b_pq["mean_V_star"])
-    ax1.axhline(v_star, color=SLATE, ls=":", lw=1.2, zorder=1)
-    ax1.text(41.68, v_star + 0.25, rf"True $V^* = {v_star:.2f}$", fontsize=10.2, color=SLATE, ha="left")
 
-    ax1.plot(
-        [p3a["coarse_spql_polish_0"]["mean_U"], p3a["coarse_spql_polish_1"]["mean_U"]],
-        [p3a["coarse_spql_polish_0"]["mean_J"], p3a["coarse_spql_polish_1"]["mean_J"]],
-        color=TEAL, ls="--", lw=1.3, alpha=0.80, zorder=2,
-    )
-    ax1.plot(
-        [p3a["full_res_imp_0"]["mean_U"], p3a["full_res_imp_1"]["mean_U"]],
-        [p3a["full_res_imp_0"]["mean_J"], p3a["full_res_imp_1"]["mean_J"]],
-        color=VERM, ls="-.", lw=1.3, alpha=0.80, zorder=2,
-    )
+def checked_boundary(pq, comp, record, grid):
+    setup, query = pq
+    other_setup, other_query = comp
+    win_at_one = setup + query <= other_setup + other_query
+    if pq == comp:
+        boundary = Boundary("identical_costs", first=1)
+    elif query <= other_query and win_at_one:
+        boundary = Boundary("always_faster", first=1)
+    elif query < other_query:
+        first = math.ceil((setup - other_setup) / (other_query - query))
+        boundary = Boundary("overtakes_at_K_star", first=first)
+    elif win_at_one:
+        last = (other_setup - setup) // (query - other_query)
+        boundary = Boundary("wins_up_to_K_max", last=last)
+    else:
+        boundary = Boundary("never_faster")
+    first_on_grid = next((k for k in grid if setup + k * query <= other_setup + k * other_query), None)
+    checks = dict(zip(("crossover_regime", "exact_K_star", "exact_K_max"), boundary))
+    if "grid_first_K_star" in record:
+        checks["grid_first_K_star"] = first_on_grid
+    for key, expected in checks.items():
+        actual = record[key]
+        if type(actual) is not type(expected) or actual != expected:
+            raise ValueError(f"{key} is {actual!r}, pooled timings give {expected!r}")
+    return boundary
 
-    for lbl, d, col, mk in pts:
-        u_val = float(d["mean_U"])
-        j_val = float(d["mean_J"])
-        msel = 100.0 * float(d["map_selection_rate"])
-        s_val = float(d["mean_policy_solve_ms"]) / 1000.0
-        ax1.scatter(u_val, j_val, color=col, edgecolor=NAVY, s=66 if mk != "P" else 78, marker=mk, zorder=5)
-        if lbl == "FS (2 imp.)":
-            ax1.annotate(
-                "FS (2 imp.): same U, J\n(+3.1s solve)", xy=(u_val, j_val - 0.14), xytext=(42.42, 22.85),
-                fontsize=9.9, color="#8C4B00", ha="center",
-                bbox=dict(boxstyle="round,pad=0.18", facecolor="white", edgecolor="#F0C674", alpha=0.96, lw=0.75),
-                arrowprops=dict(arrowstyle="->", color=GOLD, lw=0.95, connectionstyle="arc3,rad=-0.18"),
-            )
-        elif lbl == "FS (1 imp.)":
-            ax1.annotate(
-                f"FS (1 imp.): MAP {msel:.1f}%", xy=(u_val + 0.05, j_val - 0.05), xytext=(42.48, 26.80),
-                fontsize=10.0, color=VERM, fontweight="bold", ha="left", va="center",
-                arrowprops=dict(arrowstyle="->", color=VERM, lw=0.9),
-            )
-        elif lbl == "PQ (1 polish)":
-            ax1.annotate(
-                f"PQ (1 pol.): MAP {msel:.1f}%", xy=(u_val + 0.05, j_val + 0.03), xytext=(42.48, 28.45),
-                fontsize=10.0, color=TEAL, fontweight="bold", ha="left", va="center",
-                arrowprops=dict(arrowstyle="->", color=TEAL, lw=0.9),
-            )
-        elif lbl == "PQ (0 polish)":
-            ax1.annotate(
-                f"PQ (0 pol.)\nMAP {msel:.1f}%, {s_val:.1f}s", xy=(u_val, j_val + 0.15),
-                xytext=(44.22, 24.45), fontsize=9.9, color=TEAL, fontweight="bold", ha="center",
-                bbox=dict(boxstyle="round,pad=0.18", facecolor="white", edgecolor="#93C5FD", alpha=0.96, lw=0.75),
-                arrowprops=dict(arrowstyle="->", color=TEAL, lw=0.95),
-            )
-        elif lbl == "FS (0 imp.)":
-            ax1.annotate(
-                f"FS (0 imp.): {s_val:.1f}s", xy=(u_val, j_val - 0.15),
-                xytext=(43.45, 19.15), fontsize=10.0, color=VERM, ha="center", va="center",
-                arrowprops=dict(arrowstyle="->", color=VERM, lw=0.9),
-            )
 
-    ax1.set_xlim(41.55, 44.95)
-    ax1.set_ylim(18.3, 29.6)
-    ax1.set_xlabel(r"Mean Upper Certificate $U$ (Tighter $\leftarrow$)", fontsize=10.8)
-    ax1.set_ylabel(r"Mean Deployed Cost $J^{\hat{\pi}}$ (Better $\downarrow$)", fontsize=10.8)
-    ax1.tick_params(labelsize=10.4)
-    ax1.set_title("(a) Price-of-Conservatism Frontier", fontsize=11.4, fontweight="bold", color=NAVY, pad=7)
-    ax1.grid(True, ls=":", alpha=0.45)
-    ax1.spines["top"].set_visible(False)
-    ax1.spines["right"].set_visible(False)
+def read_crossovers(path):
+    context = str(path)
+    try:
+        data = json.loads(path.read_text())
+        if data["smoke"] is not False:
+            raise ValueError("expected smoke=false")
+        grid = data["K_grid"]
+        if (not isinstance(grid, list) or len(grid) < 2 or
+                any(type(k) is not int or k < 1 for k in grid) or
+                grid != sorted(set(grid)) or grid[0] != 1):
+            raise ValueError("K_grid must contain increasing positive integers starting at 1")
+        series = {}
+        for scale in SCALES:
+            context = f"{path}: scales.{scale}"
+            row = data["scales"][scale]
+            size = row["mean_n_states"]
+            if (type(size) not in (int, float) or not math.isfinite(size)
+                    or size <= 0 or size in series):
+                raise ValueError(f"invalid or duplicate mean_n_states {size!r}")
+            arms = row["pooled_arms"]
+            pq = timings(arms, "PQ_0rd")
+            series[size] = []
+            for name, field, *_ in COMPARATORS:
+                context = f"{path}: scales.{scale}"
+                comp = timings(arms, name)
+                context = f"{path}: scales.{scale}.crossovers.{field}"
+                series[size].append(checked_boundary(pq, comp, row["crossovers"][field], grid))
+        return grid[-1], series
+    except (KeyError, ValueError, TypeError) as exc:
+        raise ValueError(f"{context}: {exc}") from exc
 
-    # =========================================================================
-    # Panel (b): Projected Serial Multi-Query Amortization (Confirmation Cohort)
-    # =========================================================================
-    series = [
-        ("regime_b2_track2a:full_res_tasks", "FS KG-Known", VERM, "s", "--"),
-        ("regime_b2_track2a:coarse_spql_tasks", "PQ KG-Known", TEAL, "o", "-"),
-        ("regime_b2_track2b:full_res_tasks", "FS KG-Radius", "#9333EA", "^", ":"),
-        ("regime_b2_track2b:coarse_spql_tasks", "PQ KG-Radius", GOLD, "v", "-."),
-        ("regime_0_tabular_multistep_known:coarse_spql_tasks", "PQ Tab.-RDP", SLATE, "d", ":"),
-    ]
-    for key, lbl, col, mk, ls in series:
-        ys = [float(p3c[key]["by_K"][str(k)]["per_query_wall_clock_s"]) for k in k_grid]
-        ax2.plot(k_grid, ys, color=col, marker=mk, ls=ls, lw=1.55, markersize=4.8, label=lbl)
 
-    pq_24 = float(p3c["regime_b2_track2a:coarse_spql_tasks"]["by_K"]["24"]["per_query_wall_clock_s"])
-    fs_24 = float(p3c["regime_b2_track2a:full_res_tasks"]["by_K"]["24"]["per_query_wall_clock_s"])
-    pq_500 = float(p3c["regime_b2_track2a:coarse_spql_tasks"]["by_K"]["500"]["per_query_wall_clock_s"])
-    fs_500 = float(p3c["regime_b2_track2a:full_res_tasks"]["by_K"]["500"]["per_query_wall_clock_s"])
-    ax2.annotate(
-        f"PQ vs FS:\n{fs_24 / pq_24:.2f}x (K=24)", xy=(24, pq_24 + 0.8), xytext=(5.6, 36.5),
-        ha="center", va="center", fontsize=9.9, fontweight="bold", color=TEAL,
-        bbox=dict(boxstyle="round,pad=0.20", facecolor="white", edgecolor="#93C5FD", alpha=0.96, lw=0.75),
-        arrowprops=dict(arrowstyle="->", color=TEAL, lw=0.95),
-    )
-    ax2.annotate(
-        f"{fs_500 / pq_500:.2f}x (K=500)", xy=(500, pq_500 + 0.8), xytext=(165, 29.5),
-        ha="center", va="center", fontsize=9.9, fontweight="bold", color=NAVY,
-        bbox=dict(boxstyle="round,pad=0.20", facecolor="white", edgecolor="#CBD5E1", alpha=0.96, lw=0.75),
-        arrowprops=dict(arrowstyle="->", color=NAVY, lw=0.95),
-    )
+def refinement_panel(ax, pareto):
+    title = "(a) Matched refinement frontier"
+    pf.panel_heading(ax, A, title)
+    ax.set(xlabel="Upper certificate", ylabel="Deployed cost", xlim=(41.8, 44.8),
+           ylim=(20, 28.5), xticks=[42, 43, 44], yticks=[20, 22, 24, 26, 28])
+    ax.grid(axis="y", color=GRID, lw=0.55)
+    handles, labels = [], []
+    for prefix, method, rounds, style in [
+        ("full_res_imp_", "FS", 3, dict(marker="s", color=pf.ORANGE, mfc="white", ms=8, ls="--")),
+        ("coarse_spql_polish_", "PQ", 2, dict(marker="o", color=pf.BLUE, ms=4, ls="-")),
+    ]:
+        points = [(pareto[prefix + str(i)]["mean_U"], pareto[prefix + str(i)]["mean_J"])
+                  for i in range(rounds)]
+        if method == "FS" and points[1] != points[2]:
+            raise ValueError(f"{EXP3}: FS rounds 1 and 2 differ at {points[1:]}")
+        # Draw both connecting paths beneath the nested endpoint markers.
+        ax.plot(*zip(*points), ls=style["ls"], color=style["color"], lw=1.15)
+        ax.plot(*zip(*points[:2]), **(style | {"ls": "none"}), zorder=3)
+        handles.append(Line2D([], [], label=method, lw=1.15, **style))
+        offsets = {"PQ 0": (0, 8, "left", "bottom"), "FS 0": (-6, -6, "right", "top"),
+                   "PQ 1": (2, 9, "left", "bottom"), "FS 1, 2": (14, -2, "left", "center")}
+        for i, (x, y) in enumerate(points[:2]):
+            label = f"{method} {i}" + (", 2" if method == "FS" and i == 1 else "")
+            dx, dy, ha, va = offsets[label]
+            ax.annotate(label, (x, y), xytext=(dx, dy), textcoords="offset points",
+                        ha=ha, va=va, color=style["color"])
+            labels.append(label)
+    pf.panel_key(ax, A, handles[::-1], 2)
+    return [title, "Upper certificate", "Deployed cost", *labels]
 
-    ax2.set_xscale("log")
-    ax2.set_xticks([1, 5, 24, 100, 500])
-    ax2.get_xaxis().set_major_formatter(matplotlib.ticker.ScalarFormatter())
-    ax2.set_ylim(0, 77)
-    ax2.set_xlabel(r"Unseen Queries $K$ (Log Scale)", fontsize=10.8)
-    ax2.set_ylabel("Projected Serial Time / Query (s)", fontsize=10.8)
-    ax2.tick_params(labelsize=10.4)
-    ax2.set_title("(b) Multi-Query Amortization", fontsize=11.2, fontweight="bold", color=NAVY, pad=7)
-    ax2.legend(loc="upper right", frameon=True, framealpha=0.95, edgecolor="#CBD5E1", fontsize=9.9)
-    ax2.grid(True, which="both", ls=":", alpha=0.40)
-    ax2.spines["top"].set_visible(False)
-    ax2.spines["right"].set_visible(False)
 
-    # =========================================================================
-    # Panel (c): Counterfactual Remaining-Gap Attribution (full width)
-    # =========================================================================
-    for y_pos, name, d in [(1.0, "PQ (0 polish)", p3b_pq), (0.0, "FS (1 imp.)", p3b_fs)]:
-        l_j = float(d["mean_L_joint"])
-        l_t = float(d["mean_L_trans_only"])
-        l_c = float(d["mean_L_cost_only"])
-        vs = float(d["mean_V_star"])
-        vp = float(d["mean_V_pi"])
-        u_c = float(d["mean_U_cost_only"])
-        u_t = float(d["mean_U_trans_only"])
-        u_j = float(d["mean_U_joint"])
-        uc_pct = 100.0 * float(d["upper_cost_share_of_excess"])
-        ut_pct = 100.0 * float(d["upper_trans_share_of_excess"])
+def crossover_panel(fig, panels, limit, series):
+    title = "(b) Zero-round synthesis crossover"
+    # Keep edge labels outside the continuous K scale, with a lane per comparator.
+    statuses = {"always_faster": "All K", "identical_costs": "Tie"}
+    top_lanes = set()
+    bottom_lanes = set()
+    for pair in series.values():
+        for j, boundary in enumerate(pair):
+            if (boundary.first or boundary.last or 0) > limit:
+                top_lanes.add(j)
+            elif boundary.regime in statuses:
+                bottom_lanes.add(j)
+    bottom = 2.87 + 0.19 * len(bottom_lanes)
+    top = 4.48 - 0.19 * len(top_lanes)
+    ax = pf.axes_in(fig, 3.75, bottom, 2.46, top - bottom)
+    strip = pf.axes_in(fig, 3.75, 2.43, 2.46, 0.25)
+    panels.update({ax: B, strip: B})
+    pf.panel_heading(ax, B, title)
+    handles = [Line2D([], [], ls="none", marker=mk, color=color, label=name, ms=5.5)
+               for _, _, name, mk, color in COMPARATORS]
+    pf.panel_key(ax, B, handles, 2)
+    sizes = sorted(series)
+    margin = (sizes[-1] - sizes[0]) * 0.22
+    xlim = sizes[0] - margin, sizes[-1] + margin
+    ticks = sorted({1, limit, *(k for k in (10, 100) if k < limit)})
+    ax.set(xlim=xlim, yscale="log", ylim=(1, limit), ylabel="Query count K", xticks=[])
+    ax.set_yticks(ticks, [str(k) for k in ticks])
+    ax.yaxis.set_minor_locator(NullLocator())
+    ax.grid(axis="y", color=GRID, lw=0.55)
+    strip.set(xlim=xlim, ylim=(0, 1), yticks=[], xlabel="Mean network states")
+    size_labels = [f"{s:,}".removesuffix(".0") for s in sizes]
+    strip.set_xticks(sizes, size_labels)
+    strip.spines["left"].set_visible(False)
+    strip.set_facecolor("#F1F5F7")
+    strip.text(0.018, 0.5, "No PQ win", transform=strip.transAxes, ha="right", va="center")
+    labels = [title, "Query count K", "Mean network states", "No PQ win",
+              *size_labels, *(h.get_label() for h in handles)]
+    for size, pair in series.items():
+        for j, boundary in enumerate(pair):
+            _, _, name, marker, color = COMPARATORS[j]
+            shift = ScaledTranslation((-4, 4)[j] / 72, 0, fig.dpi_scale_trans)
+            symbol = dict(marker=marker, color=color, ms=6, ls="none", clip_on=False)
+            k = boundary.first or boundary.last
+            print(f"{size:,} states, {name}: {boundary.regime}" + (f", K={k}" if k else ""))
+            if k is None:
+                transform = strip.transData + shift
+                strip.plot(size, 0.5, **symbol, mfc="white", transform=transform)
+                strip.plot(size, 0.5, marker="x", ms=3.5, mew=0.9, color=color, transform=transform)
+                continue
+            transform = ax.transData + shift
+            ax.plot(size, min(k, limit), **symbol, transform=transform,
+                    mfc="white" if boundary.last is not None else color, zorder=3)
+            if k > limit or boundary.regime in statuses:
+                above = k > limit
+                lane = sorted(top_lanes if above else bottom_lanes).index(j)
+                label = (("First" if boundary.first else "Last") + f" >{limit}"
+                         if above else statuses[boundary.regime])
+                ax.annotate(label, (size, min(k, limit)), xycoords=transform,
+                            xytext=(0, (9 + 14 * lane) * (1 if above else -1)),
+                            textcoords="offset points", ha="center", va="bottom" if above else "top",
+                            color=color)
+                labels.append(label)
+            else:
+                end = limit if boundary.first is not None else 1
+                ax.plot([size, size], [k, end], transform=transform, color=color, lw=1.15)
+                if k == end:  # The winning side starts at the edge of the displayed grid.
+                    ax.plot(size, k, marker=2 if boundary.first else 3, ms=8,
+                            transform=transform, color=color, clip_on=False)
+                ax.annotate(str(k), (size, k), xycoords=transform, xytext=((-6, 6)[j], 0),
+                            textcoords="offset points", va="center",
+                            ha=("right", "left")[j], color=color)
+                labels.append(str(k))
+    return labels
 
-        ax3.barh(y_pos, u_j - l_j, left=l_j, height=0.30, color="#EBF3FA", edgecolor=NAVY, lw=1.0, zorder=2,
-                 label=r"Joint $[L_{\mathrm{joint}}, U_{\mathrm{joint}}]$" if y_pos == 1.0 else None)
-        ax3.barh(y_pos, u_t - l_t, left=l_t, height=0.30, color="#93C5FD", edgecolor=TEAL, lw=0.8, alpha=0.78, zorder=3,
-                 label="Transition-only" if y_pos == 1.0 else None)
-        ax3.barh(y_pos, u_c - l_c, left=l_c, height=0.30, color="#FDE68A", edgecolor=GOLD, lw=0.8, alpha=0.94, zorder=4,
-                 label="Cost-only" if y_pos == 1.0 else None)
 
-        ax3.scatter(vs, y_pos, color=GREEN, edgecolor="white", s=64, marker="o", zorder=6,
-                    label=r"Optimal $V^*$" if y_pos == 1.0 else None)
-        ax3.scatter(vp, y_pos, color=VERM, edgecolor="white", s=66, marker="D", zorder=7,
-                    label=r"Deployed $J^{\hat{\pi}}$" if y_pos == 1.0 else None)
+def excess_panel(ax, attribution):
+    title = "(c) Remaining upper-bound excess"
+    pf.panel_heading(ax, C, title)
+    ax.set(xlim=(0, 100), ylim=(-0.5, 1.5), xlabel="Share of upper-bound excess (%)",
+           xticks=[0, 25, 50, 75, 100], yticks=[1, 0], yticklabels=["PQ", "FS"])
+    ax.tick_params(axis="y", length=0)
+    ax.spines["left"].set_visible(False)
+    ax.grid(axis="x", color=GRID, lw=0.55)
+    labels = [title, ax.get_xlabel(), "PQ", "FS"]
+    for y, key in [(1, "coarse_spql"), (0, "full_res")]:
+        row = attribution[key]
+        cost = 100 * row["upper_cost_share_of_excess"]
+        transition = 100 * row["upper_trans_share_of_excess"]
+        ax.plot([cost, transition], [y, y], color="#899CA8", lw=1.2)
+        for value, word, dx, color, marker in [(cost, "cost", -6, pf.ORANGE, "s"),
+                                               (transition, "transition", 6, pf.BLUE, "o")]:
+            ax.plot(value, y, ls="none", marker=marker, color=color, ms=5)
+            label = f"{value:.1f}% {word}"
+            ax.annotate(label, (value, y), xytext=(dx, 0), textcoords="offset points",
+                        va="center", ha="left" if dx > 0 else "right", color=color)
+            labels.append(label)
+    return labels
 
-        ax3.text(l_j - 0.65, y_pos, f"{l_j:.1f}", ha="right", va="center", fontsize=10.2, color=NAVY)
-        ax3.text(u_j + 0.65, y_pos, f"{u_j:.1f}", ha="left", va="center", fontsize=10.4, fontweight="bold", color=NAVY)
-        ax3.text(51.2, y_pos, f"Excess: {uc_pct:.1f}% cost / {ut_pct:.1f}% trans.",
-                 ha="left", va="center", fontsize=10.0, color=NAVY)
 
-    ax3.set_yticks([0.0, 1.0])
-    ax3.set_yticklabels(["FS (1 imp.)", "PQ (0 polish)"], fontsize=10.5)
-    ax3.set_xlim(1.5, 81.5)
-    ax3.set_ylim(-0.48, 2.10)
-    ax3.set_xlabel("Cost / Certified Value Envelope", fontsize=10.7)
-    ax3.tick_params(axis="x", labelsize=10.3)
-    ax3.set_title("(c) Counterfactual Remaining-Gap Attribution (96 Queries)", fontsize=11.3, fontweight="bold", color=NAVY, pad=7)
-    ax3.legend(loc="upper center", bbox_to_anchor=(0.48, 1.00), frameon=True, framealpha=0.95,
-               edgecolor="#CBD5E1", fontsize=9.9, ncol=3, columnspacing=1.1, handletextpad=0.45)
-    ax3.grid(axis="x", ls=":", alpha=0.45)
-    ax3.spines["top"].set_visible(False)
-    ax3.spines["right"].set_visible(False)
-
-    pdf_path = out_dir / "fig3_conservatism_and_gap.pdf"
-    png_path = out_dir / "fig3_conservatism_and_gap.png"
-    fig.savefig(pdf_path, format="pdf", bbox_inches="tight", pad_inches=0.05)
-    fig.savefig(png_path, format="png", dpi=260, bbox_inches="tight", pad_inches=0.05)
-    plt.close(fig)
-    print(f"WROTE {pdf_path} and {png_path}")
+@mpl.rc_context(pf.PRINT_STYLE)
+def build_figure_3(repo_root: pathlib.Path, out_dir: pathlib.Path,
+                   exp6_json_path: Optional[pathlib.Path] = None):
+    limit, series = read_crossovers(exp6_json_path or repo_root / EXP6)
+    data = json.loads((repo_root / EXP3).read_text())
+    stem = "fig3_conservatism_and_gap"
+    fig = pf.print_figure(stem, *PAGE)
+    a = pf.axes_in(fig, 0.66, 2.41, 2.20, 2.07)
+    c = pf.axes_in(fig, 0.57, 0.61, 5.48, 0.79)
+    panels = {a: A, c: C}
+    labels = refinement_panel(a, data["part_3a_pareto"])
+    labels += crossover_panel(fig, panels, limit, series)
+    labels += excess_panel(c, data["part_3b_gap_attribution"])
+    pf.verify_figure_geometry(fig, *PAGE, panel_boxes_in=panels)
+    return pf.export_figure_assets(fig, out_dir, stem, *PAGE, 9.25, labels)
 
 
 if __name__ == "__main__":
-    root = pathlib.Path(__file__).resolve().parents[2]
-    build_figure_3(root, pathlib.Path(__file__).resolve().parent)
+    directory = pathlib.Path(__file__).resolve().parent
+    build_figure_3(directory.parents[1], directory)

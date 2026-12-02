@@ -20,7 +20,7 @@ There exist declared nonnegative tail bounds $\tau_i \ge 0$ ($i \in \Sspace$), t
 \end{equation}
 \end{assumption}
 
-If $y^*$ belongs to a reproducing kernel Hilbert space (RKHS) $\mathcal{H}_k$ with $\norm{y^*}_{\mathcal{H}_k} \le B_q$, projecting onto an $m$-landmark Nystr\"om subspace satisfies \Cref{ass:cost-rkhs} with $\tau_i = \sqrt{k(i, i) - \psi(i)^\top \psi(i)}$ by Cauchy--Schwarz while avoiding ill-conditioned $N \times N$ Gram systems. Note that \Cref{ass:cost-rkhs} is an explicit finite-feature envelope assumption; verifying a fitted coefficient norm does not by itself establish membership in an unrestricted RKHS.
+If $y^*$ belongs to a reproducing kernel Hilbert space (RKHS) $\mathcal{H}_k$ with $\norm{y^*}_{\mathcal{H}_k} \le B_q$, projecting onto a $p_q$-landmark Nystr\"om subspace satisfies \Cref{ass:cost-rkhs} with $\tau_i = \sqrt{k(i, i) - \psi(i)^\top \psi(i)}$ by Cauchy--Schwarz while avoiding ill-conditioned $N \times N$ Gram systems. Note that \Cref{ass:cost-rkhs} is an explicit finite-feature envelope assumption; verifying a fitted coefficient norm does not by itself establish membership in an unrestricted RKHS.
 
 From the empirical sufficient statistics $n_T(i)$ and $S_T(i) := \sum_{t=1}^T \mathbf{1}\{X_t = i\}\tilde{q}_t$, define the ridge system (for regularization $\kappa_q > 0$)
 \begin{equation}
@@ -99,13 +99,7 @@ Suppose \Cref{ass:logging,ass:trans-expfam} hold with known local support $N(i) 
   \;+\; \Delta_{\mathrm{mis}}(T_{\mathrm{eff}}, \varepsilon_{\mathrm{logit}}, \delta_{\mathrm{mis}}),
   \label{eq:ville-threshold}
 \end{equation}
-where $\Delta_{\mathrm{mis}} := 0$ if $\varepsilon_{\mathrm{logit}} = 0$ and otherwise equals the Robbins normal-mixture logit-misspecification bound
-\[
-  \Delta_{\mathrm{mis}}(T_{\mathrm{eff}}, \varepsilon_{\mathrm{logit}}, \delta_{\mathrm{mis}})
-  \;:=\; \frac{1}{2} T_{\mathrm{eff}}\varepsilon_{\mathrm{logit}}^2
-  \;+\; \sqrt{\bigl(1 + T_{\mathrm{eff}}\varepsilon_{\mathrm{logit}}^2\bigr)\!\left(2\log\frac{1}{\delta_{\mathrm{mis}}} + \log\!\bigl(1 + T_{\mathrm{eff}}\varepsilon_{\mathrm{logit}}^2\bigr)\right)}
-\]
-(or the simpler conservative bound $2 T_{\mathrm{eff}}\varepsilon_{\mathrm{logit}}$ with $\delta_b = \delta_{\mathrm{KG}}$). Then with probability at least $1 - \delta_{\mathrm{KG}}$, simultaneously for all $T \ge 1$, $\theta^*$ lies in the likelihood sublevel set
+where $\Delta_{\mathrm{mis}} := 0$ if $\varepsilon_{\mathrm{logit}} = 0$ and otherwise equals the Robbins normal-mixture logit-misspecification bound (derived in \texttt{EC.2.2}, scaling as $\frac{1}{2}T_{\mathrm{eff}}\varepsilon_{\mathrm{logit}}^2 + O(\varepsilon_{\mathrm{logit}}\sqrt{T_{\mathrm{eff}}\log(T_{\mathrm{eff}}/\delta_{\mathrm{mis}})})$). Then with probability at least $1 - \delta_{\mathrm{KG}}$, simultaneously for all $T \ge 1$, $\theta^*$ lies in the likelihood sublevel set
 \begin{equation}
   \Theta^{\mathrm{sub}}_T(\delta_{\mathrm{KG}})
   \;:=\; \left\{\theta \in \R^{d_\theta} : \ell_T(\hat{\theta}_{\mathrm{MAP}}) - \ell_T(\theta) + \frac{1}{2}\theta^\top \Lambda_0 \theta - \frac{1}{2}\hat{\theta}_{\mathrm{MAP}}^\top \Lambda_0 \hat{\theta}_{\mathrm{MAP}} \;\le\; \bar{\tau}_T(\delta_{\mathrm{KG}})\right\}.
@@ -123,11 +117,11 @@ such that $\Theta^{\mathrm{sub}}_T(\delta_{\mathrm{KG}})$ is enclosed by the cer
   \qquad R_T := \sqrt{2 \bar{\tau}_T(\delta_{\mathrm{KG}})}.
   \label{eq:theta-ellipsoid}
 \end{equation}
-When an approximate maximizer $\tilde{\theta}$ with nonzero penalized-objective gradient $h := \nabla g_T(\tilde{\theta})$ ($G := \norm{h}_2$) is used in place of the exact MAP, solving the shifted strong-concavity inequality $\frac{m}{2} r^2 \le \bar{\tau}_T + G r$ ($m := \lambda_{\min}(\Lambda_0)$) certifies the outer Euclidean radius $r_E := (G + \sqrt{G^2 + 2 m \bar{\tau}_T})/m$; evaluating curvature factors $c_i = \psi_{\mathrm{sc}}(-D_i r_E)$ on $r_E$ encloses the full sublevel $\Theta^{\mathrm{sub}}_T$ inside $\{\theta : \norm{L_P(\theta - \tilde{\theta})}_2 \le a_L + \sqrt{a_L^2 + 2\bar{\tau}_T}\}$ with $a_L := \norm{L_P^{-\top} h}_2$. Furthermore, our implemented iterative curvature refinement evaluates row spans against the minimum of the declared prior-ball span $\delta_{\mathrm{ball}, i} := (\norm{\tilde{\theta}}_{\Lambda_0} + B_\theta)\max_{j,u}\norm{\Lambda_0^{-1/2}(\phi(i,j)-\phi(i,u))}_2$ and the candidate-ellipsoid span $\delta_{\mathrm{ell}, i}$, which rigorously encloses the prior-restricted sublevel $\Theta^{\mathrm{sub}}_T \cap \{\theta : \norm{\theta}_{\Lambda_0} \le B_\theta\}$—and therefore contains $\theta^*$ on the same $(1 - \delta_{\mathrm{KG}})$-probability event under \Cref{ass:trans-expfam} (proved in \texttt{EC.2}).
+When an approximate maximizer $\tilde{\theta}$ with nonzero gradient $h := \nabla g_T(\tilde{\theta})$ is used, an explicit gradient-shifted radius and iterative row-span curvature refinement (proved in \texttt{EC.2.2}) rigorously enclose the prior-restricted sublevel $\mathcal{L}_{\mathrm{prior}} := \Theta^{\mathrm{sub}}_T(\delta_{\mathrm{KG}}) \cap \{\theta : \norm{\theta}_{\Lambda_0} \le B_\theta\}$—which contains $\theta^*$ on the same $(1 - \delta_{\mathrm{KG}})$-probability event under \Cref{ass:trans-expfam}.
 \end{theorem}
 
 \begin{proof}[Proof Sketch]
-For each multi-neighbor transition $t$, decompose $\log p^*(Y_t \mid X_t) - \log p_{\theta^*}(Y_t \mid X_t)$ into its conditional mean $\DKL(p^*_{X_t} \,\|\, p_{\theta^*, X_t}) \le \frac{1}{2}\varepsilon_{\mathrm{logit}}^2$ (bounded by a Hoeffding/Pinsker variance-mean identity on bounded logit perturbations) plus a zero-mean $\varepsilon_{\mathrm{logit}}$-sub-Gaussian martingale increment bounded uniformly over $T$ by the Robbins normal-mixture boundary at level $\delta_{\mathrm{mis}}$. On the complementary event, the Gaussian Bayes-mixture process $M_T := \int_{\R^{d_\theta}} \exp(\ell_T(\theta) - \ell_T^*)\, d\mathcal{N}(0, \Sigma_0)(\theta)$ is a nonnegative supermartingale with $M_0 = 1$, so Ville's inequality bounds $\Prob(\exists T \ge 1 : M_T \ge 1/\delta_b) \le \delta_b$. Global B\"ohning domination $-\nabla^2\ell_T(\theta) \preceq H_{\mathrm{ub}, T}$ yields an exact global quadratic minorizer around $\hat{\theta}_{\mathrm{MAP}}$ whose analytical Gaussian integral produces $\frac{1}{2}\log\det(I + \Sigma_0^{1/2} H_{\mathrm{ub}, T}\Sigma_0^{1/2})$ with zero asymptotic remainder. Prior strong convexity bounds $\norm{\theta - \hat{\theta}_{\mathrm{MAP}}}_2 \le R_0$ throughout $\Theta^{\mathrm{sub}}_T$, allowing row-wise self-concordant lower-bounding of the log-partition Hessian to certify~\eqref{eq:theta-ellipsoid}. Full details appear in \texttt{EC.2}.
+Bounding the cumulative logit-residual likelihood discrepancy via the Robbins normal-mixture boundary at level $\delta_{\mathrm{mis}}$ reduces the proof to applying Ville's inequality to the Gaussian Bayes-mixture supermartingale $M_T = \int \exp(\ell_T(\theta) - \ell_T^*)\, d\mathcal{N}(0, \Sigma_0)(\theta)$ at level $\delta_b$. \citet{Bohning1992}'s global Hessian bound $-\nabla^2 \ell_T(\theta) \preceq H_{\mathrm{ub}, T}$ yields an exact quadratic minorizer whose Gaussian integral produces $\frac{1}{2}\log\det(I + \Sigma_0^{1/2}H_{\mathrm{ub}, T}\Sigma_0^{1/2})$ with zero asymptotic remainder, and row-wise generalized self-concordance encloses $\Theta^{\mathrm{sub}}_T$ in~\eqref{eq:theta-ellipsoid} (full proof in \texttt{EC.2.2}).
 \end{proof}
 
 \subsection{Unknown Local Adjacency via Fixed-Prefix Conditional-IIA (\texttt{KG-Radius})}
@@ -168,9 +162,9 @@ Fix any predeclared prefix horizon $T_1 \ge 1$. Under \Cref{ass:logging,ass:tran
 \]
 Conditional on $\mathcal{F}_{T_1}$, $\E[L_t(\theta) \mid \mathcal{F}_{t-1}] = 1$ identically for all $t > T_1$, so applying \Cref{thm:trans-ellipsoid} to the suffix conditional hits yields an ellipsoid $\Theta^{(2)}_T(\delta_{\mathrm{KG}})$ containing $\theta^*$ simultaneously for all suffix stopping times $T > T_1$ with probability at least $1 - \delta_{\mathrm{KG}}$ and zero wall-blocked candidate bias. Combining $\Theta^{(2)}_T(\delta_{\mathrm{KG}})$ with the summable-budget escape sequence~\eqref{eq:cp-spending} ($\rho^*_{\mathrm{out}}(i) \le \overline{\rho}_{\mathrm{out}}(i)$ simultaneously over all $i$ and $T > T_1$ with probability at least $1 - \delta_{\mathrm{unobs}, 1}$) yields unconditional bounds on $C(i)$:
 \begin{align}
-  p^*_{ij} &\;\ge\; \bigl(1 - \overline{\rho}_{\mathrm{out}}(i)\bigr)\, p^{\mathrm{cond}}_{\mathrm{lo}}(j \mid i), \qquad j \in O_1(i), \label{eq:track2b-uncond}\\
+  p^*_{ij} &\;\ge\; \bigl(1 - \overline{\rho}_{\mathrm{out}}(i)\bigr)\, p^{\mathrm{cond}}_{\mathrm{lo}}(j \mid i), \qquad j \in O_1(i), \label{eq:prefix-iia-uncond}\\
   \DKL(\pi_i \,\|\, p^*_i) &\;=\; \DKL\!\bigl(\pi_i \,\|\, p^*_{\mathrm{cond}, i}\bigr) - \log\bigl(1 - \rho^*_{\mathrm{out}}(i)\bigr)
-  \;\le\; \DKL\!\bigl(\pi_i \,\|\, p^*_{\mathrm{cond}, i}\bigr) - \log\bigl(1 - \overline{\rho}_{\mathrm{out}}(i)\bigr) \label{eq:track2b-kl}
+  \;\le\; \DKL\!\bigl(\pi_i \,\|\, p^*_{\mathrm{cond}, i}\bigr) - \log\bigl(1 - \overline{\rho}_{\mathrm{out}}(i)\bigr) \label{eq:prefix-iia-kl}
 \end{align}
 for every policy row with $\mathrm{supp}(\pi_i) \subseteq O_1(i)$.
 \end{theorem}

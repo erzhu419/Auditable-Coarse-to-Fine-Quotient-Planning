@@ -1,0 +1,95 @@
+**Decision: minor revision.** Two claims block sign-off. Lemma EC.6.1(b) assigns a probability factor to transition safeguards that have already used the data being conditioned on. Separately, the manuscript claims that total certificate width cannot shrink without basis refinement, although its own fixed-basis experiments show substantial shrinkage. Both findings admit repairs that preserve the principal confirmation result and the weaker $1-\delta$ joint-event guarantee.
+
+I checked the theorem statements, companion proofs, and numerical claims against the three supplied files. All 44 citation keys used in the main text resolve in references.bib. Numerical checks below use the printed tables. The raw timing receipts, implementation, and oracle logs were outside this review. **M** denotes a line in main_or_flat.tex and **EC** a line in ecompanion_or.tex.
+
+## 1. Mathematical and computational stress test
+
+### P1-1. Lemma EC.6.1(b) discounts a failure probability at the wrong filtration
+
+The error is the inference at **EC 888** that the *entire* transition certificate satisfies
+
+$$
+\Pr(E_{P,\mathrm{cert}}^c\mid\mathcal F_{T_1})\le\delta_P
+\quad\text{on }C_{P,\mathrm{cal}}.
+$$
+
+Theorem 5 supports this reasoning for the conditional likelihood and the escape sequence **started after $T_1$**. But M 542 and EC 386 explicitly run the zero-count process across the full inference log. In the calibration experiment that log includes the support warm-up. M 564 and EC 391 include this safeguard in the combined transition set. At $T_1$, a rare history on which the safeguard has already excluded a true edge is known. Its original unconditional error budget provides no bound of $\delta_P$ conditional on that history.
+
+**Counterexample.** Predictably reset to one row for 100 warm-up draws. Its true probabilities are $(0.9,0.1)$. Give its two successors equal model logits and a residual tolerance too small to represent their true odds. The other rows are deterministic. Under the paper’s conditional-support definition, the structural premise holds on either singleton observed support and fails when both successors have appeared. Thus
+
+$$
+\Pr(C_{P,\mathrm{cal}})=0.9^{100}+0.1^{100}\simeq 2.6561\times10^{-5}.
+$$
+
+On either singleton history, the missing edge has true probability at least $0.1$. With per-edge allocation $a\simeq1.4\times10^{-4}$, the zero-count upper limit $1-a^{1/100}$ is below $0.086$. Sample a different row next. The transition set still excludes the truth on **every** one of those containment histories. With certain cost containment, $\delta_q=10^{-8}$, and $\delta_P=0.05-\delta_q$, the claimed weighted right-hand side is about $1.34\times10^{-6}$. The example refutes the component-confidence argument and its weighted bound for splits permitted by the lemma. It makes no claim of an observed endpoint violation in Table 5.
+
+**The repair preserves the headline guarantee.** Split the transition budget according to when each process starts. With the current full-log safeguard, the justified bound is
+
+$$
+\Pr(C_{\mathrm{cal}}\cap E_{\mathrm{cert}}^c)
+\le
+\delta_q\Pr(C_{q,\mathrm{cal}})
++\delta_{P,\mathrm{post}}\Pr(C_{P,\mathrm{cal}})
++\delta_{P,\mathrm{early}}
+\le\delta.
+$$
+
+Charge every warm-up-using transition safeguard to $\delta_{P,\mathrm{early}}$, including any row-KL or edgewise CP table that uses those counts. This proof correction preserves the main-text claims at M 881 and 903 and requires no change to reported widths. Retaining the stronger printed prefactor instead requires showing that every included transition process restarts after $T_1$, or supplying a separate conditional argument for each earlier process.
+
+**Part (a) survives.** Under KG-Known, both containment events are measurable at $T_{\mathrm{cal}}$, and the stated protocol starts suffix inference after that split. Conditional application of the two confidence sequences, followed by integration over $C_{\mathrm{cal}}$, gives the claimed bound whenever $\Pr(C_{\mathrm{cal}})>0$. Neither part gives a finite-sample bound on the probability that the calibrated envelopes miss the truth.
+
+### P1-2. Experiment 5 does not establish that shrinking total width requires basis refinement
+
+M 865 says the fixed-resolution logit term prevents statistical variance reduction from shrinking **total width** unless the basis is co-refined. M 899 repeats the necessity claim. EC.12 directly tests it.
+
+| Fixed configuration | Earlier PQ width | Later PQ width |
+| --- | --- | --- |
+| Fulfillment, $p_{\rm drift}=16,\ \varepsilon_{\rm logit}=0.028$ | 24.98 at $100\mathrm{k}$ | 10.97 at $5\mathrm{M}$ |
+| 3D, $p_{\rm drift}=16,\ \varepsilon_{\rm logit}=0.028$ | 38.80 at $230\mathrm{k}$ | 28.10 at $2.5\mathrm{M}$ |
+
+The theoretical distinction matters even if “shrinking” is interpreted as asymptotic convergence. The quantity $2\lambda\varepsilon_{\rm logit}\sum_{i\in\mathcal M}\nu_i^\pi$ is an additive allowance in **one** upper relaxation for a given policy. It supplies no lower bound on the returned $W=\min(U_{\rm glob},U_{\rm row})-L$. The selected policy, occupancy, active upper branch, and lower endpoint can all change with $T$. At the same 16-feature resolution, reducing the declared tolerance to $0.012$ also lowers terminal fulfillment width from 10.97 to 6.43. The tables support slower observed decay at the coarse setting and narrower terminal widths on the finer ladder. The necessity claim should be removed. **M 648–653, 668, 865, 899; EC 843–854.**
+
+### Theorem-by-theorem disposition
+
+| Result | Proof check and disposition |
+| --- | --- |
+| **Theorem 1** | **Pass.** The Schur row-slack identity gives $S\mathbf1\ge(1-\beta_{\max})\mathbf1$. Since $D^{-1}\ge0$ and $D^{-1}\mathbf1\ge\mathbf1$, it follows that $\lVert K\rVert_\infty\le\beta_{\max}<1$. Removing target portals from the active portal set gives the correct boundary term. Child conservation is exact for the same killed interior operator. The 50% saving counts binary child right-hand sides with a cached parent. **M 307–353; EC 193–208.** |
+| **Theorem 2** | **Conclusions pass, with P2-1 below.** At the lifted old fixed point, refining a destination leaves each original row action unchanged. Refining a source restricts the set over which its extremum is taken. The lower and upper fixed points therefore move in the stated directions. The smoothed, unpreconditioned residual is exactly $-\underline B(W_{\rm lo}-L_{\mathcal B}\underline u)\le0$. This resolves the sign issue created by direct multiplication through $D$. **M 374–385; EC 213–258.** |
+| **Theorem 3** | **Pass.** The coefficient of each truncation residual is $\nu_j-n_j\psi(j)^\top V_T^{-1}\Psi^\top\nu$. Both stated enclosures follow. A single self-normalized noise event controls every linear functional pathwise, including a policy occupancy chosen after seeing the log. **M 428–448; EC 271–288.** [arxiv.org](https://arxiv.org/abs/1102.2670?utm_source=chatgpt.com) |
+| **Theorem 4 and EC.2.2** | **Pass.** The mean log-likelihood discrepancy is $\int_0^1 s\,\mathrm{Var}_{p_s}(\varepsilon)\,ds\le\varepsilon^2/2$. The centered increment has range at most $2\varepsilon$, giving variance clock $v=T_{\rm eff}\varepsilon^2$. Inverting the Gaussian mixture gives precisely $\Delta_{\rm mis}=v/2+\sqrt{(1+v)[2\log(1/\delta_{\rm mis})+\log(1+v)]}$, with the stated zero cases. The Böhning integral gives the positive log-determinant penalty. The approximate-MAP crossing argument uses $L_{\rm cand}^{-\top}$ consistently and encloses the **prior-restricted** sublevel claimed. **M 483–516; EC 293–367.** [projecteuclid.org](https://projecteuclid.org/journals/annals-of-statistics/volume-49/issue-2/Time-uniform-nonparametric-nonasymptotic-confidence-sequences/10.1214/20-AOS1991.pdf?utm_source=chatgpt.com#page=1) |
+| **Theorem 5 and Proposition 4** | **The post-warm-up likelihood, escape sequence, and GoF selection logic pass.** Conditional on a hit, the likelihood ratio integrates to one. A miss contributes one. The ratio is adapted to the observation history; its support and model are frozen in advance. CP spending is valid over deterministic *row visit indices* by a union bound. Conditioning a binomial interval on the final adaptive visit count would require a different argument. Proposition 4(b) correctly bounds the joint event of complete fallback and failure. A surviving structural component still needs its own premise. See P2-2 for the concrete tabular specification. **M 524–589; EC 370–395.** |
+| **Theorem 6 and Proposition 5** | **Pass.** Under direct control, the reachable-block occupancy is fixed for each realized policy. The global linear support term, both quadratic majorants, and the positive escape charge $-\log(1-\bar\rho)$ have the correct signs. For a proper policy, the common terminal offset is paid exactly once. The normalized solve can therefore use zero terminal cost and restore $\phi_{\rm goal}$ at the end. Class inclusion gives $V^*\le V^*_{\rm ops}\le J^\pi$ even for a realized data-dependent class. Feasibility of a nominal-relative cap is relative to $\hat p$, as disclosed. **M 601–681; EC 405–430.** |
+| **Theorem 7** | **Pass conditional on the stated row-set containment.** The shifted box capacities, aggregate unobserved cap, and total-mass truncation give the displayed polymatroid. A feasible weak dual bounds the optimistic row expectation upwards. The reverse-KL radius has the correct orientation and cross term $+\varepsilon\sqrt{2r_{\rm param}}$. An optimistic desirability supersolution dominates $z^*$, so applying $-\lambda\log$ gives a lower value bound. **M 686–712; EC 435–461.** |
+| **Proposition 6** | **Pass.** The smaller of two row support-function upper bounds remains valid on the intersection. For part (b), the same vertex-independent $\alpha_i$ make the fixed-policy objective affine in $a$. Its infimum is concave, which puts the value at $a^*$ above the minimum vertex value. The edge-remainder bound has the correct sign, and Hölder scaling covers the Bellman defect precisely when $\epsilon q_0\ge(1-\epsilon)\eta$. **M 717–742; EC 469–506.** |
+| **Corollary 1** | **The exact-arithmetic sandwich and simultaneous post-selection argument pass on the shared model event.** The positive-floor path provides a finite certificate constructively. The link between that path and Algorithm 1’s finite-return branch should be made explicit as P2-3. The binary64 exclusions are disclosed at M 784–786 and EC 519–524. |
+
+### Nonblocking findings
+
+1. **P2-1 — Proper-lifting proof.** EC 251–256 uses $\mathrm{KL}(\hat\pi_i\Vert\underline p_i)\ge0$, which requires the reference row to be a probability or subprobability row. M 385 explicitly states an entrywise domination condition. The conclusion follows even without the missing normalization statement. In a hypothetical closed non-goal class $C$, choose a state maximizing the positive smoothed desirability. Every successor contributing positive lower-kernel mass times positive desirability must remain in $C$. The subsolution then gives $z_i\le\sum_{j\in C}\underline M_{ij}z_j\le\beta_{\max}z_i<z_i$. This also shows exactly where strict killing matters. In part (a), a zero lower desirability uses the extended-value convention $-\log 0=+\infty$.
+2. **P2-2 — Tabular coverage specification.** The paper supplies total row-KL and CP budgets, but the attachments do not give the full implemented Dirichlet row-KL threshold or the per-edge, per-tail, per-visit allocation for ordinary tabular CP. The explicit schedule at M 535–542 is for frozen-support escape mass. Proposition 4’s modular implication is valid given simultaneous tabular intervals. A reader still needs the actual construction and its starting time to verify the instantiated fallback. Repeated ordinary fixed-sample CP intervals alone would not suffice. EC 386’s zero-count formula also needs the trivial $p_{ij}=1$ boundary convention. **M 564–581; EC 380–395, 644.**
+3. **P2-3 — Finite-return contract.** M 777 promises a finite upper bound when a certified path exists. EC 511 establishes proper-candidate existence and an upper inequality, which by itself permits $+\infty$. Algorithm 1 explicitly has an all-infinite return branch. A simple certified path with edge floors $l_{ij}>0$ supplies the finite endpoint $\phi_{\rm goal}+\sum_{i\to j\ {\rm on\ path}}(q_{\rm hi,i}-\lambda\log l_{ij})$. Making that candidate and endpoint available before the all-infinite return closes the argument. I found no demonstrated failure of the implemented planner on a reachable query. **M 242, 759–777; EC 511.**
+4. **P2-4 — Finite-batch timing denominator.** At $N=29{,}974$, EC.14 panel A gives $(0.010+24\times40.101)/(9.993+24\times26.092)=1.513$ for zero-round PQ versus one-round FS on full-query time. Panel B reports $1.451$. Rounding cannot explain this difference. Adding about 87 seconds of common setup to both arms reproduces the reported $K=24$ and $K=100$ ratios to displayed precision. That is an inferred reconciliation. The table should identify the actual setup charged. Common setup cancels from the break-even calculation. **EC 933–948.**
+5. **P2-5 — Spectral interpretation.** M 899 calls diffuse effective rank a “fundamental spectral-rank barrier.” Proposition 6 proves validity of a particular relaxation, and M 735–742 correctly identifies full-support rank as an empirical diagnostic. One can append feature-rich rows unreachable from the query start and increase full-network effective rank without changing the query value. EC.9 supports the observed absence of incremental polytope gain in the tested diffuse regimes. **M 735–742, 862, 899; EC 747–760.**
+6. **P2-6 — Constrained-policy improvement.** M 897 extends reduced overestimation to “arbitrary constrained operational rules.” Proposition 5 gives arbitrary feasible policies **coverage**. The strict improvements are empirical results for the tested constructors. Equality of the global and row bounds is possible, as M 668 already recognizes. The reported 22.4%–47.1% reductions in overestimation are supported for the listed tests. **M 668, 673–681, 897; EC 685–701.**
+
+### Computational claims that survive
+
+| Claim | What the sources support |
+| --- | --- |
+| **Eight-network confirmation** | All eight network ratios are below $0.50$. The one-sided sign-test probability is $2^{-8}=1/256$. The equal-weight width reduction is 81.05%, the pooled reduction is 81.07%, and the same-policy upper reduction is 37.04% pooled versus 34.02% mean per-query. These are distinct comparisons. **M 804–824; EC 545–555.** |
+| **Zero versus one polishing round** | The confirmation policy-solve comparison of 8.35 versus 14.11 seconds is explicitly zero-round PQ versus one-round FS. The separate zero-round comparison of 5.66 versus 6.76 seconds includes an initial Bellman evaluation in the FS wrapper. The text discloses both facts. **M 821, 851–859; EC.10 and EC.14.** |
+| **$30\mathrm{k}$ crossover and certification share** | EC.14 reports $K^*=181$ for synthesis and $108$ including upper certification against fresh direct sparse LU. Rounded panel A inputs give $182$ and $108$ under the inclusive ceiling formula, so the exact $181$ requires the unrounded receipt and is compatible with rounding. Krylov is faster at the largest pure-synthesis comparison, 0.987 versus 1.296 seconds. Upper certification is $16.078/17.374=92.54\%$ of PQ **policy-solve** time and $16.078/26.092=61.62\%$ of **full-query** time. Upper and lower certification together account for 95.03% of full-query time. **M 859; EC 910–948.** |
+| **Table 5 calibration** | The counts reconcile to $64{,}704+45{,}120=109{,}824$ checks. At $\kappa=1.50$, all eight smooth streams passed the witnesses and all four cliff streams triggered fallback. At $1.25$, one smooth known-adjacency stream had a failed fitted witness without fallback despite passing the oracle checks. The paper discloses it. These counts measure the tested streams and do not estimate universal envelope containment. **M 881–883, 1044–1062; EC 893–903.** |
+| **Sioux Falls** | $1-25.150/51.625=51.28\%$ supports the known-adjacency PQ width claim. The radius comparison gives $1-44.964/53.449=15.88\%$. The transferred object is the public road topology and its attributes. The congestion dynamics and logs are simulated, as M 916 states. **M 841, 916; EC 641, 717–726.** |
+| **Experiment 5 endpoints and oracle total** | At $5\mathrm M$, fulfillment reaches 23.46% of $V^*$ for PQ and 23.44% for FS. At $2.5\mathrm M$, 3D reaches 127.7% and 126.9%, with no 3D query below 50%. The disclosed $0.0055\to0.0080$ tolerance adjustment matters when interpreting the ladder. The overall count reconciles to $43{,}968+64{,}192+224{,}000+1{,}024=333{,}184$. These are reported verification checks, including multiple checks on shared data and policies. **M 796, 865; EC 524, 834–854.** |
+
+## 2. Hostile Area Chair rejection decision — 200 words
+
+> I would decline the manuscript in its present form. Its sharpest statistical claim discounts every transition error by the probability that the calibrated transition model fits. The proof conditions at the end of support discovery, although an edge can already have accumulated enough zero counts to exclude its true probability. A frozen support containing one observed successor can make the conditional model fit precisely on those histories. Successful oracle comparisons cannot repair that inference. The computational conclusions also exceed the evidence. A positive term in one upper bound supposedly makes basis refinement necessary for width to shrink, although the fixed-basis experiments show substantial shrinkage. The claimed spectral barrier rests on a relaxation that discards directions and a diagnostic computed on rows a query may never visit. The main speed comparison gives the portal solver fewer polishing rounds, Krylov wins the largest pure synthesis comparison, and the published timing decomposition fails to reproduce a reported batch speedup. Sioux Falls supplies road geometry with simulated transitions, and the finest three-dimensional certificate still exceeds optimal cost on average. The experiments establish narrower bounds on specific networks. Acceptance would require a valid filtration argument and a clear distinction between measured improvements and mathematical necessity.
+
+**Senior Area Editor’s adjudication.** The filtration objection and the fixed-basis necessity claim are blocking, for the reasons in P1-1 and P1-2. The spectral objection and batch-timing discrepancy are nonblocking findings P2-5 and P2-4. The remaining attacks in the rejection paragraph are **already addressed**. The paper identifies the unequal polishing rounds, reports the Krylov result, discloses simulated traffic dynamics, and quantifies the 3D width horizon. None supplies grounds to reject the direct-control occupancy result, the portal refinement theorems, or the eight-network empirical endpoint.
+
+纯文本
+
+`P0=0, P1=2, P2=6
+VERDICT: minor_revision`
