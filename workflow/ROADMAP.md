@@ -87,3 +87,28 @@ To prevent any hidden-prior leakage, Option B evaluates and compares **three tra
 
 ### Milestone B-3 (Pre-Registered Fresh Holdout Confirmation & Convergence)
 - Freeze protocol & code hashes -> run **fresh untouched 8-map 3D holdout confirmation** (and 2D holdout) using `scheduler` if large sweep -> independent verifier check (`0` violations, significant width & regret reduction over Option A tabular `Row-KL ∩ CP`) -> Dual-Model Convergence Sign-off (`code_stage_complete`)!
+
+---
+
+## 6. ROADMAP UPDATE — *Operations Research* Reviewer-Proof Upgrade Campaign (`or_r1_upgrades`)
+
+Following completion of the first *OR* submission draft (`279be0b`, signed off as `ready_to_submit` on technical/format integrity), a hostile *Operations Research* Area Editor review identified **five substantive academic frontiers** that could trigger a tough first-round Major Revision. Rather than waiting for R1, we proactively resolve ALL FIVE inside a brand-new isolated package **`learned_portal_phase3/or_r1_upgrades/`** (plus `tests/test_or_r1_upgrades.py` and `retained_evidence/or_r1_upgrades_v1/`), keeping **100% of frozen `7a103e9` modules and sealed archives byte-identical**:
+
+1. **Frontier 1A — Non-Rectangular Coupled Lower Certification (`coupled_lower_bound.py`)**:
+   - Close the lower-bound collapse ($L = 5.213$ vs $V^* = 19.065$) by deriving and implementing a **Subspace-Polytope Coupled Lower Bound ($L_{\mathrm{coupled}}$)** that pulls the top-$k$ coupled modes of the cost ellipsoid $\mathcal{W}_T$ and transition ellipsoid $\Theta_T$ out of row-rectangular dynamic programming into shared global parameters evaluated over the vertices of an exact outer polytope of the $k$-ball (exploiting concavity of the tangent-linearized optimal value function $\Phi(w, \theta)$), with orthogonal residuals bounded row-wise and outward/zero-slack interval oracle verified (`0` violations).
+2. **Frontier 1B — Sample-Size Convergence & Irreducible Floor Attribution (`exp5_sample_scaling.py`)**:
+   - Sweep $T \in [10^5, 5\times 10^6]$ across fulfillment and 3D bottleneck networks (varying $\varepsilon_{\mathrm{logit}}$ / basis resolution) to chart $W(T)/V^*$ convergence into operationally tight regimes and separate statistical $O(T^{-1/2})$ decay from the irreducible approximation floor $2\lambda\varepsilon_{\mathrm{logit}}\langle \nu^\pi, \mathbf{1}\rangle$.
+3. **Frontier 2 — Action-/Capacity-Constrained Policy Evaluation Extension (`coupled_lower_bound.py`, Proposition 5)**:
+   - Prove and verify empirically that Theorem 6's global coupled occupancy upper relaxation certifies **any fixed proper policy** from an arbitrary capacity-/routing-constrained operational policy class $\Pi_{\mathrm{ops}}$ (decoupling non-rectangular certification from unconstrained Cole–Hopf synthesis).
+4. **Frontier 3 — Large-Scale PQ vs. FS & Direct Sparse-LU Crossover Frontier (`exp6_pq_scale_crossover.py`)**:
+   - Map the exact $(N, K)$ computational crossover frontier across $N \in \{2.6\text{k},\; 15.6\text{k},\; 35^3/47^3\}$ and $K \in [1, 500]$ comparing matched-round `PQ`, `FS`, and sparse direct LU solves so *OR* readers see exactly when portal quotients yield decisive multi-query speedups.
+5. **Frontier 4 — Non-Oracle Prefix-Holdout Calibration & Full `Struct-Row-RDP` Planner Baseline (`exp7_nonoracle_calibration.py`, `exp8_struct_row_planner.py`)**:
+   - Operationalize the asymmetric sensitivity discovery (`2x` over-specification costs only `+4.5%` width) into a data-driven prefix-holdout + safety-factor calibration protocol with `0` oracle violations across smooth and cliff environments without oracle $(B_q, B_\theta)$; and run a complete end-to-end **Structural Row-Projected Planner (`Struct-Row-RDP`)** to cleanly separate smooth-prior gain from non-rectangular occupancy-coupling gain across full policy synthesis + certification.
+6. **Frontier 5 — Authentic Public-Topology OR Benchmark: Sioux Falls Stochastic Congestion-Routing Network (`exp9_sioux_falls_network.py`)**:
+   - Build a canonical INFORMS *OR* benchmark grounded on the public 24-node, 76-directed-link **Sioux Falls** topology (LeBlanc et al., 1975) lifted into a stochastic node $\times$ congestion-level state space ($N \approx 2{,}400$–$3{,}000$), evaluating the complete method hierarchy (`Plug-In CE`, `Tabular-RDP`, `Row-KL RDP`, `Struct-Row-RDP`, `KG-Radius`, `KG-Known`, `L_coupled`) with 100% zero-slack oracle checks.
+
+**Mandatory Code Hub -> Paper Loop Gate**:
+- Build + unit tests + fast local smoke tests via `/swarm` Gemini Carbon workers (`workspace="share"`).
+- Land all branches cleanly -> run **Codex `read-only` + ChatGPT Web `6 Pro` Max** post-build audit -> pass `loop_controller.py check-pre-experiment --experiment-tier large_sweep`.
+- Execute full multi-seed / high-$T$ / large-$N$ suite on remote Linux cluster (`jtl110cpu` / `jtl110cpu2`, 256 idle CPUs) via `scheduler` (`wait-for` zero-turn sleep).
+- Dual-model post-execution verification (`code_stage_complete`) -> seamlessly reopen **`paper-writing-relay`** to integrate all new theorems, figures, tables, and Sioux Falls benchmark into `paper_or/` (strictly $\le 40$ pages excluding References) and re-converge to `ready_to_submit`!
